@@ -917,6 +917,7 @@ func (s *stream) Close(closeWithCancel bool) {
 func (s *stream) closeLocked(closeWithCancel bool) {
 	vBuckets := s.client.GetNumVBuckets()
 	s.stateMu.Lock()
+	s.open = false
 	lifecycle := s.lifecycle
 	s.closeWithCancel = closeWithCancel
 	observers := s.observers
@@ -971,7 +972,6 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 	s.anyDirtyOffset = false
 	s.offsets = wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
 	s.dirtyOffsets = wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
-	s.open = false
 	s.stateMu.Unlock()
 
 	logger.Log.Info("stream stopped")

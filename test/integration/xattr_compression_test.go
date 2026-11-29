@@ -16,40 +16,30 @@ import (
 	"github.com/couchbase/gocbcore/v10/memd"
 )
 
-func mustMutateXattrOnlyDoc(t *testing.T, agent *gocbcore.Agent, key string, xattrs map[string][]byte) {
+func mustCreateDocWithXattr(t *testing.T, agent *gocbcore.Agent, key, path string, val []byte) {
 	t.Helper()
-	ops := make([]gocbcore.SubDocOp, 0, len(xattrs))
-	for path, val := range xattrs {
-		ops = append(ops, gocbcore.SubDocOp{
-			Op:    memd.SubDocOpDictSet,
-			Flags: memd.SubdocFlagXattrPath,
-			Path:  path,
-			Value: val,
-		})
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	opm := couchbase.NewAsyncOp(ctx)
 	errCh := make(chan error, 1)
 	op, err := agent.MutateIn(gocbcore.MutateInOptions{
-		Key:           []byte(key),
-		Ops:           ops,
+		Key: []byte(key),
+		Ops: []gocbcore.SubDocOp{
+			{
+				Op:    memd.SubDocOpDictSet,
+				Flags: memd.SubdocFlagXattrPath,
+				Path:  path,
+				Value: val,
+			},
+		},
 		Flags:         memd.SubdocDocFlagMkDoc,
 		Deadline:      time.Now().Add(15 * time.Second),
 		RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(res *gocbcore.MutateInResult, cbErr error) {
 		if cbErr != nil {
 			errCh <- cbErr
-		} else if res != nil {
-			var subErr error
-			for _, o := range res.Ops {
-				if o.Err != nil {
-					subErr = o.Err
-					break
-				}
-			}
-			errCh <- subErr
+		} else if res != nil && len(res.Ops) > 0 && res.Ops[0].Err != nil {
+			errCh <- res.Ops[0].Err
 		} else {
 			errCh <- nil
 		}
@@ -106,10 +96,9 @@ func TestIntegration_XattrsAndCompressionModes_NoDataLoss(t *testing.T) {
 	writeDocsWithOptions(t, writer, "_default", "_default", "xplain", 0, 1, string(largePlainBody), 0)
 
 	// 4. MkDoc xattr document (Couchbase initializes body to "{}") + truly 0-byte empty body + large binary body.
-	mustMutateXattrOnlyDoc(t, agent, "xonly-0", map[string][]byte{
-		"meta": smallMeta,
-		"_app": sysApp,
-	})
+	// Couchbase Subdoc requires separate MutateIn calls when modifying distinct XATTR roots (user vs system).
+	mustCreateDocWithXattr(t, agent, "xonly-0", "meta", smallMeta)
+	mustUpsertXattr(t, agent, "xonly-0", "_app", sysApp)
 
 	ctxEmpty, cancelEmpty := context.WithTimeout(context.Background(), 15*time.Second)
 	if err := couchbase.CreateDocument(ctxEmpty, agent, "_default", "_default", []byte("xempty-0"), []byte{}, 0, 0); err != nil {

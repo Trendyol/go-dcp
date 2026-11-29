@@ -6,31 +6,20 @@ stream processing (**Stream**, **Observer**), user event handling (**Consumer**)
 saving progress (**Checkpoint**), coordinating multiple instances (**Membership**),
 and providing a management interface (**API**), while also handling complexities like rollbacks (**Rollback Mitigation**).
 
-
 ## Visual Overview
 
 ```mermaid
 flowchart TD
-    A0["Dcp Client
-"]
-    A1["Configuration
-"]
-    A2["Couchbase Client (gocbcore wrapper)
-"]
-    A3["Stream
-"]
-    A4["Observer
-"]
-    A5["Consumer / Listener
-"]
-    A6["Checkpoint
-"]
-    A7["Membership / VBucket Discovery
-"]
-    A8["API
-"]
-    A9["Rollback Mitigation
-"]
+    A0["Dcp Client"]
+    A1["Configuration"]
+    A2["Couchbase Client (gocbcore wrapper)"]
+    A3["Stream"]
+    A4["Observer"]
+    A5["Consumer / Listener"]
+    A6["Checkpoint"]
+    A7["Membership / VBucket Discovery"]
+    A8["API"]
+    A9["Rollback Mitigation"]
     A0 -- "Reads Config" --> A1
     A0 -- "Uses Client" --> A2
     A0 -- "Manages Stream" --> A3
@@ -51,23 +40,13 @@ flowchart TD
 
 ## Chapters
 
-1. [Dcp Client
-   ](01_dcp_client_.md)
-2. [Configuration
-   ](02_configuration_.md)
-3. [Consumer / Listener
-   ](03_consumer___listener_.md)
-4. [Couchbase Client (gocbcore wrapper)
-   ](04_couchbase_client__gocbcore_wrapper__.md)
-5. [Stream
-   ](05_stream_.md)
-6. [Checkpoint
-   ](06_checkpoint_.md)
-7. [Rollback Mitigation
-   ](07_rollback_mitigation_.md)
-8. [Observer
-   ](08_observer_.md)
-9. [Membership / VBucket Discovery
-   ](09_membership___vbucket_discovery_.md)
-10. [API
-    ](10_api_.md)
+1. [Dcp Client](01_dcp_client_.md)
+2. [Configuration](02_configuration_.md)
+3. [Consumer / Listener](03_consumer___listener_.md)
+4. [Couchbase Client (gocbcore wrapper)](04_couchbase_client__gocbcore_wrapper__.md)
+5. [Stream](05_stream_.md)
+6. [Checkpoint](06_checkpoint_.md)
+7. [Rollback Mitigation](07_rollback_mitigation_.md)
+8. [Observer](08_observer_.md)
+9. [Membership / VBucket Discovery](09_membership___vbucket_discovery_.md)
+10. [API](10_api_.md)

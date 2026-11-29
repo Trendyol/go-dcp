@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -137,15 +138,145 @@ func (s *checkpoint) Save() {
 	}
 }
 
+func detectCorruptedCheckpoint(doc *models.CheckpointDocument, currentSeqNo uint64, bucketUUID string) (bool, string) {
+	if doc == nil || doc.Checkpoint == nil || doc.Checkpoint.Snapshot == nil {
+		return true, "missing checkpoint fields"
+	}
+	if doc.Corrupted {
+		return true, "corrupted checkpoint document"
+	}
+	if doc.BucketUUID != "" && bucketUUID != "" && doc.BucketUUID != bucketUUID {
+		return true, "checkpoint bucketUUID mismatch"
+	}
+	if doc.Checkpoint.SeqNo > currentSeqNo {
+		return true, "checkpoint seqNo greater than vBucket latest seqNo"
+	}
+	if doc.Checkpoint.Snapshot.StartSeqNo > doc.Checkpoint.Snapshot.EndSeqNo {
+		return true, "checkpoint snapshot startSeqNo greater than endSeqNo"
+	}
+	if doc.Checkpoint.SeqNo > 0 && doc.Checkpoint.VbUUID == 0 {
+		return true, "non-zero checkpoint seqNo with zero vbUUID"
+	}
+	if doc.Checkpoint.Snapshot.EndSeqNo > 0 && doc.Checkpoint.SeqNo > doc.Checkpoint.Snapshot.EndSeqNo {
+		return true, "checkpoint seqNo greater than snapshot endSeqNo"
+	}
+	return false, ""
+}
+
+func (s *checkpoint) findCorruptedCheckpoint(
+	dump *wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument],
+	seqNoMap *wrapper.ConcurrentSwissMap[uint16, uint64],
+) (bool, uint16, string) {
+	var (
+		found       bool
+		corruptedVB uint16
+		reason      string
+	)
+	dump.Range(func(vbID uint16, doc *models.CheckpointDocument) bool {
+		currentSeqNo, _ := seqNoMap.Load(vbID)
+		if corrupted, why := detectCorruptedCheckpoint(doc, currentSeqNo, s.bucketUUID); corrupted {
+			found = true
+			corruptedVB = vbID
+			reason = why
+			return false
+		}
+		return true
+	})
+	return found, corruptedVB, reason
+}
+
+func (s *checkpoint) resolveZeroVbUUIDs() map[uint16]gocbcore.VbUUID {
+	result := make(map[uint16]gocbcore.VbUUID)
+	if s.config.Checkpoint.AutoReset != CheckpointAutoResetTypeLatest || len(s.vbIds) == 0 {
+		return result
+	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 32)
+	)
+	for _, vbID := range s.vbIds {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(vb uint16) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			logs, err := s.client.GetFailOverLogs(vb)
+			if err != nil || len(logs) == 0 {
+				return
+			}
+			mu.Lock()
+			result[vb] = logs[0].VbUUID
+			mu.Unlock()
+		}(vbID)
+	}
+	wg.Wait()
+	return result
+}
+
+func (s *checkpoint) rollbackAllToZero(
+	seqNoMap *wrapper.ConcurrentSwissMap[uint16, uint64],
+	vBuckets int,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
+	dirtyOffsets := wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
+	resetDump := make(map[uint16]*models.CheckpointDocument, len(s.vbIds))
+	resetDirty := make(map[uint16]bool, len(s.vbIds))
+
+	// When autoReset is "latest", persist the current active VbUUID with SeqNo 0 so
+	// previously empty vBuckets are not mistaken for uninitialized checkpoints on
+	// subsequent restarts (which would cause autoReset=latest to skip offline writes).
+	zeroVbUUIDs := s.resolveZeroVbUUIDs()
+
+	for _, vbID := range s.vbIds {
+		currentSeqNo, _ := seqNoMap.Load(vbID)
+		vbUUID := zeroVbUUIDs[vbID]
+		zeroDoc := models.NewEmptyCheckpointDocument(s.bucketUUID)
+		zeroDoc.Checkpoint.VbUUID = uint64(vbUUID)
+
+		offsets.Store(vbID, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{
+				StartSeqNo: zeroDoc.Checkpoint.Snapshot.StartSeqNo,
+				EndSeqNo:   zeroDoc.Checkpoint.Snapshot.EndSeqNo,
+			},
+			VbUUID:      vbUUID,
+			SeqNo:       0,
+			LatestSeqNo: s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo),
+		})
+		resetDump[vbID] = zeroDoc
+		resetDirty[vbID] = true
+	}
+
+	anyDirtyOffset := false
+	if len(resetDump) > 0 && s.metadata != nil {
+		if err := s.metadata.Save(resetDump, resetDirty, s.bucketUUID); err != nil {
+			logger.Log.Error("error while persisting rolled-back zero checkpoints", "error", err)
+			for _, vbID := range s.vbIds {
+				dirtyOffsets.Store(vbID, true)
+			}
+			anyDirtyOffset = true
+		}
+	}
+
+	return offsets, dirtyOffsets, anyDirtyOffset
+}
+
 //nolint:funlen
 func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
 	s.loadLock.Lock()
 	defer s.loadLock.Unlock()
 
 	dump, exist, err := s.metadata.Load(s.vbIds, s.bucketUUID)
-	if err == nil {
+	storageCorrupted := false
+	switch {
+	case err == nil:
 		logger.Log.Debug("loaded checkpoint")
-	} else {
+	case s.config.Checkpoint.RollbackToZeroWhenCorrupted && errors.Is(err, metadata.ErrCorruptedCheckpoint):
+		storageCorrupted = true
+		logger.Log.Warn("corrupted checkpoint storage detected, rolling back all assigned vBuckets to zero", "error", err)
+	default:
 		logger.Log.Error("error while loading checkpoint document", "error", err)
 		panic(err)
 	}
@@ -157,6 +288,21 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 	}
 
 	vBuckets := s.client.GetNumVBuckets()
+
+	if storageCorrupted {
+		return s.rollbackAllToZero(seqNoMap, vBuckets)
+	}
+
+	if s.config.Checkpoint.RollbackToZeroWhenCorrupted {
+		if corrupted, vbID, reason := s.findCorruptedCheckpoint(dump, seqNoMap); corrupted {
+			logger.Log.Warn(
+				"rolling back all assigned vBuckets to zero due to corrupted checkpoint",
+				"vbID", vbID,
+				"reason", reason,
+			)
+			return s.rollbackAllToZero(seqNoMap, vBuckets)
+		}
+	}
 
 	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
 	dirtyOffsets := wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))

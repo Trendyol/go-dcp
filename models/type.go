@@ -154,6 +154,7 @@ type CheckpointDocumentCheckpoint struct {
 type CheckpointDocument struct {
 	Checkpoint *CheckpointDocumentCheckpoint `json:"checkpoint"`
 	BucketUUID string                        `json:"bucketUuid"`
+	Corrupted  bool                          `json:"-"`
 }
 
 func NewEmptyCheckpointDocument(bucketUUID string) *CheckpointDocument {

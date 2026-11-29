@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -80,14 +81,19 @@ func (s *fileMetadata) Load(vbIds []uint16, bucketUUID string) (*wrapper.Concurr
 
 	raw := make(map[uint16]*models.CheckpointDocument)
 	if err := sonic.Unmarshal(file, &raw); err != nil {
-		return nil, true, err
+		return nil, true, fmt.Errorf("%w: %w", ErrCorruptedCheckpoint, err)
 	}
 
 	for _, vbID := range vbIds {
-		if doc, ok := raw[vbID]; ok && doc != nil && doc.Checkpoint != nil && doc.Checkpoint.Snapshot != nil {
+		doc, ok := raw[vbID]
+		if ok && doc != nil && doc.Checkpoint != nil && doc.Checkpoint.Snapshot != nil {
 			state.Store(vbID, doc)
 		} else {
-			state.Store(vbID, models.NewEmptyCheckpointDocument(bucketUUID))
+			empty := models.NewEmptyCheckpointDocument(bucketUUID)
+			if ok {
+				empty.Corrupted = true
+			}
+			state.Store(vbID, empty)
 		}
 	}
 

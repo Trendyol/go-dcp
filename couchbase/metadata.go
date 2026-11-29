@@ -112,6 +112,7 @@ func (s *cbMetadata) Load(
 
 				if err != nil || doc == nil || doc.Checkpoint == nil || doc.Checkpoint.Snapshot == nil {
 					doc = models.NewEmptyCheckpointDocument(bucketUUID)
+					doc.Corrupted = true
 					logger.Log.Warn("corrupted checkpoint", "vbID", vbID, "key", string(id), "error", err)
 					err = nil
 				} else {

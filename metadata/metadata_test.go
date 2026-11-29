@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -224,5 +225,39 @@ func TestReadMetadata(t *testing.T) {
 	}
 	if doc, ok := loaded.Load(0); !ok || doc.Checkpoint.SeqNo != 9 {
 		t.Fatalf("unexpected doc: %+v", doc)
+	}
+}
+
+func TestFileMetadata_CorruptedDetection(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "bad.json")
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: filePath},
+		},
+	}
+	m := NewFSMetadata(cfg, 2)
+
+	if err := os.WriteFile(filePath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Load([]uint16{0, 1}, "u"); !errors.Is(err, ErrCorruptedCheckpoint) {
+		t.Fatalf("expected ErrCorruptedCheckpoint for invalid JSON file, got %v", err)
+	}
+
+	// Present entry with missing checkpoint fields is marked Corrupted; absent entry is not.
+	if err := os.WriteFile(filePath, []byte(`{"0":{"bucketUuid":"u"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, exist, err := m.Load([]uint16{0, 1}, "u")
+	if err != nil || !exist {
+		t.Fatalf("expected load success, exist=%v err=%v", exist, err)
+	}
+	if d0, _ := loaded.Load(0); !d0.Corrupted {
+		t.Fatalf("expected vb 0 to be marked Corrupted=true, got %+v", d0)
+	}
+	if d1, _ := loaded.Load(1); d1.Corrupted {
+		t.Fatalf("expected missing vb 1 not to be marked Corrupted, got %+v", d1)
 	}
 }

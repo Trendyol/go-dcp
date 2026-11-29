@@ -123,6 +123,76 @@ func TestIntegration_Rollback_NoDataLoss(t *testing.T) {
 		dcp2.Close()
 		<-done2
 	})
+
+	t.Run("rollbackToZeroWhenCorrupted replays all vBuckets and repairs storage without loop", func(t *testing.T) {
+		srcBucket := "dcp-it-rb-zero"
+		env.createBucket(t, srcBucket, "couchbase", 100, 0)
+		writer := env.connectKVClient(t, srcBucket)
+		const groupName = "it-rb-zero"
+
+		writeDocsWithOptions(t, writer, "_default", "_default", "rbz", 0, 200, `{"v":1}`, 0)
+
+		makeCfg := func(rollbackToZero bool) *config.Dcp {
+			cfg := env.baseConfig(srcBucket, groupName)
+			cfg.Metadata = config.Metadata{
+				Type:   config.MetadataTypeCouchbase,
+				Config: map[string]string{config.CouchbaseMetadataBucketConfig: metaBucket},
+			}
+			cfg.Checkpoint.Type = config.CheckpointTypeAuto
+			cfg.Checkpoint.AutoReset = "latest"
+			cfg.Checkpoint.RollbackToZeroWhenCorrupted = rollbackToZero
+			return cfg
+		}
+
+		// Phase 1: consume and persist valid checkpoints (with autoReset=earliest on initial load).
+		cfg1 := makeCfg(false)
+		cfg1.Checkpoint.AutoReset = "earliest"
+		tr1 := newEventTracker()
+		dcp1, done1 := startDcpAsync(t, cfg1, tr1.listener)
+		waitDcpReady(t, dcp1, 30*time.Second)
+		waitForCondition(t, 30*time.Second, "initial 200 docs consumed", func() bool {
+			return tr1.hasAllMutationsWithPrefix("rbz", 0, 200)
+		})
+		dcp1.Commit()
+		dcp1.Close()
+		<-done1
+
+		// Corrupt only the first 16 vBuckets (leaving the rest valid).
+		bucketUUID := getBucketUUIDViaAgent(t, writer)
+		overwriteCheckpointsForRollback(t, metaClient, groupName, bucketUUID, 16, 500)
+
+		// Phase 2: restart with RollbackToZeroWhenCorrupted=true + AutoReset=latest;
+		// ALL 200 docs across all vBuckets must replay from zero and repair storage.
+		tr2 := newEventTracker()
+		dcp2, done2 := startDcpAsync(t, makeCfg(true), tr2.listener)
+		waitDcpReady(t, dcp2, 30*time.Second)
+		waitForCondition(t, 45*time.Second, "all 200 docs replayed from zero after corruption", func() bool {
+			return tr2.hasAllMutationsWithPrefix("rbz", 0, 200)
+		})
+		dcp2.Commit()
+		dcp2.Close()
+		<-done2
+
+		// Phase 3: write 50 new docs and restart again; repaired checkpoints must NOT
+		// trigger another rollback loop or replay phase-1 docs.
+		writeDocsWithOptions(t, writer, "_default", "_default", "afterrepair", 0, 50, `{"v":2}`, 0)
+
+		tr3 := newEventTracker()
+		dcp3, done3 := startDcpAsync(t, makeCfg(true), tr3.listener)
+		waitDcpReady(t, dcp3, 30*time.Second)
+		waitForCondition(t, 45*time.Second, "only 50 post-repair docs delivered", func() bool {
+			return tr3.hasAllMutationsWithPrefix("afterrepair", 0, 50)
+		})
+		dcp3.Close()
+		<-done3
+
+		snap3 := tr3.snapshotMutationKeys()
+		for k := range snap3 {
+			if strings.HasPrefix(k, "rbz-") {
+				t.Fatalf("unexpected rollback loop replayed %q after checkpoints were repaired", k)
+			}
+		}
+	})
 }
 
 func recoverAndRebalanceCluster(t *testing.T, env *clusterEnv, targetOTPNode string) {

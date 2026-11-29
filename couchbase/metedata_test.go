@@ -178,4 +178,10 @@ func TestCBMetadata_Errors(t *testing.T) {
 	if err != nil || exist || loaded.Count() != 2 {
 		t.Fatalf("unexpected load result for path-not-found/null: exist=%v count=%d err=%v", exist, loaded.Count(), err)
 	}
+	if d0, _ := loaded.Load(0); d0.Corrupted {
+		t.Fatalf("expected missing vb 0 not to be marked Corrupted, got %+v", d0)
+	}
+	if d1, _ := loaded.Load(1); !d1.Corrupted {
+		t.Fatalf("expected null JSON vb 1 to be marked Corrupted=true, got %+v", d1)
+	}
 }

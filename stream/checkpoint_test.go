@@ -9,6 +9,7 @@ import (
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/stream/offset"
 	"github.com/Trendyol/go-dcp/wrapper"
@@ -354,4 +355,152 @@ func TestCheckpoint_HardFailoverAndBucketUUIDMismatch(t *testing.T) {
 	if o1, _ := offsets.Load(1); o1.SeqNo != 0 {
 		t.Fatalf("expected mismatched bucketUUID checkpoint reset to 0, got %d", o1.SeqNo)
 	}
+}
+
+func TestDetectCorruptedCheckpoint(t *testing.T) {
+	valid := &models.CheckpointDocument{
+		BucketUUID: "b1",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 10, SeqNo: 5,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+		},
+	}
+	if bad, why := detectCorruptedCheckpoint(valid, 10, "b1"); bad {
+		t.Fatalf("valid doc flagged corrupted: %s", why)
+	}
+	if bad, why := detectCorruptedCheckpoint(models.NewEmptyCheckpointDocument("b1"), 0, "b1"); bad {
+		t.Fatalf("empty doc flagged corrupted: %s", why)
+	}
+
+	corruptDocs := []*models.CheckpointDocument{
+		nil,
+		{BucketUUID: "b1", Corrupted: true, Checkpoint: valid.Checkpoint},
+		{BucketUUID: "b-old", Checkpoint: valid.Checkpoint},
+		{BucketUUID: "b1", Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 10, SeqNo: 20, Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 20},
+		}},
+		{BucketUUID: "b1", Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 10, SeqNo: 5, Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 10, EndSeqNo: 5},
+		}},
+		{BucketUUID: "b1", Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 0, SeqNo: 5, Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+		}},
+		{BucketUUID: "b1", Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 10, SeqNo: 9, Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 5},
+		}},
+	}
+	for i, doc := range corruptDocs {
+		if bad, _ := detectCorruptedCheckpoint(doc, 10, "b1"); !bad {
+			t.Errorf("case %d: expected corrupted=true for %+v", i, doc)
+		}
+	}
+}
+
+func TestCheckpoint_RollbackToZeroWhenCorrupted_RepairsStorageAndIgnoresAutoResetLatest(t *testing.T) {
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](3)
+	dump.Store(0, &models.CheckpointDocument{
+		BucketUUID: "b1",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 10, SeqNo: 5, Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+		},
+	})
+	dump.Store(1, &models.CheckpointDocument{
+		BucketUUID: "b1",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: 11, SeqNo: 99, Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 90, EndSeqNo: 100},
+		},
+	})
+	dump.Store(2, models.NewEmptyCheckpointDocument("b1"))
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](3)
+	seqNos.Store(0, 20)
+	seqNos.Store(1, 10)
+	seqNos.Store(2, 30)
+
+	meta := &fakeCheckpointMetadata{loadState: dump, loadExist: true}
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{AutoReset: CheckpointAutoResetTypeLatest, RollbackToZeroWhenCorrupted: true},
+		Dcp:        config.ExternalDcp{Mode: config.DcpModeFinite},
+	}
+	fc := &fakeCheckpointClient{
+		numVBuckets:  3,
+		seqNos:       seqNos,
+		failoverLogs: map[uint16][]gocbcore.FailoverEntry{0: {{VbUUID: 100}}, 1: {{VbUUID: 101}}, 2: {{VbUUID: 102}}},
+	}
+	cp := NewCheckpoint(nil, []uint16{0, 1, 2}, fc, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+	cp.bucketUUID = "b1"
+
+	offsets, _, anyDirty := cp.Load()
+	if anyDirty || meta.saveCalls.Load() != 1 || len(meta.savedDump) != 3 {
+		t.Fatalf("unexpected repair state: anyDirty=%v calls=%d saved=%d", anyDirty, meta.saveCalls.Load(), len(meta.savedDump))
+	}
+	for _, vb := range []uint16{0, 1, 2} {
+		off, ok := offsets.Load(vb)
+		wantLatest, _ := seqNos.Load(vb)
+		wantUUID := gocbcore.VbUUID(100 + vb)
+		if !ok || off.SeqNo != 0 || off.VbUUID != wantUUID || off.StartSeqNo != 0 || off.EndSeqNo != 0 || off.LatestSeqNo != wantLatest {
+			t.Fatalf("vb %d not cleanly rolled back to zero with active VbUUID: %+v", vb, off)
+		}
+		if saved := meta.savedDump[vb]; saved == nil || saved.Checkpoint.SeqNo != 0 ||
+			saved.Checkpoint.VbUUID != uint64(wantUUID) || saved.BucketUUID != "b1" {
+			t.Fatalf("vb %d not persisted as clean zero doc: %+v", vb, saved)
+		}
+	}
+
+	reloaded := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](3)
+	for vb, doc := range meta.savedDump {
+		reloaded.Store(vb, doc)
+	}
+	seqNos.Store(2, 50)
+	cp2 := NewCheckpoint(nil, []uint16{0, 1, 2}, fc, &fakeCheckpointMetadata{loadState: reloaded, loadExist: true},
+		cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+	cp2.bucketUUID = "b1"
+	if o2, _ := func() (*models.Offset, bool) { o, _, _ := cp2.Load(); return o.Load(2) }(); o2.SeqNo != 0 || o2.VbUUID != 102 {
+		t.Fatalf("expected vb 2 to resume at seqNo 0 without skipping offline writes, got %+v", o2)
+	}
+}
+
+func TestCheckpoint_RollbackToZeroWhenCorrupted_StorageErrorAndSaveRetry(t *testing.T) {
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqNos.Store(0, 15)
+	seqNos.Store(1, 25)
+
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{RollbackToZeroWhenCorrupted: true},
+	}
+
+	t.Run("ErrCorruptedCheckpoint rolls all vbIds to zero and marks dirty on save failure", func(t *testing.T) {
+		meta := &fakeCheckpointMetadata{
+			loadErr: errors.Join(metadata.ErrCorruptedCheckpoint, errors.New("bad json")),
+			saveErr: errors.New("transient save fail"),
+		}
+		cp := NewCheckpoint(nil, []uint16{0, 1}, &fakeCheckpointClient{numVBuckets: 2, seqNos: seqNos},
+			meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+		cp.bucketUUID = "b1"
+
+		offsets, dirty, anyDirty := cp.Load()
+		if !anyDirty {
+			t.Fatal("expected anyDirty=true when immediate repair save failed")
+		}
+		for _, vb := range []uint16{0, 1} {
+			if off, ok := offsets.Load(vb); !ok || off.SeqNo != 0 {
+				t.Fatalf("vb %d expected seqNo 0, got %+v", vb, off)
+			}
+			if d, _ := dirty.Load(vb); !d {
+				t.Fatalf("vb %d expected dirty=true after save failure", vb)
+			}
+		}
+	})
+
+	t.Run("transient non-corruption load error still panics", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on transient storage error")
+			}
+		}()
+		meta := &fakeCheckpointMetadata{loadErr: errors.New("network timeout")}
+		cp := NewCheckpoint(nil, []uint16{0}, &fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos},
+			meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+		cp.Load()
+	})
 }

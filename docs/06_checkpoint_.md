@@ -30,10 +30,11 @@ You can also set `metadata.readOnly: true` to load existing checkpoints without 
 
 ```yaml
 checkpoint:
-  type: auto           # "auto" or "manual" (default: auto)
-  autoReset: earliest  # "earliest" or "latest" when no checkpoint exists (default: earliest)
-  interval: 1m         # Auto-save interval (default: 1m)
-  timeout: 1m          # Timeout for metadata load/save/clear operations (default: 1m)
+  type: auto                         # "auto" or "manual" (default: auto)
+  autoReset: earliest                # "earliest" or "latest" when no checkpoint exists (default: earliest)
+  interval: 1m                       # Auto-save interval (default: 1m)
+  timeout: 1m                        # Timeout for metadata load/save/clear operations (default: 1m)
+  rollbackToZeroWhenCorrupted: false # Roll all assigned vBuckets back to 0 and repair storage if any checkpoint is corrupted (default: false)
 
 metadata:
   type: couchbase
@@ -119,6 +120,7 @@ When `Stream.Open()` starts, `Checkpoint.Load()` runs automatically:
     *   **Empty checkpoint + `checkpoint.autoReset: latest`:** Fetches the vBucket's failover log and initializes the starting offset to the server's current `SeqNo` (and `failOverLogs[0].VbUUID`), marking non-zero seqNos dirty so they get persisted.
     *   **Empty checkpoint + `checkpoint.autoReset: earliest` (default):** Starts from `SeqNo: 0`.
     *   **Saved `SeqNo > currentSeqNo`** (e.g., after a hard failover on the server): Logs a warning and defers to Couchbase DCP rollback during `OpenStream` (also clamping `LatestSeqNo >= SeqNo` in finite mode so Couchbase performs rollback cleanly instead of rejecting with `ENGINE_ERANGE`).
+    *   **`checkpoint.rollbackToZeroWhenCorrupted: true`:** If any assigned vBucket checkpoint is corrupted (unparseable JSON, missing fields, `BucketUUID` mismatch, `SeqNo > currentSeqNo`, invalid snapshot bounds, or `SeqNo > 0` with `VbUUID == 0`), rolls **all** assigned vBuckets back to `SeqNo: 0` (even when `autoReset: latest`) and persists clean zero checkpoints to repair storage so subsequent restarts do not re-trigger rollback loops. Transient network/I/O load errors still fail rather than rolling back.
 
 ```mermaid
 sequenceDiagram

@@ -37,6 +37,7 @@ type InternalDcpMutation struct {
 	EventTime time.Time
 	*gocbcore.DcpMutation
 	Offset         *Offset
+	Xattrs         map[string][]byte
 	CollectionName string
 }
 
@@ -44,11 +45,20 @@ func (i *InternalDcpMutation) IsCreated() bool {
 	return i.RevNo == 1
 }
 
+func (i *InternalDcpMutation) HasXattrs() bool {
+	return len(i.Xattrs) > 0
+}
+
 type InternalDcpDeletion struct {
 	EventTime time.Time
 	*gocbcore.DcpDeletion
 	Offset         *Offset
+	Xattrs         map[string][]byte
 	CollectionName string
+}
+
+func (i *InternalDcpDeletion) HasXattrs() bool {
+	return len(i.Xattrs) > 0
 }
 
 type InternalDcpExpiration struct {

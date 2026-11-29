@@ -268,11 +268,19 @@ func TestClient_SanitizeAndIPv6Resolution(t *testing.T) {
 }
 
 func TestClient_ResolveDcpOpenFlags(t *testing.T) {
-	if got := resolveDcpOpenFlags(false); got != memd.DcpOpenFlagProducer {
-		t.Fatalf("resolveDcpOpenFlags(false) = %v, want %v", got, memd.DcpOpenFlagProducer)
+	if got := resolveDcpOpenFlags(false, false); got != memd.DcpOpenFlagProducer {
+		t.Fatalf("resolveDcpOpenFlags(false, false) = %v, want %v", got, memd.DcpOpenFlagProducer)
 	}
-	want := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes
-	if got := resolveDcpOpenFlags(true); got != want {
-		t.Fatalf("resolveDcpOpenFlags(true) = %v, want %v", got, want)
+	wantExpiry := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes
+	if got := resolveDcpOpenFlags(true, false); got != wantExpiry {
+		t.Fatalf("resolveDcpOpenFlags(true, false) = %v, want %v", got, wantExpiry)
+	}
+	wantXattr := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeXattrs
+	if got := resolveDcpOpenFlags(false, true); got != wantXattr {
+		t.Fatalf("resolveDcpOpenFlags(false, true) = %v, want %v", got, wantXattr)
+	}
+	wantBoth := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes | memd.DcpOpenFlagIncludeXattrs
+	if got := resolveDcpOpenFlags(true, true); got != wantBoth {
+		t.Fatalf("resolveDcpOpenFlags(true, true) = %v, want %v", got, wantBoth)
 	}
 }

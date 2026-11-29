@@ -10,6 +10,8 @@ import (
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/memd"
+	"github.com/golang/snappy"
 )
 
 func TestObserverMetric_DirectAdds(t *testing.T) {
@@ -340,5 +342,57 @@ func TestObserver_StaleRetiredBranchDoesNotLatchInvalidAndStartupPrevZeroResets(
 	obs2.Mutation(gocbcore.DcpMutation{SeqNo: 5, Cas: uint64(time.Now().UnixNano())})
 	if forwarded != 2 {
 		t.Fatalf("stale retired/ancestor branch latched drop on healthy branch 300: forwarded=%d, want 2", forwarded)
+	}
+}
+
+func TestObserver_DecodesXattrsAndCompressedPayloads(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	var received []models.ListenerArgs
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		received = append(received, args)
+	}, func(models.DcpStreamEndContext) {})
+
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 10})
+	nowCas := uint64(time.Now().UnixNano())
+
+	rawMut := buildRawXattrPayload([]xattrPair{
+		{key: "meta", val: []byte(`{"env":"prod"}`)},
+		{key: "_app", val: []byte(`{"v":1}`)},
+	}, []byte(`{"orderId":42}`))
+	obs.Mutation(gocbcore.DcpMutation{
+		SeqNo: 2, Cas: nowCas, Key: []byte("order-42"),
+		Value:    snappy.Encode(nil, rawMut),
+		Datatype: uint8(memd.DatatypeFlagXattrs | memd.DatatypeFlagCompressed | memd.DatatypeFlagJSON),
+	})
+
+	rawDel := buildRawXattrPayload([]xattrPair{{key: "_app", val: []byte(`{"deletedBy":"gc"}`)}}, nil)
+	obs.Deletion(gocbcore.DcpDeletion{
+		SeqNo: 3, Cas: nowCas, Key: []byte("order-42"),
+		Value:    snappy.Encode(nil, rawDel),
+		Datatype: uint8(memd.DatatypeFlagXattrs | memd.DatatypeFlagCompressed),
+	})
+
+	malformed := []byte{0x00, 0x00, 0x00, 0xFF}
+	obs.Mutation(gocbcore.DcpMutation{
+		SeqNo: 4, Cas: nowCas, Key: []byte("bad-xattr"),
+		Value: malformed, Datatype: uint8(memd.DatatypeFlagXattrs),
+	})
+
+	mutEv, ok := received[1].Event.(models.DcpMutation)
+	if !ok || string(mutEv.Value) != `{"orderId":42}` || !mutEv.HasXattrs() ||
+		string(mutEv.Xattrs["meta"]) != `{"env":"prod"}` || string(mutEv.Xattrs["_app"]) != `{"v":1}` ||
+		mutEv.Datatype != uint8(memd.DatatypeFlagJSON) {
+		t.Fatalf("unexpected decoded mutation: %+v", received[1].Event)
+	}
+
+	delEv, ok := received[2].Event.(models.DcpDeletion)
+	if !ok || delEv.Value != nil || !delEv.HasXattrs() ||
+		string(delEv.Xattrs["_app"]) != `{"deletedBy":"gc"}` || delEv.Datatype != 0 {
+		t.Fatalf("unexpected decoded deletion: %+v", received[2].Event)
+	}
+
+	badEv, ok := received[3].Event.(models.DcpMutation)
+	if !ok || badEv.HasXattrs() || string(badEv.Value) != string(malformed) {
+		t.Fatalf("expected malformed event delivered with raw bytes, got %+v", received[3].Event)
 	}
 }

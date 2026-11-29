@@ -92,6 +92,23 @@ func TestInternalDcpMutation_IsCreated(t *testing.T) {
 	if updated.IsCreated() {
 		t.Fatal("expected RevNo=2 to be IsCreated=false")
 	}
+
+	if created.HasXattrs() {
+		t.Fatal("expected HasXattrs=false when Xattrs is nil")
+	}
+	withXattr := &InternalDcpMutation{Xattrs: map[string][]byte{"meta": []byte(`{"a":1}`)}}
+	if !withXattr.HasXattrs() {
+		t.Fatal("expected HasXattrs=true when Xattrs is non-empty")
+	}
+
+	delNoXattr := &InternalDcpDeletion{}
+	if delNoXattr.HasXattrs() {
+		t.Fatal("expected deletion HasXattrs=false when Xattrs is nil")
+	}
+	delWithXattr := &InternalDcpDeletion{Xattrs: map[string][]byte{"_sync": []byte(`{}`)}}
+	if !delWithXattr.HasXattrs() {
+		t.Fatal("expected deletion HasXattrs=true when Xattrs is non-empty")
+	}
 }
 
 func TestNewEmptyCheckpointDocument(t *testing.T) {

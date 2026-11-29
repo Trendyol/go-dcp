@@ -173,6 +173,11 @@ func (e *clusterEnv) getPoolsDefault(t *testing.T) cbPoolsDefault {
 
 func (e *clusterEnv) createBucket(t *testing.T, name, bucketType string, ramMB, replicas int) {
 	t.Helper()
+	e.createBucketWithCompression(t, name, bucketType, ramMB, replicas, "")
+}
+
+func (e *clusterEnv) createBucketWithCompression(t *testing.T, name, bucketType string, ramMB, replicas int, compressionMode string) {
+	t.Helper()
 	// Delete any leftover bucket with the same name first and wait until RAM is reclaimed.
 	_ = e.deleteBucketIgnoreNotFound(name)
 	e.waitBucketDeleted(name, 30*time.Second)
@@ -183,6 +188,9 @@ func (e *clusterEnv) createBucket(t *testing.T, name, bucketType string, ramMB, 
 		"ramQuotaMB":    {fmt.Sprintf("%d", ramMB)},
 		"replicaNumber": {fmt.Sprintf("%d", replicas)},
 		"flushEnabled":  {"1"},
+	}
+	if compressionMode != "" {
+		form.Set("compressionMode", compressionMode)
 	}
 	e.mustREST(t, http.MethodPost, "/pools/default/buckets", form)
 

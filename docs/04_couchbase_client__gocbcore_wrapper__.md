@@ -16,9 +16,10 @@ The `couchbase` package handles:
 
 *   **Connections (`Connect`, `DcpConnect`, `Close`, `DcpClose`):**
     *   `Connect()` creates a `gocbcore.Agent` for the source bucket (`agent`), plus a separate metadata `gocbcore.Agent` (`metaAgent`) whenever Couchbase metadata/membership points to a different bucket, hosts, credentials, or TLS configuration. When metadata uses the same cluster/bucket/credentials, `metaAgent` reuses `agent` to avoid duplicate connections.
-    *   `DcpConnect(useExpiryOpcode, useChangeStreams)` creates the `gocbcore.DCPAgent` with compression enabled, collection support, configured buffer/queue sizes, and `dcp.config.priority` (`low` / `medium` / `high`).
-*   **DCP Feature Negotiation (automatic by Couchbase Server version):**
+    *   `DcpConnect(useExpiryOpcode, useChangeStreams)` creates the `gocbcore.DCPAgent` with Snappy wire compression (`!dcp.config.disableCompression`), collection support, configured buffer/queue sizes, and `dcp.config.priority` (`low` / `medium` / `high`).
+*   **DCP Feature Negotiation (automatic by Couchbase Server version & config):**
     *   **Expirations (`>= 6.5.0`):** Enables `DCPConfig.UseExpiryOpcode = true` **and** passes `memd.DcpOpenFlagIncludeDeleteTimes` on `CreateDcpAgent` (`resolveDcpOpenFlags`). Couchbase Server `6.5+` requires both flags to emit distinct `DCP_EXPIRATION` events (and delete times) instead of downgrading expirations to `DCP_DELETION`.
+    *   **Extended Attributes (`dcp.config.includeXattrs: true`):** Passes `memd.DcpOpenFlagIncludeXattrs` on `CreateDcpAgent`. When Couchbase sends packets with `DatatypeFlagCompressed` and/or `DatatypeFlagXattrs`, decompression always runs on the full combined `[xattr_section || body]` payload first before parsing XATTR entries and stripping the XATTR prefix from `event.Value`.
     *   **Change Streams (`>= 7.2.0` + Magma):** Enables `DCPConfig.UseChangeStreams = true` for Magma buckets unless `dcp.config.disableChangeStreams: true`.
 *   **Stream Control & Automatic Rollback Recovery (`OpenStream`, `CloseStream`):**
     *   Opens per-vBucket DCP streams with collection filter options when collections are supported.

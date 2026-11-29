@@ -262,6 +262,21 @@ func (so *observer) IsInSnapshotMarker(seqNo uint64) bool {
 	return isIn
 }
 
+func (so *observer) decodeEventPayload(seqNo uint64, value []byte, datatype uint8) ([]byte, map[string][]byte, uint8) {
+	body, xattrs, outDatatype, err := decodeDcpPayload(value, datatype)
+	if err != nil {
+		logger.Log.Error(
+			"error while decoding dcp payload",
+			"vbID", so.vbID,
+			"seqNo", seqNo,
+			"datatype", datatype,
+			"error", err,
+		)
+		return value, nil, datatype
+	}
+	return body, xattrs, outDatatype
+}
+
 func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 	if !so.canForward(event.SeqNo, false) {
 		return
@@ -273,6 +288,10 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		body, xattrs, outDatatype := so.decodeEventPayload(event.SeqNo, event.Value, event.Datatype)
+		event.Value = body
+		event.Datatype = outDatatype
+
 		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpMutation{
 				DcpMutation: &event,
@@ -282,6 +301,7 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
+				Xattrs:         xattrs,
 				CollectionName: so.convertToCollectionName(event.CollectionID),
 				EventTime:      eventTime,
 			},
@@ -302,6 +322,10 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		body, xattrs, outDatatype := so.decodeEventPayload(event.SeqNo, event.Value, event.Datatype)
+		event.Value = body
+		event.Datatype = outDatatype
+
 		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpDeletion{
 				DcpDeletion: &event,
@@ -311,6 +335,7 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
+				Xattrs:         xattrs,
 				CollectionName: so.convertToCollectionName(event.CollectionID),
 				EventTime:      eventTime,
 			},

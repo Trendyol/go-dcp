@@ -6,7 +6,7 @@ Think of the `Observer` as a dedicated quality-control and prep station on each 
 
 1.  Receives raw `gocbcore` DCP callbacks (`SnapshotMarker`, `Mutation`, `Deletion`, `Expiration`, `SeqNoAdvanced`, collection/scope events, `OSOSnapshot`, and `End`).
 2.  Applies per-vBucket gating: checks shutdown state, waits for rollback mitigation persistence (`waitRollbackMitigation`), applies optional catchup filtering (`needCatchup`), and enforces `dcp.listener.skipUntil`.
-3.  Verifies snapshot boundaries (`IsInSnapshotMarker`) and wraps raw `gocbcore` events into `go-dcp` models with `Offset` (`SnapshotMarker`, `VbUUID`, `SeqNo`, `LatestSeqNo`), resolved `CollectionName`, and `EventTime`.
+3.  Verifies snapshot boundaries (`IsInSnapshotMarker`), decodes Snappy/XATTR framing via `decodeDcpPayload` (`couchbase/xattr.go`) — decompressing first if `DatatypeFlagCompressed` is set and splitting `Xattrs` from clean document body `Value` if `DatatypeFlagXattrs` is set (zero-alloc fast path when neither flag is set) — and wraps raw `gocbcore` events into `go-dcp` models with `Offset`, `Xattrs`, resolved `CollectionName`, and `EventTime`.
 4.  Optionally opens a tracing span and forwards `models.ListenerArgs` to the [Stream](05_stream_.md).
 5.  Maintains lock-free atomic event counters (`TotalMutations`, `TotalDeletions`, `TotalExpirations`) exposed via Prometheus metrics.
 

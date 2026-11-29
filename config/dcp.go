@@ -76,6 +76,8 @@ type DCPListener struct {
 type ExternalDcpConfig struct {
 	Priority             string `yaml:"priority"`
 	DisableChangeStreams bool   `yaml:"disableChangeStreams"`
+	IncludeXattrs        bool   `yaml:"includeXattrs"`
+	DisableCompression   bool   `yaml:"disableCompression"`
 }
 
 type ExternalDcp struct {

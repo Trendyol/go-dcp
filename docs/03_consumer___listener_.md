@@ -87,7 +87,8 @@ func listener(ctx *models.ListenerContext) {
 Useful fields available on `DcpMutation`, `DcpDeletion`, and `DcpExpiration`:
 
 *   `Key ([]byte)` — document ID.
-*   `Value ([]byte)` — document payload (on mutations, and xattrs/values on deletions if present).
+*   `Value ([]byte)` — clean decompressed document body (on mutations; nil/empty on deletions or xattr-only documents). Even when `dcp.config.includeXattrs: true`, XATTR binary framing is stripped so `Value` always contains only the body.
+*   `Xattrs (map[string][]byte)` & `HasXattrs() bool` (on `models.DcpMutation` and `models.DcpDeletion`) — parsed Couchbase Extended Attributes (user and system XATTRs) when `dcp.config.includeXattrs: true`; `nil` otherwise.
 *   `VbID (uint16)`, `SeqNo (uint64)`, `Cas (uint64)`, `RevNo (uint64)`.
 *   `CollectionName (string)` — resolved collection name (defaults to `_default`).
 *   `EventTime (time.Time)` — timestamp derived from the document CAS.

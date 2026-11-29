@@ -2,10 +2,14 @@ package couchbase
 
 import (
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
@@ -159,4 +163,98 @@ func TestHTTPClient_ErrorPaths(t *testing.T) {
 			t.Fatal("expected dial error")
 		}
 	})
+}
+
+func TestHTTPClient_Non2xxAndTimeout(t *testing.T) {
+	t.Run("non-2xx status code returns error instead of silent empty bucketInfo", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Forbidden"}`))
+		}))
+		defer srv.Close()
+
+		hc := NewHTTPClient(&config.Dcp{BucketName: "ephemeral-bucket"}, &mockClient{
+			PingFunc: func() (*models.PingResult, error) {
+				return &models.PingResult{MgmtEndpoint: srv.URL}, nil
+			},
+		})
+		_ = hc.Connect()
+		if _, err := hc.GetBucketInfo(); err == nil {
+			t.Fatal("expected error on HTTP 403 response")
+		}
+	})
+
+	t.Run("slow server respects timeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(300 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"bucketType":"membase"}`))
+		}))
+		defer srv.Close()
+
+		hc := NewHTTPClient(&config.Dcp{BucketName: "b", ConnectionTimeout: 40 * time.Millisecond}, &mockClient{
+			PingFunc: func() (*models.PingResult, error) {
+				return &models.PingResult{MgmtEndpoint: srv.URL}, nil
+			},
+		})
+		_ = hc.Connect()
+		if _, err := hc.GetBucketInfo(); err == nil {
+			t.Fatal("expected timeout error from slow HTTP server")
+		}
+	})
+}
+
+func TestHTTPClient_TLSWithCustomRootCAE2E(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pools":
+			_, _ = w.Write([]byte(`{"implementationVersion":"7.6.5-1000-enterprise"}`))
+		case "/pools/default/buckets/my%20bucket", "/pools/default/buckets/my bucket":
+			_, _ = w.Write([]byte(`{"bucketType":"ephemeral","storageBackend":"couchstore"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "tls-ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw})
+	if err := os.WriteFile(caPath, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Dcp{
+		Username:         "u",
+		Password:         "p",
+		BucketName:       "my bucket",
+		SecureConnection: true,
+		RootCAPath:       caPath,
+	}
+	hc := NewHTTPClient(cfg, &mockClient{
+		PingFunc: func() (*models.PingResult, error) {
+			return &models.PingResult{MgmtEndpoint: tlsSrv.URL}, nil
+		},
+	})
+	if err := hc.Connect(); err != nil {
+		t.Fatal(err)
+	}
+
+	ver, err := hc.GetVersion()
+	if err != nil || !ver.Equal(&Version{7, 6, 5, 1000}) {
+		t.Fatalf("TLS GetVersion failed: ver=%+v err=%v", ver, err)
+	}
+	info, err := hc.GetBucketInfo()
+	if err != nil || !info.IsEphemeral() {
+		t.Fatalf("TLS GetBucketInfo failed: info=%+v err=%v", info, err)
+	}
+
+	// Refuses plaintext http:// endpoint when SecureConnection is true.
+	plainHC := NewHTTPClient(cfg, &mockClient{
+		PingFunc: func() (*models.PingResult, error) {
+			return &models.PingResult{MgmtEndpoint: "http://127.0.0.1:8091"}, nil
+		},
+	})
+	_ = plainHC.Connect()
+	if _, err := plainHC.GetVersion(); err == nil {
+		t.Fatal("expected error refusing plaintext endpoint when secureConnection=true")
+	}
 }

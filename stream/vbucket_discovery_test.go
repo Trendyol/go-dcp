@@ -76,3 +76,28 @@ func TestVBucketDiscovery_UnknownMembershipPanics(t *testing.T) {
 	cfg.Dcp.Group.Membership.Type = "unknown-type"
 	NewVBucketDiscovery(nil, cfg, 8, EventBus.New())
 }
+
+func TestVBucketDiscovery_OverscaledAndInvalidMembershipNoPanic(t *testing.T) {
+	// TotalMembers (6) > vBucketNumber (4): member 6 receives 0 vBuckets cleanly without panicking.
+	cfg := &config.Dcp{}
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 6
+	cfg.Dcp.Group.Membership.TotalMembers = 6
+
+	vbd := NewVBucketDiscovery(nil, cfg, 4, EventBus.New())
+	defer vbd.Close()
+	if ids := vbd.Get(); len(ids) != 0 {
+		t.Fatalf("expected 0 vBuckets for overscaled member, got %v", ids)
+	}
+
+	// Invalid membership info (TotalMembers=0) returns nil instead of dividing by zero.
+	badCfg := &config.Dcp{}
+	badCfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	badCfg.Dcp.Group.Membership.MemberNumber = 0
+	badCfg.Dcp.Group.Membership.TotalMembers = 0
+	badVBD := NewVBucketDiscovery(nil, badCfg, 4, EventBus.New())
+	defer badVBD.Close()
+	if ids := badVBD.Get(); ids != nil {
+		t.Fatalf("expected nil for invalid membership, got %v", ids)
+	}
+}

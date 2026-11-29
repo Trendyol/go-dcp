@@ -148,20 +148,34 @@ func TestCBMetadata_Errors(t *testing.T) {
 	}
 	meta := NewCBMetadata(&mockClient{GetNumVBucketsFunc: func() int { return 2 }}, cfg)
 
-	deleteDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) error {
+	// Clear skips StatusKeyNotFound and joins real errors across remaining vBuckets.
+	deleteDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) error {
+		if bytes.HasSuffix(id, []byte(":0")) {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
+		}
 		return errors.New("delete failed")
 	}
-	if err := meta.Clear([]uint16{0}); err == nil {
-		t.Fatal("expected Clear error")
+	if err := meta.Clear([]uint16{0, 1}); err == nil {
+		t.Fatal("expected Clear error for vb 1 after skipping missing vb 0")
 	}
 
+	// Non-KeyNotFound error in Load returns error cleanly instead of panicking.
 	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string) ([]byte, error) {
 		return nil, errors.New("unexpected kv error")
 	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic on fatal Load error")
+	if _, _, err := meta.Load([]uint16{0}, "buuid"); err == nil {
+		t.Fatal("expected error on fatal Load error")
+	}
+
+	// ErrPathNotFound and null/empty JSON checkpoint documents are treated cleanly.
+	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string) ([]byte, error) {
+		if bytes.HasSuffix(id, []byte(":0")) {
+			return nil, gocbcore.ErrPathNotFound
 		}
-	}()
-	_, _, _ = meta.Load([]uint16{0}, "buuid")
+		return []byte("null"), nil
+	}
+	loaded, exist, err := meta.Load([]uint16{0, 1}, "buuid")
+	if err != nil || exist || loaded.Count() != 2 {
+		t.Fatalf("unexpected load result for path-not-found/null: exist=%v count=%d err=%v", exist, loaded.Count(), err)
+	}
 }

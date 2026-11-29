@@ -7,6 +7,7 @@ import (
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/models"
 )
 
 type HealthCheck interface {
@@ -65,7 +66,12 @@ func (h *healthCheck) Stop() {
 func (h *healthCheck) run(ctx context.Context) {
 	defer h.wg.Done()
 
-	ticker := time.NewTicker(h.config.Interval)
+	interval := h.config.Interval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -79,6 +85,17 @@ func (h *healthCheck) run(ctx context.Context) {
 	}
 }
 
+type contextPinger interface {
+	pingWithContext(ctx context.Context) (*models.PingResult, error)
+}
+
+func (h *healthCheck) ping(ctx context.Context) (*models.PingResult, error) {
+	if cp, ok := h.client.(contextPinger); ok {
+		return cp.pingWithContext(ctx)
+	}
+	return h.client.Ping()
+}
+
 func (h *healthCheck) performHealthCheck(ctx context.Context) {
 	const maxRetries = 5
 	retryInterval := h.retryInterval
@@ -87,9 +104,19 @@ func (h *healthCheck) performHealthCheck(ctx context.Context) {
 	}
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		_, err := h.client.Ping()
+		if ctx.Err() != nil {
+			logger.Log.Info("Health check canceled.")
+			return
+		}
+
+		_, err := h.ping(ctx)
 		if err == nil {
 			logger.Log.Trace("Health check success")
+			return
+		}
+
+		if ctx.Err() != nil {
+			logger.Log.Info("Health check canceled during ping.")
 			return
 		}
 

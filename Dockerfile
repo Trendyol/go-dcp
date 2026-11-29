@@ -1,4 +1,4 @@
-FROM golang:1.24-alpine as builder
+FROM golang:1.24.5-alpine AS builder
 
 WORKDIR /project
 
@@ -6,20 +6,17 @@ COPY . .
 
 WORKDIR /project/example
 
-RUN rm ./config.yml
-RUN mv ./config_k8s_default.yml ./config.yml
-
 RUN go mod download
-RUN CGO_ENABLED=0 go build -a -o dcp main.go
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dcp main.go
 
-FROM alpine:3.17.0
+FROM alpine:3.21
 
 WORKDIR /app
 
 RUN apk --no-cache add ca-certificates
 
-USER nobody
-COPY --from=builder --chown=nobody:nobody /project/example/dcp .
-COPY --from=builder --chown=nobody:nobody /project/example/config.yml ./config.yml
+COPY --from=builder --chmod=0555 /project/example/dcp ./dcp
+
+USER 65532:65532
 
 ENTRYPOINT ["./dcp"]

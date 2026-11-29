@@ -89,22 +89,34 @@ func TestRollbackMitigation_LoadVbUUIDMap(t *testing.T) {
 	rm.persistedSeqNos.Store(persisted)
 	rm.vbUUIDMap.Store(wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](2))
 
-	rm.loadVbUUIDMap()
+	if err := rm.loadVbUUIDMap(make(chan struct{})); err != nil {
+		t.Fatalf("loadVbUUIDMap failed: %v", err)
+	}
 
 	if u, ok := rm.vbUUIDMap.Load().Load(1); !ok || u != 101 {
 		t.Fatalf("vbUUID[1] = %d (%v), want 101", u, ok)
 	}
 
-	// Failure panics.
+	// Empty failover logs returns error without panicking.
+	mc.GetFailOverLogsFunc = func(uint16) ([]gocbcore.FailoverEntry, error) {
+		return nil, nil
+	}
+	if err := rm.loadVbUUID(0); err == nil {
+		t.Fatal("expected error for empty failover logs")
+	}
+
+	// Failure returns error cleanly (does not panic inside background goroutine).
 	mc.GetFailOverLogsFunc = func(uint16) ([]gocbcore.FailoverEntry, error) {
 		return nil, errors.New("failover log error")
 	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic on loadVbUUIDMap error")
-		}
-	}()
-	rm.loadVbUUIDMap()
+	if err := rm.loadVbUUIDMap(make(chan struct{})); err == nil {
+		t.Fatal("expected error from loadVbUUIDMap")
+	}
+
+	// Closed stopCh aborts loadVbUUIDMap immediately.
+	closedStop := make(chan struct{})
+	close(closedStop)
+	_ = rm.loadVbUUIDMap(closedStop)
 }
 
 func newTestObserveRM(onDispatch models.PersistSeqNoDispatcher) *rollbackMitigation {
@@ -180,17 +192,30 @@ func TestRollbackMitigation_ObserveErrorsAndEdgeCases(t *testing.T) {
 	rm.observe(9, 0, 1, 20, &wg)
 	wg.Wait()
 
-	// Non-retryable error panics.
+	// Non-retryable error is logged cleanly without crashing callback goroutine.
 	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
-		cb(nil, errors.New("fatal observe error"))
+		cb(nil, errors.New("topology change error"))
 	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic on fatal observe error")
-		}
-	}()
 	wg.Add(1)
 	rm.observe(0, 0, 1, 20, &wg)
+	wg.Wait()
+
+	// Lagging replica (replica == 1) must NOT overwrite vbUUIDMap set by active replica 0.
+	rm.vbUUIDMap.Load().Store(0, 20)
+	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(&gocbcore.ObserveVbResult{VbUUID: 10, PersistSeqNo: 40}, nil)
+	}
+	wg.Add(1)
+	rm.observe(0, 1, 1, 20, &wg)
+	wg.Wait()
+	if u, _ := rm.vbUUIDMap.Load().Load(0); u != 20 {
+		t.Fatalf("lagging replica overwrote vbUUIDMap: got %d, want 20", u)
+	}
+
+	// Nil snapshot in getRevEpochAndID returns (0, 0) without panicking.
+	if ep, rev := rm.getRevEpochAndID(nil); ep != 0 || rev != 0 {
+		t.Fatalf("getRevEpochAndID(nil) = (%d, %d), want (0, 0)", ep, rev)
+	}
 }
 
 func TestRollbackMitigation_StartObserveAndStop(t *testing.T) {

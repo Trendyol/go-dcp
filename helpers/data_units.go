@@ -2,21 +2,64 @@ package helpers
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/Trendyol/go-dcp/logger"
 )
 
-func ResolveUnionIntOrStringValue(input any) int {
+// maxExactIntFloat64 is the largest float64 strictly less than math.MaxInt+1
+// (2^63 cannot be represented as int64; float64(math.MaxInt) rounds up to 2^63).
+const maxExactIntFloat64 = float64(1 << 62)
+
+func panicResolveSizeError(err error) {
+	logger.Log.Error("error while resolve size value", "error", err)
+	panic(err)
+}
+
+func resolveNumericSize(input any) (int, bool) {
 	switch value := input.(type) {
 	case int:
-		return value
+		if value < 0 {
+			panicResolveSizeError(fmt.Errorf("negative size value is not allowed: %d", value))
+		}
+		return value, true
+	case int64:
+		if value < 0 || value > math.MaxInt {
+			panicResolveSizeError(fmt.Errorf("size value out of range: %d", value))
+		}
+		return int(value), true
 	case uint:
-		return int(value)
-	case string:
+		if uint64(value) > math.MaxInt {
+			panicResolveSizeError(fmt.Errorf("size value overflows int: %d", value))
+		}
+		return int(value), true
+	case uint64:
+		if value > math.MaxInt {
+			panicResolveSizeError(fmt.Errorf("size value overflows int: %d", value))
+		}
+		return int(value), true
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value >= maxExactIntFloat64 {
+			panicResolveSizeError(fmt.Errorf("invalid float size value: %v", value))
+		}
+		return int(value), true
+	}
+	return 0, false
+}
+
+func ResolveUnionIntOrStringValue(input any) int {
+	if result, ok := resolveNumericSize(input); ok {
+		return result
+	}
+
+	if value, ok := input.(string); ok {
 		intValue, err := strconv.ParseInt(value, 10, 64)
 		if err == nil {
+			if intValue < 0 || intValue > math.MaxInt {
+				panicResolveSizeError(fmt.Errorf("size value out of range: %d", intValue))
+			}
 			return int(intValue)
 		}
 
@@ -58,17 +101,28 @@ func convertSizeUnitToByte(str string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("cannot extract numeric part for the input %s, err = %w", str, err)
 	}
+	if math.IsNaN(size) || math.IsInf(size, 0) || size < 0 {
+		return 0, fmt.Errorf("invalid numeric value for the input %s", str)
+	}
 
+	var multiplier float64
 	switch strings.ToUpper(unit) {
 	case "B":
-		return int(size), nil
+		multiplier = 1
 	case "KB":
-		return int(size * 1024), nil
+		multiplier = 1024
 	case "MB":
-		return int(size * 1024 * 1024), nil
+		multiplier = 1024 * 1024
 	case "GB":
-		return int(size * 1024 * 1024 * 1024), nil
+		multiplier = 1024 * 1024 * 1024
 	default:
 		return 0, fmt.Errorf("unsupported unit: %s, you can specify one of B, KB, MB and GB", unit)
 	}
+
+	bytesVal := size * multiplier
+	if math.IsInf(bytesVal, 0) || bytesVal >= maxExactIntFloat64 {
+		return 0, fmt.Errorf("size value overflows int: %s", str)
+	}
+
+	return int(bytesVal), nil
 }

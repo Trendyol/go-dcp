@@ -302,20 +302,56 @@ func TestCheckpoint_PanicPaths(t *testing.T) {
 		assertPanic(t, func() { cp.Load() })
 	})
 
-	t.Run("checkpoint seqNo bigger than latest panics", func(t *testing.T) {
+	t.Run("empty failover logs panics with explicit error", func(t *testing.T) {
 		dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
-		dump.Store(0, &models.CheckpointDocument{
-			Checkpoint: &models.CheckpointDocumentCheckpoint{
-				VbUUID:   1,
-				SeqNo:    99,
-				Snapshot: &models.CheckpointDocumentSnapshot{},
-			},
-		})
+		dump.Store(0, models.NewEmptyCheckpointDocument(""))
 		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
 		seqNos.Store(0, 10)
 		cp := NewCheckpoint(nil, []uint16{0},
-			&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos},
-			&fakeCheckpointMetadata{loadState: dump, loadExist: true}, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+			&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos, failoverLogs: map[uint16][]gocbcore.FailoverEntry{}},
+			&fakeCheckpointMetadata{loadState: dump}, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
 		assertPanic(t, func() { cp.Load() })
 	})
+}
+
+func TestCheckpoint_HardFailoverAndBucketUUIDMismatch(t *testing.T) {
+	// Hard failover: checkpoint SeqNo (99) > currentSeqNo (10) must load cleanly without crash-looping.
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+	dump.Store(0, &models.CheckpointDocument{
+		BucketUUID: "bucket-A",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   1,
+			SeqNo:    99,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 90, EndSeqNo: 100},
+		},
+	})
+	// Stale BucketUUID must reset checkpoint.
+	dump.Store(1, &models.CheckpointDocument{
+		BucketUUID: "old-flushed-bucket",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   2,
+			SeqNo:    50,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 40, EndSeqNo: 50},
+		},
+	})
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqNos.Store(0, 10)
+	seqNos.Store(1, 20)
+
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{AutoReset: "earliest"},
+		Dcp:        config.ExternalDcp{Mode: config.DcpModeFinite},
+	}
+	cp := NewCheckpoint(nil, []uint16{0, 1},
+		&fakeCheckpointClient{numVBuckets: 2, seqNos: seqNos},
+		&fakeCheckpointMetadata{loadState: dump, loadExist: true}, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+	cp.bucketUUID = "bucket-A"
+
+	offsets, _, _ := cp.Load()
+	if o0, _ := offsets.Load(0); o0.SeqNo != 99 || o0.LatestSeqNo < 99 {
+		t.Fatalf("expected failover checkpoint SeqNo=99 with LatestSeqNo>=99 (no ERANGE), got %+v", o0)
+	}
+	if o1, _ := offsets.Load(1); o1.SeqNo != 0 {
+		t.Fatalf("expected mismatched bucketUUID checkpoint reset to 0, got %d", o1.SeqNo)
+	}
 }

@@ -6,23 +6,18 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-
-	"github.com/bytedance/sonic"
-
-	"github.com/couchbase/gocbcore/v10"
-
-	"github.com/Trendyol/go-dcp/wrapper"
-
-	"golang.org/x/sync/errgroup"
+	"time"
 
 	"github.com/Trendyol/go-dcp/config"
-
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
-
+	"github.com/Trendyol/go-dcp/wrapper"
+	"github.com/bytedance/sonic"
+	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/memd"
+	"golang.org/x/sync/errgroup"
 )
 
 type cbMetadata struct {
@@ -32,8 +27,15 @@ type cbMetadata struct {
 	collectionName string
 }
 
+func (s *cbMetadata) checkpointTimeout() time.Duration {
+	if s.config.Checkpoint.Timeout > 0 {
+		return s.config.Checkpoint.Timeout
+	}
+	return time.Minute
+}
+
 func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, _ string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s.config.Checkpoint.Timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
 	defer cancel()
 
 	eg, ctx := errgroup.WithContext(ctx)
@@ -49,8 +51,12 @@ func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffs
 func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, checkpointDocument *models.CheckpointDocument) func() error {
 	return func() error {
 		id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
-		payload, _ := sonic.Marshal(checkpointDocument)
-		err := upsertXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+		payload, err := sonic.Marshal(checkpointDocument)
+		if err != nil {
+			return err
+		}
+
+		err = upsertXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 
 		var kvErr *gocbcore.KeyValueError
 		if err != nil && errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
@@ -64,6 +70,15 @@ func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, che
 	}
 }
 
+func isCheckpointNotFoundErr(err error) bool {
+	if errors.Is(err, gocbcore.ErrPathNotFound) {
+		return true
+	}
+	var kvErr *gocbcore.KeyValueError
+	return errors.As(err, &kvErr) &&
+		(kvErr.StatusCode == memd.StatusKeyNotFound || kvErr.StatusCode == memd.StatusSubDocPathNotFound)
+}
+
 func (s *cbMetadata) Load(
 	vbIds []uint16,
 	bucketUUID string,
@@ -71,6 +86,9 @@ func (s *cbMetadata) Load(
 	vBuckets := s.client.GetNumVBuckets()
 
 	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(vBuckets))
+
+	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
+	defer cancel()
 
 	wg := &sync.WaitGroup{}
 	wg.Add(len(vbIds))
@@ -85,16 +103,16 @@ func (s *cbMetadata) Load(
 
 			id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
 
-			data, err := getXattrsFn(context.Background(), s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
+			data, err := getXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
 
 			var doc *models.CheckpointDocument
 
 			if err == nil {
 				err = sonic.Unmarshal(data, &doc)
 
-				if err != nil {
+				if err != nil || doc == nil || doc.Checkpoint == nil || doc.Checkpoint.Snapshot == nil {
 					doc = models.NewEmptyCheckpointDocument(bucketUUID)
-					logger.Log.Warn("corrupted checkpoint", "vbID", vbID, "key", id, "error", err)
+					logger.Log.Warn("corrupted checkpoint", "vbID", vbID, "key", string(id), "error", err)
 					err = nil
 				} else {
 					exist.Store(true)
@@ -103,8 +121,7 @@ func (s *cbMetadata) Load(
 				doc = models.NewEmptyCheckpointDocument(bucketUUID)
 			}
 
-			var kvErr *gocbcore.KeyValueError
-			if err == nil || errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
+			if err == nil || isCheckpointNotFoundErr(err) {
 				state.Store(vbID, doc)
 			} else {
 				logger.Log.Error("error while load checkpoint", "vbID", vbID, "error", err)
@@ -120,26 +137,27 @@ func (s *cbMetadata) Load(
 	wg.Wait()
 
 	if loadErr != nil {
-		panic(loadErr)
+		return nil, false, loadErr
 	}
 
 	return state, exist.Load(), nil
 }
 
 func (s *cbMetadata) Clear(vbIds []uint16) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s.config.Checkpoint.Timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
 	defer cancel()
 
+	var errs []error
 	for _, vbID := range vbIds {
 		id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
 
 		err := deleteDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)
-		if err != nil {
-			return err
+		if err != nil && !isCheckpointNotFoundErr(err) {
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func NewCBMetadata(client Client, config *config.Dcp) metadata.Metadata {

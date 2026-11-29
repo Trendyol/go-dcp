@@ -362,13 +362,87 @@ func TestLeaderElector_BecomesFollowerWhenLeaseHeldByOther(t *testing.T) {
 		t.Fatal("timed out waiting for OnBecomeFollower")
 	}
 
-	cancel()
-	le.Close()
-
 	fc.mu.Lock()
 	role := fc.labels["role"]
 	fc.mu.Unlock()
 	if role != "follower" {
+		cancel()
 		t.Fatalf("role label = %q, want follower", role)
+	}
+
+	cancel()
+	le.Close()
+}
+
+func TestKubernetes_LabelPatchEscapingAndEmptyLeaseRelease(t *testing.T) {
+	// Verify JSON Merge Patch safely encodes quotes/braces without injection.
+	patchBytes, err := buildLabelPatch(`role`, `leader","injected":"evil`)
+	if err != nil {
+		t.Fatalf("buildLabelPatch failed: %v", err)
+	}
+	if string(patchBytes) != `{"metadata":{"labels":{"role":"leader\",\"injected\":\"evil"}}}` {
+		t.Fatalf("unexpected patch JSON: %s", string(patchBytes))
+	}
+
+	// Empty Lease holderIdentity (ReleaseOnCancel) must NOT panic followers.
+	emptyHolder := ""
+	now := metav1.NewMicroTime(time.Now())
+	leaseSec := int32(60)
+	releasedLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "rel-lease", Namespace: "default"},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       &emptyHolder,
+			LeaseDurationSeconds: &leaseSec,
+			AcquireTime:          &now,
+			RenewTime:            &now,
+		},
+	}
+
+	myID := &models.Identity{IP: "10.0.0.5", Name: "pod-5", ClusterJoinTime: 5}
+	fc := &fakeK8sClient{cs: fake.NewSimpleClientset(releasedLease), id: myID, labels: map[string]string{}}
+	handler := &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "rel-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				config.KubernetesLeaderElectorLeaseDurationConfig:      "300ms",
+				config.KubernetesLeaderElectorRenewDeadlineConfig:      "200ms",
+				config.KubernetesLeaderElectorRetryPeriodConfig:        "50ms",
+			},
+		},
+	}
+	le := NewLeaderElector(fc, cfg, myID, handler, EventBus.New())
+	le.Run(context.Background())
+
+	select {
+	case <-handler.becameLeader:
+	case <-time.After(3 * time.Second):
+		le.Close()
+		t.Fatal("timed out acquiring released lease")
+	}
+
+	// Close must cancel Run and release leadership cleanly without external ctx cancel.
+	le.Close()
+	select {
+	case <-handler.resignedLeader:
+	case <-time.After(time.Second):
+		t.Fatal("leader elector Close did not resign leadership")
+	}
+
+	// HaMembership.GetInfo unblocks on Close.
+	ham := NewHaMembership(&config.Dcp{}, EventBus.New())
+	ch := make(chan *membership.Model, 1)
+	go func() { ch <- ham.GetInfo() }()
+	time.Sleep(15 * time.Millisecond)
+	ham.Close()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("HaMembership.GetInfo deadlocked on Close")
 	}
 }

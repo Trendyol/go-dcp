@@ -125,13 +125,19 @@ func TestRegisterer_Concurrent(t *testing.T) {
 func TestMetricCollector_NilObservers(t *testing.T) {
 	mc := NewMetricCollector(
 		&fakeMetricClient{},
-		&fakeMetricStream{observers: nil},
-		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{}},
+		&fakeMetricStream{
+			observers:        nil,
+			metric:           &stream.Metric{Rebalance: 1},
+			checkpointMetric: &stream.CheckpointMetric{},
+		},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
 	)
-	ch := make(chan prometheus.Metric, 10)
+	ch := make(chan prometheus.Metric, 32)
 	mc.Collect(ch)
-	if len(ch) != 0 {
-		t.Fatalf("expected 0 metrics when observers is nil, got %d", len(ch))
+	close(ch)
+	// Even when observers == nil (during rebalance), stream/discovery/checkpoint metrics are still emitted.
+	if len(ch) == 0 {
+		t.Fatal("expected stream and discovery metrics during rebalance when observers is nil")
 	}
 }
 
@@ -212,13 +218,33 @@ func TestMetricCollector_CollectAndDescribe(t *testing.T) {
 	}
 }
 
-func TestMetricCollector_SeqNosErrorProducesInvalidMetric(t *testing.T) {
-	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](1)
-	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](1)
+func TestMetricCollector_DescribeAndUnregisterWhenObserversNil(t *testing.T) {
+	mc := NewMetricCollector(
+		&fakeMetricClient{},
+		&fakeMetricStream{observers: nil},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{}},
+	)
+	promReg := prometheus.NewRegistry()
+	reg := WrapWithRegisterer(promReg)
+	if err := reg.Register(mc); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	// Because Describe emits descriptors even when observers == nil,
+	// collector is tracked as a checked collector and Unregister succeeds.
+	if !reg.UnregisterAll() {
+		t.Fatal("expected UnregisterAll to cleanly unregister metricCollector")
+	}
+}
+
+func TestMetricCollector_SeqNosErrorOmitsLagCleanlyAndNilSafe(t *testing.T) {
+	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](2)
+	observers.Store(0, nil)
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2)
 	offsets.Store(0, &models.Offset{
-		SnapshotMarker: &models.SnapshotMarker{},
+		SnapshotMarker: nil, // nil SnapshotMarker must not panic
 		SeqNo:          1,
 	})
+	offsets.Store(1, nil) // nil offset must not panic
 
 	mc := NewMetricCollector(
 		&fakeMetricClient{seqNosErr: errors.New("seqno failure")},
@@ -242,7 +268,7 @@ func TestMetricCollector_SeqNosErrorProducesInvalidMetric(t *testing.T) {
 			invalidCount++
 		}
 	}
-	if invalidCount != 1 {
-		t.Fatalf("expected 1 invalid metric, got %d", invalidCount)
+	if invalidCount != 0 {
+		t.Fatalf("expected 0 invalid metrics on seqNos error (so /metrics never returns 500), got %d", invalidCount)
 	}
 }

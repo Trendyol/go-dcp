@@ -67,6 +67,63 @@ func TestFileMetadata(t *testing.T) {
 	if _, statErr := os.Stat(filePath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected file to be removed, statErr=%v", statErr)
 	}
+	// Clear on non-existent file returns nil.
+	if err := m.Clear([]uint16{0}); err != nil {
+		t.Fatalf("Clear on missing file failed: %v", err)
+	}
+}
+
+func TestFileMetadata_RebalanceCorruptAndWriteError(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "cp.json")
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: filePath},
+		},
+	}
+	m := NewFSMetadata(cfg, 4)
+
+	// Save only vb 0, then Load with vb 0 and newly assigned vb 1 (rebalance).
+	if err := m.Save(map[uint16]*models.CheckpointDocument{
+		0: {
+			BucketUUID: "u",
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   1,
+				SeqNo:    7,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 7},
+			},
+		},
+	}, map[uint16]bool{0: true}, "u"); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, exist, err := m.Load([]uint16{0, 1}, "u")
+	if err != nil || !exist || loaded.Count() != 2 {
+		t.Fatalf("rebalance load failed: exist=%v count=%d err=%v", exist, loaded.Count(), err)
+	}
+	if doc1, ok := loaded.Load(1); !ok || doc1.Checkpoint.SeqNo != 0 {
+		t.Fatalf("expected initialized empty doc for new vb 1, got %+v", doc1)
+	}
+
+	// Corrupt JSON returns an explicit error instead of silently returning empty map.
+	if err := os.WriteFile(filePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Load([]uint16{0}, "u"); err == nil {
+		t.Fatal("expected error loading corrupted JSON checkpoint file")
+	}
+
+	// Write error in non-existent directory is returned (not swallowed).
+	badMeta := NewFSMetadata(&config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: filepath.Join(dir, "no-such-dir", "cp.json")},
+		},
+	}, 2)
+	if err := badMeta.Save(map[uint16]*models.CheckpointDocument{}, map[uint16]bool{}, "u"); err == nil {
+		t.Fatal("expected error saving to non-existent directory")
+	}
 }
 
 func TestFileMetadata_LoadReadErrorAndPanic(t *testing.T) {

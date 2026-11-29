@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSyncMapWrapper(t *testing.T) {
@@ -128,4 +129,53 @@ func TestConcurrentSwissMap_ConcurrentAccess(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestConcurrentSwissMap_EarlyRangeStopNoDeadlockAndZeroValueUnmarshal(t *testing.T) {
+	m := CreateConcurrentSwissMap[int, int](4)
+	for i := range 50 {
+		m.Store(i, i)
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 50; i < 500; i++ {
+			m.Store(i, i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			m.Range(func(k, _ int) bool {
+				// Nested Store inside Range and early stop must never deadlock.
+				m.Store(k+10000, k)
+				return false
+			})
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ConcurrentSwissMap.Range deadlocked under concurrent writes + early stop")
+	}
+
+	// Zero-value struct UnmarshalJSON does not panic and replaces existing entries.
+	var zero ConcurrentSwissMap[string, int]
+	if err := zero.UnmarshalJSON([]byte(`{"a":1,"b":2}`)); err != nil {
+		t.Fatalf("zero-value UnmarshalJSON failed: %v", err)
+	}
+	if err := zero.UnmarshalJSON([]byte(`{"c":3}`)); err != nil {
+		t.Fatalf("second UnmarshalJSON failed: %v", err)
+	}
+	if zero.Count() != 1 {
+		t.Fatalf("expected replacement count=1, got %d", zero.Count())
+	}
 }

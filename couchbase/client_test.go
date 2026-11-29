@@ -172,3 +172,96 @@ func TestClient_BasicHelpersAndSameHost(t *testing.T) {
 	c.Close()
 	c.DcpClose()
 }
+
+func TestClient_HardeningHelpers(t *testing.T) {
+	// Bare host under TLS defaults to SSL port 18091.
+	tlsHosts := resolveHostsAsHTTPWithTLS([]string{"cb-node"}, true)
+	if !reflect.DeepEqual(tlsHosts, []string{"cb-node:18091"}) {
+		t.Fatalf("resolveHostsAsHTTPWithTLS = %v, want [cb-node:18091]", tlsHosts)
+	}
+
+	// Secure config with empty rootCAPath allows system CAs without panicking.
+	secSys := CreateSecurityConfig("u", "p", true, "")
+	if !secSys.UseTLS || secSys.TLSRootCAProvider != nil {
+		t.Fatal("expected system CA fallback when rootCAPath is empty")
+	}
+
+	// Malformed PEM cert panics loudly instead of silently returning empty pool.
+	badCert := filepath.Join(t.TempDir(), "bad.pem")
+	if err := os.WriteFile(badCert, []byte("not-a-pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on malformed PEM cert")
+			}
+		}()
+		CreateTLSRootCaProvider(badCert)
+	}()
+
+	// canReuseSourceAgentForMetadata must reject credential or TLS mismatches.
+	c := NewClient(&config.Dcp{
+		Hosts:            []string{"h1:8091"},
+		BucketName:       "b",
+		Username:         "u1",
+		Password:         "p1",
+		SecureConnection: false,
+	}).(*client)
+	metaSame := &config.CouchbaseMetadata{Hosts: []string{"h1:8091"}, Bucket: "b", Username: "u1", Password: "p1"}
+	metaTLS := &config.CouchbaseMetadata{Hosts: []string{"h1:8091"}, Bucket: "b", Username: "u1", Password: "p1", SecureConnection: true}
+	if !c.canReuseSourceAgentForMetadata(metaSame) || c.canReuseSourceAgentForMetadata(metaTLS) {
+		t.Fatal("unexpected canReuseSourceAgentForMetadata results")
+	}
+
+	// Nil agent operations return errNilAgent cleanly instead of panicking.
+	if _, err := c.Ping(); !errors.Is(err, errNilAgent) {
+		t.Fatalf("Ping err = %v, want errNilAgent", err)
+	}
+	if _, err := c.GetFailOverLogs(0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("GetFailOverLogs err = %v, want errNilAgent", err)
+	}
+	if err := c.OpenStream(0, nil, nil, nil); !errors.Is(err, errNilAgent) {
+		t.Fatalf("OpenStream err = %v, want errNilAgent", err)
+	}
+	if err := c.CloseStream(0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("CloseStream err = %v, want errNilAgent", err)
+	}
+	if queues := c.GetAgentQueues(); len(queues) != 0 {
+		t.Fatalf("expected empty queues for nil agents, got %d", len(queues))
+	}
+	if queues := extractPipelineQueues(nil, false); queues != nil {
+		t.Fatalf("expected nil queues for nil snapshot")
+	}
+
+	// selectRollbackVbUUID handles normal lookup and truncated failover logs.
+	logs := []gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 50}, {VbUUID: 10, SeqNo: 0}}
+	uuid, seq := selectRollbackVbUUID(logs, 60)
+	if uuid != 20 || seq != 60 {
+		t.Fatalf("selectRollbackVbUUID(60) = (%d, %d), want (20, 60)", uuid, seq)
+	}
+	uuid, seq = selectRollbackVbUUID([]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 100}}, 50)
+	if uuid != 0 || seq != 0 {
+		t.Fatalf("truncated failover table should fall back to (0, 0), got (%d, %d)", uuid, seq)
+	}
+}
+
+func TestClient_SanitizeAndIPv6Resolution(t *testing.T) {
+	// sanitizeHostsForLog masks credentials with '@' in username/password and leaves query '@' intact.
+	sanitized := sanitizeHostsForLog([]string{
+		"http://alice@corp.com:p@ssword@cb1:8091/bucket?opt=a@b",
+		"couchbase://cb2:11210/bucket?opt=a@b",
+		"cb3:8091",
+	})
+	if sanitized[0] != "http://*****@cb1:8091/bucket?opt=a@b" ||
+		sanitized[1] != "couchbase://cb2:11210/bucket?opt=a@b" ||
+		sanitized[2] != "cb3:8091" {
+		t.Fatalf("unexpected sanitized hosts: %v", sanitized)
+	}
+
+	// IPv6 host resolution must not double-bracket [::1].
+	ipv6Hosts := resolveHostsAsHTTPWithTLS([]string{"[::1]:8091", "[::1]"}, true)
+	if !reflect.DeepEqual(ipv6Hosts, []string{"[::1]:8091", "[::1]:18091"}) {
+		t.Fatalf("IPv6 hosts double-bracketed or malformed: %v", ipv6Hosts)
+	}
+}

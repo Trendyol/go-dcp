@@ -198,7 +198,8 @@ func TestZeroToCoreAndGoCbCoreLogger(t *testing.T) {
 	var buf bytes.Buffer
 	Set(newZerolog(&buf, zerolog.TraceLevel))
 
-	cbLogger := &goCbCoreLogger{maxLevel: gocbcore.LogInfo}
+	cbLogger := &goCbCoreLogger{}
+	cbLogger.setMaxLevel(gocbcore.LogInfo)
 	if err := cbLogger.Log(gocbcore.LogDebug, 0, "filtered %d", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +215,8 @@ func TestZeroToCoreAndGoCbCoreLogger(t *testing.T) {
 	}
 
 	buf.Reset()
-	cbLoggerAll := &goCbCoreLogger{maxLevel: gocbcore.LogLevel(100)}
+	cbLoggerAll := &goCbCoreLogger{}
+	cbLoggerAll.setMaxLevel(gocbcore.LogLevel(100))
 	if err := cbLoggerAll.Log(gocbcore.LogLevel(99), 0, "unknown level"); err != nil {
 		t.Fatal(err)
 	}

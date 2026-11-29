@@ -6,7 +6,9 @@ volumes:
 
 services:
   go-dcp:
-    build: .
+    build:
+      context: ../..
+      dockerfile: example/grafana/Dockerfile
     ports:
       - "8080:8080"
     expose:

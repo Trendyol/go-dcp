@@ -11,26 +11,32 @@ import (
 type dynamicMembership struct {
 	info     *Model
 	infoChan chan struct{}
+	stopCh   chan struct{}
 	bus      EventBus.Bus
 	mu       sync.RWMutex
 	once     sync.Once
+	stopOnce sync.Once
 }
 
-func (d *dynamicMembership) GetInfo() *Model {
+func (d *dynamicMembership) getInfo() *Model {
 	d.mu.RLock()
 	info := d.info
 	d.mu.RUnlock()
-	if info != nil {
+	return info
+}
+
+func (d *dynamicMembership) GetInfo() *Model {
+	if info := d.getInfo(); info != nil {
 		return info
 	}
 
 	logger.Log.Info("dynamic membership waiting first request")
-	<-d.infoChan
-
-	d.mu.RLock()
-	info = d.info
-	d.mu.RUnlock()
-	return info
+	select {
+	case <-d.infoChan:
+		return d.getInfo()
+	case <-d.stopCh:
+		return d.getInfo()
+	}
 }
 
 func (d *dynamicMembership) Close() {
@@ -38,6 +44,9 @@ func (d *dynamicMembership) Close() {
 	if err != nil {
 		logger.Log.Error("error while unsubscribe", "error", err)
 	}
+	d.stopOnce.Do(func() {
+		close(d.stopCh)
+	})
 }
 
 func (d *dynamicMembership) membershipChangedListener(m *Model) {
@@ -52,10 +61,11 @@ func (d *dynamicMembership) membershipChangedListener(m *Model) {
 func NewDynamicMembership(bus EventBus.Bus) Membership {
 	dm := &dynamicMembership{
 		infoChan: make(chan struct{}),
+		stopCh:   make(chan struct{}),
 		bus:      bus,
 	}
 
-	err := bus.SubscribeAsync(helpers.MembershipChangedBusEventName, dm.membershipChangedListener, true)
+	err := bus.Subscribe(helpers.MembershipChangedBusEventName, dm.membershipChangedListener)
 	if err != nil {
 		logger.Log.Error("error while subscribe membership changed event", "error", err)
 		panic(err)

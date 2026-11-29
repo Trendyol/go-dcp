@@ -105,14 +105,16 @@ func TestLeaderElection_CallbacksAndStop(t *testing.T) {
 		t.Fatal("expected AssignLeader not to be called when leader is unreachable")
 	}
 
-	// Stop delegates to elector and rpcServer.
+	// Stop delegates to elector, cancels ctx, and shuts down rpcServer.
+	ctx, cancel := context.WithCancel(context.Background())
 	fe := &fakeElector{}
 	fs := &fakeRPCServer{}
+	le.cancel = cancel
 	le.elector = fe
 	le.rpcServer = fs
 	le.Stop()
-	if !fe.closed.Load() || !fs.shutdown.Load() {
-		t.Fatal("Stop did not close elector and rpcServer")
+	if ctx.Err() == nil || !fe.closed.Load() || !fs.shutdown.Load() {
+		t.Fatal("Stop did not cancel ctx, close elector, and shutdown rpcServer")
 	}
 }
 

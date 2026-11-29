@@ -1,6 +1,7 @@
 package metric
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -64,13 +65,13 @@ func (u *Registerer) UnregisterAll() bool {
 }
 
 func (u *Registerer) RegisterAll(cs []prometheus.Collector) error {
-	var result error
+	var errs []error
 	for i := range cs {
 		err := u.Register(cs[i])
 		if err != nil {
-			result = err
+			errs = append(errs, err)
 		}
 	}
 
-	return result
+	return errors.Join(errs...)
 }

@@ -201,3 +201,54 @@ func TestRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestIsMetadata_EdgeCasesNoPanic(t *testing.T) {
+	type inner struct{ Key []byte }
+	type outer struct{ *inner }
+	type wrongKeyType struct{ Key string }
+
+	cases := []struct {
+		name string
+		val  any
+		want bool
+	}{
+		{"nil", nil, false},
+		{"typed nil ptr", (*inner)(nil), false},
+		{"non-struct string", "hello", false},
+		{"non-struct int", 42, false},
+		{"wrong key type", wrongKeyType{Key: Prefix + "x"}, false},
+		{"nil embedded struct", outer{inner: nil}, false},
+		{"pointer to matching struct", &inner{Key: []byte(Prefix + "x")}, true},
+		{"embedded matching struct", outer{inner: &inner{Key: []byte(TxnPrefix + "y")}}, true},
+	}
+
+	for _, tc := range cases {
+		if got := IsMetadata(tc.val); got != tc.want {
+			t.Errorf("%s: IsMetadata = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestChunkSlice_AndChunkSliceWithSize_InvalidInputs(t *testing.T) {
+	if got := ChunkSlice([]int{1, 2, 3}, 0); got != nil {
+		t.Fatalf("ChunkSlice(0) = %v, want nil", got)
+	}
+	if got := ChunkSlice([]int{1, 2, 3}, -2); got != nil {
+		t.Fatalf("ChunkSlice(-2) = %v, want nil", got)
+	}
+	emptyChunks := ChunkSlice([]int{}, 3)
+	if len(emptyChunks) != 3 || len(emptyChunks[0]) != 0 {
+		t.Fatalf("ChunkSlice(empty, 3) = %v", emptyChunks)
+	}
+	overChunks := ChunkSlice([]int{1, 2}, 4)
+	if len(overChunks) != 4 || len(overChunks[2]) != 0 || len(overChunks[3]) != 0 {
+		t.Fatalf("ChunkSlice(2 items, 4 chunks) = %v", overChunks)
+	}
+
+	if got := ChunkSliceWithSize([]int{1, 2, 3}, 0); got != nil {
+		t.Fatalf("ChunkSliceWithSize(0) = %v, want nil", got)
+	}
+	if got := ChunkSliceWithSize([]int{1, 2, 3}, -1); got != nil {
+		t.Fatalf("ChunkSliceWithSize(-1) = %v, want nil", got)
+	}
+}

@@ -2,6 +2,7 @@ package stream
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -22,6 +23,7 @@ type VBucketDiscovery interface {
 type vBucketDiscovery struct {
 	membership             membership.Membership
 	vBucketDiscoveryMetric *VBucketDiscoveryMetric
+	lastAppliedInfo        *membership.Model
 	vBucketNumber          int
 	mu                     sync.RWMutex
 }
@@ -36,28 +38,54 @@ type VBucketDiscoveryMetric struct {
 }
 
 func (s *vBucketDiscovery) Get() []uint16 {
-	vBuckets := make([]uint16, 0, s.vBucketNumber)
-
-	for i := 0; i < s.vBucketNumber; i++ {
-		vBuckets = append(vBuckets, uint16(i))
+	receivedInfo := s.membership.GetInfo()
+	if receivedInfo == nil || receivedInfo.TotalMembers < 1 || receivedInfo.TotalMembers > config.MaxTotalMembers ||
+		receivedInfo.MemberNumber < 1 || receivedInfo.MemberNumber > receivedInfo.TotalMembers {
+		err := fmt.Errorf("invalid membership info received: %+v", receivedInfo)
+		logger.Log.Error("error while discovering vbuckets", "error", err)
+		return nil
 	}
 
-	receivedInfo := s.membership.GetInfo()
+	var readyToStreamVBuckets []uint16
+	if receivedInfo.TotalMembers > s.vBucketNumber {
+		// Avoid allocating TotalMembers chunks when members exceed vBucket count.
+		if receivedInfo.MemberNumber <= s.vBucketNumber {
+			readyToStreamVBuckets = []uint16{uint16(receivedInfo.MemberNumber - 1)}
+		} else {
+			readyToStreamVBuckets = []uint16{}
+		}
+	} else {
+		vBuckets := make([]uint16, s.vBucketNumber)
+		for i := 0; i < s.vBucketNumber; i++ {
+			vBuckets[i] = uint16(i)
+		}
+		chunks := helpers.ChunkSlice[uint16](vBuckets, receivedInfo.TotalMembers)
+		if len(chunks) < receivedInfo.MemberNumber {
+			return nil
+		}
+		readyToStreamVBuckets = chunks[receivedInfo.MemberNumber-1]
+	}
 
-	readyToStreamVBuckets := helpers.ChunkSlice[uint16](vBuckets, receivedInfo.TotalMembers)[receivedInfo.MemberNumber-1]
-
-	start := readyToStreamVBuckets[0]
-	end := readyToStreamVBuckets[len(readyToStreamVBuckets)-1]
+	var start, end uint16
+	if len(readyToStreamVBuckets) > 0 {
+		start = readyToStreamVBuckets[0]
+		end = readyToStreamVBuckets[len(readyToStreamVBuckets)-1]
+	}
 
 	logger.Log.Info(
 		"vbucket range assigned",
 		"memberNumber", receivedInfo.MemberNumber,
 		"totalMembers", receivedInfo.TotalMembers,
+		"count", len(readyToStreamVBuckets),
 		"start", start,
 		"end", end,
 	)
 
 	s.mu.Lock()
+	s.lastAppliedInfo = &membership.Model{
+		MemberNumber: receivedInfo.MemberNumber,
+		TotalMembers: receivedInfo.TotalMembers,
+	}
 	s.vBucketDiscoveryMetric.TotalMembers = receivedInfo.TotalMembers
 	s.vBucketDiscoveryMetric.MemberNumber = receivedInfo.MemberNumber
 	s.vBucketDiscoveryMetric.VBucketRangeStart = start
@@ -65,6 +93,21 @@ func (s *vBucketDiscovery) Get() []uint16 {
 	s.mu.Unlock()
 
 	return readyToStreamVBuckets
+}
+
+// HasPendingMembershipChange reports whether membership changed after the last Get() call.
+func (s *vBucketDiscovery) HasPendingMembershipChange() bool {
+	s.mu.RLock()
+	last := s.lastAppliedInfo
+	s.mu.RUnlock()
+	if last == nil {
+		return false
+	}
+	current := s.membership.GetInfo()
+	if current == nil {
+		return false
+	}
+	return current.IsChanged(last)
 }
 
 func (s *vBucketDiscovery) Close() {

@@ -1,22 +1,24 @@
-FROM golang:1.24-alpine AS builder
+# Build from repository root: docker build -f example/grafana/Dockerfile .
+FROM golang:1.24.5-alpine AS builder
 
 WORKDIR /project
 
-COPY go.mod go.sum ./
-COPY main.go ./
-COPY config.yml ./config.yml
+COPY . .
+
+WORKDIR /project/example/grafana
 
 RUN go mod download
-RUN CGO_ENABLED=0 go build -a -o example main.go
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o example main.go
 
-FROM alpine:3.17.1
+FROM alpine:3.21
 
 WORKDIR /app
 
 RUN apk --no-cache add ca-certificates
 
-USER nobody
-COPY --from=builder --chown=nobody:nobody /project/example .
-COPY --from=builder --chown=nobody:nobody /project/config.yml ./config.yml
+COPY --from=builder --chmod=0555 /project/example/grafana/example ./example
+COPY --from=builder --chmod=0444 /project/example/grafana/config.yml ./config.yml
+
+USER 65532:65532
 
 ENTRYPOINT ["./example"]

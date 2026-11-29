@@ -23,8 +23,9 @@ func (v *VbIDRange) In(vbID uint16) bool {
 }
 
 type PersistSeqNo struct {
-	VbID  uint16
-	SeqNo gocbcore.SeqNo
+	VbUUID gocbcore.VbUUID
+	SeqNo  gocbcore.SeqNo
+	VbID   uint16
 }
 
 type SnapshotMarker struct {

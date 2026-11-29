@@ -177,21 +177,97 @@ func TestCBMembership_EdgeCases(t *testing.T) {
 	}
 	cbm.monitor()
 
-	// heartbeat error logged without panic.
+	// heartbeat error logged without panic, and KeyNotFound triggers self re-registration.
+	var reRegistered atomic.Bool
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		reRegistered.Store(true)
+		return nil
+	}
+	createDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _, _ uint32) error {
+		return nil
+	}
 	updateDocumentFn = func(
 		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
 	) error {
-		return errors.New("hb error")
+		return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
 	}
 	cbm.heartbeat()
+	if !reRegistered.Load() {
+		t.Fatal("expected heartbeat StatusKeyNotFound to re-register self")
+	}
 
-	// rebalance panics when self is missing.
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic when self not in cluster")
+	// rebalance with self missing triggers re-registration instead of crashing monitor goroutine.
+	reRegistered.Store(false)
+	cbm.rebalance([]Instance{{ID: &idA}})
+	if !reRegistered.Load() {
+		t.Fatal("expected missing self in rebalance to trigger re-registration")
+	}
+}
+
+func TestCBMembership_BoundedCasRetriesAndConcurrentRegister(t *testing.T) {
+	restoreDocOps(t)
+	cfg := newFastMembershipConfig()
+	cbm := &cbMembership{
+		id:               []byte("self"),
+		instanceAll:      []byte("all"),
+		client:           &mockClient{},
+		bus:              EventBus.New(),
+		membershipConfig: cfg.GetCouchbaseMembership(),
+		config:           cfg,
+		infoChan:         make(chan struct{}),
+		stopCh:           make(chan struct{}),
+	}
+
+	// Include a dead peer so updateIndex is actually needed and triggers CAS contention.
+	var casAttempts atomic.Int32
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) (*gocbcore.GetResult, error) {
+		now := time.Now().UnixNano()
+		if string(id) == "all" {
+			b, _ := sonic.Marshal(map[string]int64{"self": now, "dead": 1})
+			return &gocbcore.GetResult{Value: b, Cas: 1}, nil
+		}
+		if string(id) == "dead" {
+			b, _ := sonic.Marshal(Instance{Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1})
+			return &gocbcore.GetResult{Value: b, Cas: 1}, nil
+		}
+		b, _ := sonic.Marshal(Instance{Type: _type, HeartbeatTime: now, ClusterJoinTime: now})
+		return &gocbcore.GetResult{Value: b, Cas: 1}, nil
+	}
+	updateDocumentFn = func(
+		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
+	) error {
+		casAttempts.Add(1)
+		return gocbcore.ErrCasMismatch
+	}
+	cbm.monitor()
+	if casAttempts.Load() != maxMembershipCasRetries {
+		t.Fatalf("expected %d bounded CAS retries, got %d", maxMembershipCasRetries, casAttempts.Load())
+	}
+
+	// Concurrent heartbeat and registerSelf must be race-free on clusterJoinTime.
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		return nil
+	}
+	updateDocumentFn = func(
+		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
+	) error {
+		return nil
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			cbm.heartbeat()
 		}
 	}()
-	cbm.rebalance([]Instance{{ID: &idA}})
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_ = cbm.registerSelf()
+		}
+	}()
+	wg.Wait()
 }
 
 func setupLilMembershipDocOps(t *testing.T) {
@@ -287,10 +363,71 @@ func TestLilCBMembership_EdgeCases(t *testing.T) {
 	}
 	l.monitor()
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic when self missing in lil rebalance")
+	// Missing "id" / null "id" in lil index JSON must not panic.
+	now := time.Now().UnixNano()
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		// Two entries with identical ClusterJoinTime and missing/null ID fields.
+		raw := map[string]Instance{
+			"b-peer": {ID: nil, Type: _type, HeartbeatTime: now, ClusterJoinTime: 100},
+			"self":   {ID: nil, Type: _type, HeartbeatTime: now, ClusterJoinTime: 100},
 		}
-	}()
+		b, _ := sonic.Marshal(raw)
+		return &gocbcore.GetResult{Value: b, Cas: 1}, nil
+	}
+	updateDocumentFn = func(
+		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
+	) error {
+		return nil
+	}
+	l.monitor()
+
+	// Missing self triggers re-registration without panicking.
+	var reReg atomic.Bool
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		reReg.Store(true)
+		return nil
+	}
 	l.rebalance([]Instance{{ID: &idA}})
+	if !reReg.Load() {
+		t.Fatal("expected lil rebalance to re-register self when missing")
+	}
+}
+
+func TestLilCBMembership_CloseUnblocksGetInfoAndEmptyIndex(t *testing.T) {
+	restoreDocOps(t)
+
+	// Empty filteredInstances on startup triggers registerSelf instead of hanging forever.
+	var reReg atomic.Bool
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		reReg.Store(true)
+		return nil
+	}
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: []byte(`{}`), Cas: 1}, nil
+	}
+	cfg := newFastMembershipConfig()
+	l := &lilCbMembership{
+		id:               []byte("self"),
+		instanceAll:      []byte("all"),
+		client:           &mockClient{},
+		bus:              EventBus.New(),
+		membershipConfig: cfg.GetCouchbaseMembership(),
+		config:           cfg,
+		infoChan:         make(chan struct{}),
+		stopCh:           make(chan struct{}),
+	}
+	l.monitor()
+	if !reReg.Load() {
+		t.Fatal("expected empty instanceAll to trigger self re-registration")
+	}
+
+	gotCh := make(chan *membership.Model, 1)
+	go func() { gotCh <- l.GetInfo() }()
+	time.Sleep(10 * time.Millisecond)
+	l.Close()
+	select {
+	case <-gotCh:
+	case <-time.After(time.Second):
+		t.Fatal("lilCbMembership.GetInfo deadlocked on Close")
+	}
 }

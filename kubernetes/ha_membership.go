@@ -13,25 +13,31 @@ import (
 type haMembership struct {
 	info     *membership.Model
 	infoChan chan struct{}
+	stopCh   chan struct{}
 	bus      EventBus.Bus
 	mu       sync.RWMutex
 	once     sync.Once
+	stopOnce sync.Once
 }
 
-func (h *haMembership) GetInfo() *membership.Model {
+func (h *haMembership) getInfo() *membership.Model {
 	h.mu.RLock()
 	info := h.info
 	h.mu.RUnlock()
-	if info != nil {
+	return info
+}
+
+func (h *haMembership) GetInfo() *membership.Model {
+	if info := h.getInfo(); info != nil {
 		return info
 	}
 
-	<-h.infoChan
-
-	h.mu.RLock()
-	info = h.info
-	h.mu.RUnlock()
-	return info
+	select {
+	case <-h.infoChan:
+		return h.getInfo()
+	case <-h.stopCh:
+		return h.getInfo()
+	}
 }
 
 func (h *haMembership) Close() {
@@ -39,6 +45,9 @@ func (h *haMembership) Close() {
 	if err != nil {
 		logger.Log.Error("error while unsubscribe", "error", err)
 	}
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+	})
 }
 
 func (h *haMembership) membershipChangedListener(model *membership.Model) {
@@ -53,10 +62,11 @@ func (h *haMembership) membershipChangedListener(model *membership.Model) {
 func NewHaMembership(_ *config.Dcp, bus EventBus.Bus) membership.Membership {
 	ham := &haMembership{
 		infoChan: make(chan struct{}),
+		stopCh:   make(chan struct{}),
 		bus:      bus,
 	}
 
-	err := bus.SubscribeAsync(helpers.MembershipChangedBusEventName, ham.membershipChangedListener, true)
+	err := bus.Subscribe(helpers.MembershipChangedBusEventName, ham.membershipChangedListener)
 	if err != nil {
 		logger.Log.Error("error while subscribe membership changed event", "error", err)
 		panic(err)

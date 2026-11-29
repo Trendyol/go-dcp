@@ -40,6 +40,15 @@ func TestIdentity(t *testing.T) {
 	if id.Equal(&Identity{IP: "10.0.0.1", Name: "pod-1"}) {
 		t.Fatal("expected Equal to return false for different Name")
 	}
+	if id.Equal(nil) || (*Identity)(nil).Equal(id) || !(*Identity)(nil).Equal(nil) {
+		t.Fatal("unexpected nil Equal results")
+	}
+	if _, err := ParseIdentityFromStr(""); err == nil {
+		t.Fatal("expected error for empty identity string")
+	}
+	if _, err := ParseIdentityFromStr("{bad"); err == nil {
+		t.Fatal("expected error for malformed identity JSON")
+	}
 }
 
 func TestNewIdentityFromStr_PanicsOnInvalidJSON(t *testing.T) {

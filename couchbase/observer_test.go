@@ -218,4 +218,127 @@ func TestObserver_RollbackMitigationAndConcurrentClose(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Mutation did not unblock after Close")
 	}
+
+	// Closed observer does not increment metrics for dropped events.
+	if obs.GetMetrics().TotalMutations != 1 {
+		t.Fatalf("closed observer overcounted mutations: got %v, want 1", obs.GetMetrics().TotalMutations)
+	}
+}
+
+func TestObserver_FailoverVbUUIDResetAndClonedSnapshots(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	var events []models.ListenerArgs
+	obs := newTestObserver(cfg, func(a models.ListenerArgs) { events = append(events, a) }, func(models.DcpStreamEndContext) {})
+
+	obs.SetVbUUID(100)
+	obs.SetPersistSeqNo(500)
+	if obs.GetPersistSeqNo() != 500 {
+		t.Fatalf("expected persistSeqNo 500, got %d", obs.GetPersistSeqNo())
+	}
+
+	// Switching to a new vbUUID whose watermark was NOT yet observed resets persistSeqNo to 0.
+	obs.SetVbUUID(200)
+	if obs.GetPersistSeqNo() != 0 {
+		t.Fatalf("expected persistSeqNo reset to 0 after vbUUID change, got %d", obs.GetPersistSeqNo())
+	}
+
+	// If rollbackMitigation already observed branch 300 BEFORE OpenStream calls SetVbUUID(300),
+	// SetVbUUID(300) preserves the already-observed persistSeqNo (preventing C3 deadlock).
+	obs.SetPersistSeqNoWithUUID(300, 75)
+	obs.SetVbUUID(300)
+	if obs.GetPersistSeqNo() != 75 {
+		t.Fatalf("expected persistSeqNo 75 preserved for matching branch 300, got %d", obs.GetPersistSeqNo())
+	}
+
+	// SnapshotMarker in emitted Offsets must be cloned (not aliased to observer's pointer).
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 10})
+	nowCas := uint64(time.Now().UnixNano())
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 2, Cas: nowCas})
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 3, Cas: nowCas})
+
+	m1 := events[1].Event.(models.InternalDcpMutation)
+	m2 := events[2].Event.(models.InternalDcpMutation)
+	m1.Offset.EndSeqNo = 9999
+	if m2.Offset.EndSeqNo != 10 || obs.currentSnapshot.EndSeqNo != 10 {
+		t.Fatal("mutating one event's SnapshotMarker corrupted observer or sibling Offset")
+	}
+
+	// Closed observer before any SnapshotMarker must not panic in IsInSnapshotMarker.
+	obs2 := newTestObserver(cfg, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {})
+	obs2.Close()
+	obs2.Mutation(gocbcore.DcpMutation{SeqNo: 1, Cas: nowCas})
+}
+
+func TestObserver_FailoverBranchChangeUnblocksAndDropsPhantomMutation(t *testing.T) {
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: false, Interval: 10 * time.Millisecond},
+	}
+	var forwarded int
+	obs := newTestObserver(cfg, func(models.ListenerArgs) { forwarded++ }, func(models.DcpStreamEndContext) {})
+	obs.SetVbUUID(100)
+	obs.SetPersistSeqNoWithUUID(100, 100)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 200})
+	forwarded = 0
+
+	// Unpersisted mutation 101 from old branch 100 blocks waiting for persistence.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		obs.Mutation(gocbcore.DcpMutation{SeqNo: 101, Cas: uint64(time.Now().UnixNano())})
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	// Failover switches active node to new branch 200 (even with seqNo 150 >= 101).
+	obs.SetPersistSeqNoWithUUID(200, 150)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		obs.Close()
+		t.Fatal("waitRollbackMitigation deadlocked after failover branch change")
+	}
+	if forwarded != 0 {
+		t.Fatalf("phantom rolled-back mutation from old branch was forwarded (%d times)", forwarded)
+	}
+}
+
+func TestObserver_StaleRetiredBranchDoesNotLatchInvalidAndStartupPrevZeroResets(t *testing.T) {
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: false, Interval: 10 * time.Millisecond},
+	}
+
+	// Startup prev == 0: ObserveVb(100, 500) arrives before OpenStream calls SetVbUUID(200),
+	// retiring 100 so a subsequent stale ObserveVb(100, 505) cannot invalidate branch 200.
+	var forwarded1 int
+	obs := newTestObserver(cfg, func(models.ListenerArgs) { forwarded1++ }, func(models.DcpStreamEndContext) {})
+	obs.SetPersistSeqNoWithUUID(100, 500)
+	obs.SetVbUUID(200)
+	if obs.GetPersistSeqNo() != 0 {
+		t.Fatalf("startup prev==0 inherited stale branch 100 persistSeqNo=%d, want 0", obs.GetPersistSeqNo())
+	}
+	obs.SetPersistSeqNoWithUUID(100, 505) // must be ignored as retired
+	obs.SetPersistSeqNoWithUUID(200, 10)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 10})
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 5, Cas: uint64(time.Now().UnixNano())})
+	if forwarded1 != 2 {
+		t.Fatalf("stale startup branch 100 invalidated branch 200: forwarded=%d, want 2", forwarded1)
+	}
+
+	// Double failover (100 -> 200 -> 300): retiring failover ancestors ignores skipped branch 200 too.
+	var forwarded int
+	obs2 := newTestObserver(cfg, func(models.ListenerArgs) { forwarded++ }, func(models.DcpStreamEndContext) {})
+	obs2.SetVbUUID(100)
+	obs2.SetPersistSeqNoWithUUID(100, 50)
+
+	obs2.retireFailoverAncestors([]gocbcore.FailoverEntry{{VbUUID: 200}, {VbUUID: 100}})
+	obs2.SetVbUUID(300)
+	obs2.SetPersistSeqNoWithUUID(200, 55) // skipped ancestor branch must be ignored
+	obs2.SetPersistSeqNoWithUUID(100, 55) // retired branch must be ignored
+	obs2.SetPersistSeqNoWithUUID(300, 10)
+
+	obs2.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 10})
+	obs2.Mutation(gocbcore.DcpMutation{SeqNo: 5, Cas: uint64(time.Now().UnixNano())})
+	if forwarded != 2 {
+		t.Fatalf("stale retired/ancestor branch latched drop on healthy branch 300: forwarded=%d, want 2", forwarded)
+	}
 }

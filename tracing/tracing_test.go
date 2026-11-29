@@ -56,6 +56,10 @@ func TestRegisterRequestTracer(t *testing.T) {
 	t.Cleanup(resetGlobalTracer)
 	resetGlobalTracer()
 
+	if err := RegisterRequestTracer(nil); err == nil {
+		t.Fatal("expected error registering nil RequestTracer")
+	}
+
 	rt := &recordingTracer{}
 	if err := RegisterRequestTracer(rt); err != nil {
 		t.Fatalf("first RegisterRequestTracer failed: %v", err)
@@ -64,6 +68,33 @@ func TestRegisterRequestTracer(t *testing.T) {
 	if err := RegisterRequestTracer(&recordingTracer{}); err == nil {
 		t.Fatal("expected error on duplicate RegisterRequestTracer")
 	}
+}
+
+type nilSpanTracer struct{}
+
+func (*nilSpanTracer) RequestSpan(RequestSpanContext, string) RequestSpan { return nil }
+
+func TestTracing_NilSafety(t *testing.T) {
+	var nilTrace *Trace
+	nilTrace.Finish()
+	_ = nilTrace.RootContext()
+
+	var nilTC *TracerComponent
+	oth := nilTC.StartOpTelemeteryHandler("svc", "op", RequestSpanContext{}, nil)
+	oth.Finish()
+
+	tcNilSpan := &TracerComponent{tracer: &nilSpanTracer{}}
+	oth2 := tcNilSpan.StartOpTelemeteryHandler("svc", "op", RequestSpanContext{Value: "v"}, nil)
+	oth2.Finish()
+	ltc := tcNilSpan.NewListenerTracerComponent(RequestSpanContext{})
+	lt := ltc.InitializeListenerTrace("op", map[string]interface{}{"k": "v"})
+	child := ltc.CreateListenerTrace(nil, "child", map[string]interface{}{"k": "v"})
+	child.Finish()
+	lt.Finish()
+	var nilLT *listenerTracer
+	nilLT.Finish()
+	_ = nilLT.ParentContext()
+	_ = nilLT.CreateChildTrace("x", nil)
 }
 
 func TestTraceStruct(t *testing.T) {

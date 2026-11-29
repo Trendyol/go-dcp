@@ -38,22 +38,47 @@ type serviceDiscovery struct {
 	info              *membership.Model
 	config            *config.Dcp
 	heartbeatStopCh   chan struct{}
+	heartbeatDoneCh   chan struct{}
 	monitorStopCh     chan struct{}
+	monitorDoneCh     chan struct{}
 	heartbeatInterval time.Duration
 	monitorInterval   time.Duration
 	mu                sync.RWMutex
+	infoMu            sync.Mutex
 	amILeader         atomic.Bool
 }
 
 func (s *serviceDiscovery) Add(service *Service) {
-	s.services.Store(service.Name, service)
+	if service == nil {
+		return
+	}
+
+	var replaced *Service
+	s.services.StoreIf(service.Name, func(prev *Service, found bool) (*Service, bool) {
+		if found && prev != nil && prev != service {
+			replaced = prev
+		}
+		return service, true
+	})
+
+	if replaced != nil && replaced.Client != nil {
+		_ = replaced.Client.Close()
+	}
 }
 
 func (s *serviceDiscovery) Remove(name string) {
-	if service, ok := s.services.Load(name); ok {
-		_ = service.Client.Close()
+	if service, ok := s.services.DeleteIf(name, func(*Service) bool { return true }); ok {
+		if service != nil && service.Client != nil {
+			_ = service.Client.Close()
+		}
+	}
+}
 
-		s.services.Delete(name)
+func (s *serviceDiscovery) removeIfSame(name string, target *Service) {
+	if service, ok := s.services.DeleteIf(name, func(cur *Service) bool { return cur == target }); ok {
+		if service != nil && service.Client != nil {
+			_ = service.Client.Close()
+		}
 	}
 }
 
@@ -81,8 +106,13 @@ func (s *serviceDiscovery) DontBeLeader() {
 
 func (s *serviceDiscovery) AssignLeader(leaderService *Service) {
 	s.mu.Lock()
+	oldLeader := s.leaderService
 	s.leaderService = leaderService
 	s.mu.Unlock()
+
+	if oldLeader != nil && oldLeader != leaderService && oldLeader.Client != nil {
+		_ = oldLeader.Client.Close()
+	}
 }
 
 func (s *serviceDiscovery) getLeader() *Service {
@@ -102,17 +132,17 @@ func (s *serviceDiscovery) RemoveLeader() {
 		return
 	}
 
-	_ = leader.Client.Close()
+	if leader.Client != nil {
+		_ = leader.Client.Close()
+	}
 }
 
-func (s *serviceDiscovery) ReassignLeader() error {
-	leader := s.getLeader()
-	if leader == nil {
+func (s *serviceDiscovery) reassignLeaderService(leader *Service) error {
+	if leader == nil || leader.Client == nil {
 		return fmt.Errorf("leader is not assigned")
 	}
 
 	err := leader.Client.Reconnect()
-
 	if err == nil {
 		err = leader.Client.Register()
 	}
@@ -120,36 +150,52 @@ func (s *serviceDiscovery) ReassignLeader() error {
 	return err
 }
 
-func (s *serviceDiscovery) checkLeaderAndServices() {
-	if leader := s.getLeader(); leader != nil {
-		if err := leader.Client.Ping(); err != nil {
-			logger.Log.Error("leader is down, health check failed for leader")
+func (s *serviceDiscovery) ReassignLeader() error {
+	return s.reassignLeaderService(s.getLeader())
+}
 
-			if err := s.ReassignLeader(); err != nil {
-				s.mu.Lock()
-				sameLeader := s.leaderService == leader
-				if sameLeader {
-					s.leaderService = nil
+func (s *serviceDiscovery) checkLeaderAndServices() {
+	if leader := s.getLeader(); leader != nil && leader.Client != nil {
+		if err := leader.Client.Ping(); err != nil {
+			// Skip reconnect if leadership already changed while Ping was in flight.
+			if s.getLeader() == leader {
+				logger.Log.Error("leader is down, health check failed for leader")
+
+				if err := s.reassignLeaderService(leader); err != nil {
+					s.mu.Lock()
+					if s.leaderService == leader {
+						s.leaderService = nil
+					}
+					s.mu.Unlock()
+					_ = leader.Client.Close()
+				} else if s.getLeader() != leader {
+					// Leadership changed while Reconnect/Register was in flight; close stale client.
+					_ = leader.Client.Close()
 				}
-				s.mu.Unlock()
-				_ = leader.Client.Close()
 			}
 		}
 	}
 
-	var needToBeRemove []string
-
+	// Snapshot services before issuing network Ping RPCs so Range is never held across network I/O.
+	type namedService struct {
+		name    string
+		service *Service
+	}
+	var snapshot []namedService
 	s.services.Range(func(name string, service *Service) bool {
-		if err := service.Client.Ping(); err != nil {
-			needToBeRemove = append(needToBeRemove, name)
-		}
-
+		snapshot = append(snapshot, namedService{name: name, service: service})
 		return true
 	})
 
-	for _, name := range needToBeRemove {
-		s.Remove(name)
-		logger.Log.Debug("client disconnected", "client", name)
+	for _, item := range snapshot {
+		if item.service == nil || item.service.Client == nil {
+			s.removeIfSame(item.name, item.service)
+			continue
+		}
+		if err := item.service.Client.Ping(); err != nil {
+			s.removeIfSame(item.name, item.service)
+			logger.Log.Debug("client disconnected", "client", item.name)
+		}
 	}
 }
 
@@ -160,11 +206,14 @@ func (s *serviceDiscovery) StartHeartbeat() {
 		return
 	}
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	s.heartbeatStopCh = stopCh
+	s.heartbeatDoneCh = doneCh
 	interval := s.heartbeatInterval
 	s.mu.Unlock()
 
 	go func() {
+		defer close(doneCh)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
@@ -182,11 +231,14 @@ func (s *serviceDiscovery) StartHeartbeat() {
 func (s *serviceDiscovery) StopHeartbeat() {
 	s.mu.Lock()
 	stopCh := s.heartbeatStopCh
+	doneCh := s.heartbeatDoneCh
 	s.heartbeatStopCh = nil
+	s.heartbeatDoneCh = nil
 	s.mu.Unlock()
 
 	if stopCh != nil {
 		close(stopCh)
+		<-doneCh
 	}
 }
 
@@ -201,7 +253,7 @@ func (s *serviceDiscovery) monitorStep() {
 	s.SetInfo(1, totalMembers)
 
 	for index, name := range names {
-		if service, ok := s.services.Load(name); ok {
+		if service, ok := s.services.Load(name); ok && service != nil && service.Client != nil {
 			if err := service.Client.Rebalance(index+2, totalMembers); err != nil {
 				logger.Log.Error("rebalance failed", "client", name, "error", err)
 			}
@@ -216,12 +268,15 @@ func (s *serviceDiscovery) StartMonitor() {
 		return
 	}
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	s.monitorStopCh = stopCh
+	s.monitorDoneCh = doneCh
 	interval := s.monitorInterval
 	delay := s.config.Dcp.Group.Membership.RebalanceDelay
 	s.mu.Unlock()
 
 	go func() {
+		defer close(doneCh)
 		logger.Log.Info("service discovery will start", "delay", delay)
 		delayTimer := time.NewTimer(delay)
 		select {
@@ -248,24 +303,32 @@ func (s *serviceDiscovery) StartMonitor() {
 func (s *serviceDiscovery) StopMonitor() {
 	s.mu.Lock()
 	stopCh := s.monitorStopCh
+	doneCh := s.monitorDoneCh
 	s.monitorStopCh = nil
+	s.monitorDoneCh = nil
 	s.mu.Unlock()
 
 	if stopCh != nil {
 		close(stopCh)
+		<-doneCh
 	}
 }
 
 func (s *serviceDiscovery) GetAll() []string {
 	var services []Service
 
-	s.services.Range(func(name string, service *Service) bool {
-		services = append(services, *service)
+	s.services.Range(func(_ string, service *Service) bool {
+		if service != nil {
+			services = append(services, *service)
+		}
 
 		return true
 	})
 
 	ServiceBy(func(s1, s2 *Service) bool {
+		if s1.ClusterJoinTime == s2.ClusterJoinTime {
+			return s1.Name < s2.Name
+		}
 		return s1.ClusterJoinTime < s2.ClusterJoinTime
 	}).Sort(services)
 
@@ -284,14 +347,12 @@ func (s *serviceDiscovery) SetInfo(memberNumber int, totalMembers int) {
 		TotalMembers: totalMembers,
 	}
 
-	s.mu.Lock()
-	changed := newInfo.IsChanged(s.info)
-	if changed {
-		s.info = newInfo
-	}
-	s.mu.Unlock()
+	s.infoMu.Lock()
+	defer s.infoMu.Unlock()
 
-	if changed {
+	if newInfo.IsChanged(s.info) {
+		s.info = newInfo
+
 		logger.Log.Debug("new info arrived for member", "memberNumber", memberNumber, "totalMembers", totalMembers)
 
 		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)

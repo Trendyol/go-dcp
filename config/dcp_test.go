@@ -417,6 +417,16 @@ func TestConfigTypePredicatesAndPriority(t *testing.T) {
 		t.Fatal("expected IsNoopMetadata true")
 	}
 
+	c.Dcp.Group.Membership.Type = MembershipTypeLilCouchbase
+	if !c.IsCouchbaseMembership() {
+		t.Fatal("expected IsCouchbaseMembership true for lilCouchbase")
+	}
+
+	c.Dcp.Group.Membership.Type = "static"
+	if c.IsCouchbaseMembership() {
+		t.Fatal("expected IsCouchbaseMembership false for static")
+	}
+
 	priorityCases := []struct {
 		in   string
 		want gocbcore.DcpAgentPriority
@@ -598,4 +608,68 @@ func TestApplyLogging_CustomLoggerSkipped(t *testing.T) {
 	if !logger.IsCustom() {
 		t.Fatal("expected custom logger to remain untouched")
 	}
+}
+
+func TestConfig_ValidateAndHardening(t *testing.T) {
+	valid := &Dcp{}
+	valid.ApplyDefaults()
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("default config failed validation: %v", err)
+	}
+
+	badConfigs := []*Dcp{
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 0, MemberNumber: 1}}}},
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 2, MemberNumber: 3}}}},
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 2, MemberNumber: 0}}}},
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}}, API: API{Port: 70000}},
+		{
+			Dcp:            ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}},
+			LeaderElection: LeaderElection{RPC: RPC{Port: -1}},
+		},
+	}
+	for i, cfg := range badConfigs {
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("case %d: expected validation error", i)
+		}
+	}
+
+	// Negative intervals reset to positive defaults, empty collectionNames gets _default.
+	neg := &Dcp{
+		CollectionNames:    []string{},
+		ConnectionTimeout:  -time.Second,
+		HealthCheck:        HealthCheck{Interval: -time.Second, Timeout: -time.Second},
+		Checkpoint:         Checkpoint{Interval: -time.Second, Timeout: -time.Second},
+		RollbackMitigation: RollbackMitigation{Interval: -time.Second, ConfigWatchInterval: -time.Second},
+	}
+	neg.ApplyDefaults()
+	if neg.HealthCheck.Interval <= 0 || neg.Checkpoint.Interval <= 0 || neg.RollbackMitigation.Interval <= 0 ||
+		len(neg.CollectionNames) != 1 || neg.CollectionNames[0] != DefaultCollectionName {
+		t.Fatalf("negative/empty defaults not normalized: %+v", neg)
+	}
+
+	// Metadata hosts trims whitespace and ignores empty entries.
+	metaCfg := (&Dcp{
+		Hosts: []string{"fallback:8091"},
+		Metadata: Metadata{Config: map[string]string{
+			CouchbaseMetadataHostsConfig: " h1:8091 , , h2:8091 ",
+		}},
+	}).GetCouchbaseMetadata()
+	if len(metaCfg.Hosts) != 2 || metaCfg.Hosts[0] != "h1:8091" || metaCfg.Hosts[1] != "h2:8091" {
+		t.Fatalf("hosts not trimmed cleanly: %v", metaCfg.Hosts)
+	}
+
+	// Non-positive membership duration & invalid leader election ordering panic.
+	assertPanics(t, func() {
+		(&Dcp{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{
+			Config: map[string]string{CouchbaseMembershipHeartbeatIntervalConfig: "0s"},
+		}}}}).GetCouchbaseMembership()
+	})
+	assertPanics(t, func() {
+		(&Dcp{LeaderElection: LeaderElection{Config: map[string]string{
+			KubernetesLeaderElectorLeaseLockNameConfig:      "lease",
+			KubernetesLeaderElectorLeaseLockNamespaceConfig: "ns",
+			KubernetesLeaderElectorLeaseDurationConfig:      "5s",
+			KubernetesLeaderElectorRenewDeadlineConfig:      "5s",
+		}}}).GetKubernetesLeaderElector()
+	})
 }

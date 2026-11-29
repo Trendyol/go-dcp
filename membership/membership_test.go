@@ -108,4 +108,21 @@ func TestDynamicMembership_EventBeforeGetInfoAndConcurrent(t *testing.T) {
 	dm.Close()
 	// Calling Close twice exercises the unsubscribe error path cleanly.
 	dm.Close()
+
+	// GetInfo unblocks when Close is called before any membership event arrives.
+	dm2 := NewDynamicMembership(EventBus.New())
+	gotCh := make(chan *Model, 1)
+	go func() {
+		gotCh <- dm2.GetInfo()
+	}()
+	time.Sleep(15 * time.Millisecond)
+	dm2.Close()
+	select {
+	case m := <-gotCh:
+		if m != nil {
+			t.Fatalf("expected nil info after Close without events, got %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DynamicMembership.GetInfo deadlocked after Close")
+	}
 }

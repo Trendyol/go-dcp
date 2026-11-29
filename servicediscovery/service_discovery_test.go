@@ -203,6 +203,114 @@ func TestRPCClientAndServerErrors(t *testing.T) {
 	// Shutdown on unstarted server is safe.
 	s := NewServer(closedPort, &models.Identity{}, nil)
 	s.Shutdown()
+
+	// Validation on nil/malformed/self/loopback Identity in Register and unbounded Rebalance payload.
+	if err := h.Register(Register{Identity: nil}, &reply); err == nil || reply {
+		t.Fatal("expected error for nil Identity in Register")
+	}
+	if err := h.Register(Register{Identity: &models.Identity{IP: "not-an-ip", Name: "x"}}, &reply); err == nil {
+		t.Fatal("expected error for malformed IP in Register")
+	}
+	if err := h.Register(Register{Identity: &models.Identity{IP: "127.0.0.1", Name: "leader"}}, &reply); err == nil {
+		t.Fatal("expected error for self-registration")
+	}
+	podHandler := &Handler{port: closedPort, myIdentity: &models.Identity{IP: "10.0.0.1", Name: "leader"}}
+	if err := podHandler.Register(Register{Identity: &models.Identity{IP: "127.0.0.1", Name: "spoof"}}, &reply); err == nil {
+		t.Fatal("expected loopback IP rejected when leader IP is non-loopback")
+	}
+	if err := h.Rebalance(Rebalance{MemberNumber: 0, TotalMembers: 0}, &reply); err == nil || reply {
+		t.Fatal("expected error for 0/0 Rebalance payload")
+	}
+	if err := h.Rebalance(Rebalance{MemberNumber: 5, TotalMembers: 2}, &reply); err == nil || reply {
+		t.Fatal("expected error for memberNumber > totalMembers Rebalance payload")
+	}
+	if err := h.Rebalance(Rebalance{MemberNumber: 1, TotalMembers: 1000000000}, &reply); err == nil || reply {
+		t.Fatal("expected error for unbounded totalMembers in Rebalance")
+	}
+}
+
+func TestRPCClient_CallTimeoutOnHungPeerE2E(t *testing.T) {
+	// Real TCP listener that accepts connections and never responds (simulates half-open peer).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		for {
+			select {
+			case conn := <-accepted:
+				_ = conn.Close()
+			default:
+				return
+			}
+		}
+	})
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	c := &client{
+		port:           port,
+		myIdentity:     &models.Identity{IP: "127.0.0.1", Name: "me"},
+		targetIdentity: &models.Identity{IP: "127.0.0.1", Name: "hung-peer"},
+		dialTimeout:    500 * time.Millisecond,
+		callTimeout:    50 * time.Millisecond,
+		dialRetryDelay: time.Millisecond,
+		callRetryDelay: time.Millisecond,
+	}
+	if err := c.connect(); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	start := time.Now()
+	err = c.Ping()
+	if !errors.Is(err, errRPCTimeout) {
+		t.Fatalf("expected errRPCTimeout from hung RPC server, got: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("hung RPC Ping took too long: %s", elapsed)
+	}
+}
+
+func TestServiceDiscovery_ReplaceClosesOldAndNoStaleEviction(t *testing.T) {
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+
+	oldC := &mockRPCClient{connected: true}
+	newC := &mockRPCClient{connected: true}
+	sd.Add(NewService(oldC, "pod-1", 100))
+	sd.Add(NewService(newC, "pod-1", 200))
+
+	if !oldC.closed {
+		t.Fatal("expected replaced service client to be closed")
+	}
+
+	// Removing with stale pointer does not evict newer service.
+	sd.removeIfSame("pod-1", NewService(oldC, "pod-1", 100))
+	if len(sd.GetAll()) != 1 || newC.closed {
+		t.Fatal("stale removeIfSame evicted active replacement service")
+	}
+
+	// Resigned leader during Ping failure must NOT be reconnected or leaked.
+	oldLeader := &mockRPCClient{connected: true, pingErr: errors.New("closed during handoff")}
+	newLeader := &mockRPCClient{connected: true}
+	sd.AssignLeader(NewService(oldLeader, "leader-a", 1))
+	// Swap leader concurrently before reconnect runs.
+	oldLeader.pingErr = errors.New("handoff")
+	sd.AssignLeader(NewService(newLeader, "leader-b", 2))
+	sd.checkLeaderAndServices()
+	if oldLeader.reconnectCalls != 0 {
+		t.Fatalf("resigned leader should not have been reconnected: calls=%d", oldLeader.reconnectCalls)
+	}
 }
 
 func TestServiceDiscovery_CRUDAndLeaderOps(t *testing.T) {

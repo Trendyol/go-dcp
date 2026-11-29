@@ -9,32 +9,32 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
-
-	"github.com/bytedance/sonic"
-
-	"github.com/Trendyol/go-dcp/tracing"
-
-	"github.com/Trendyol/go-dcp/metric"
-
-	"github.com/asaskevich/EventBus"
-
-	"github.com/Trendyol/go-dcp/membership"
-
-	"gopkg.in/yaml.v3"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/rs/zerolog"
 
 	"github.com/Trendyol/go-dcp/api"
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/membership"
 	"github.com/Trendyol/go-dcp/metadata"
+	"github.com/Trendyol/go-dcp/metric"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/servicediscovery"
 	"github.com/Trendyol/go-dcp/stream"
+	"github.com/Trendyol/go-dcp/tracing"
+	"github.com/asaskevich/EventBus"
+	"github.com/bytedance/sonic"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
+	"gopkg.in/yaml.v3"
+)
+
+var (
+	newCouchbaseClient     = couchbase.NewClient
+	newCouchbaseHTTPClient = couchbase.NewHTTPClient
+	envVarPattern          = regexp.MustCompile(`\$\{([^}]+)\}`)
 )
 
 type Dcp interface {
@@ -50,6 +50,14 @@ type Dcp interface {
 	SetEventHandler(handler models.EventHandler)
 }
 
+type permanentStreamStopper interface {
+	StopPermanently(closeWithCancel bool)
+}
+
+type pendingMembershipChecker interface {
+	HasPendingMembershipChange() bool
+}
+
 type dcp struct {
 	bus              EventBus.Bus
 	stream           stream.Stream
@@ -60,7 +68,7 @@ type dcp struct {
 	metadata         metadata.Metadata
 	eventHandler     models.EventHandler
 	client           couchbase.Client
-	apiShutdown      chan struct{}
+	apiDoneCh        chan struct{}
 	config           *config.Dcp
 	version          *couchbase.Version
 	bucketInfo       *couchbase.BucketInfo
@@ -69,7 +77,14 @@ type dcp struct {
 	readyCh          chan struct{}
 	cancelCh         chan os.Signal
 	stopCh           chan struct{}
+	closedCh         chan struct{}
 	metricCollectors []prometheus.Collector
+	mu               sync.RWMutex
+	readyOnce        sync.Once
+	closeOnce        sync.Once
+	cleanupOnce      sync.Once
+	started          bool
+	closing          bool
 	closeWithCancel  bool
 }
 
@@ -86,13 +101,16 @@ func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
 }
 
 func (s *dcp) membershipChangedListener(_ *membership.Model) {
-	s.stream.Rebalance()
+	s.mu.RLock()
+	st := s.stream
+	closing := s.closing
+	s.mu.RUnlock()
+	if st != nil && !closing {
+		st.Rebalance()
+	}
 }
 
-//nolint:funlen
-func (s *dcp) Start() {
-	vBuckets := s.client.GetNumVBuckets()
-
+func (s *dcp) initMetadata(vBuckets int) {
 	if s.metadata == nil {
 		switch {
 		case s.config.IsCouchbaseMetadata():
@@ -113,21 +131,63 @@ func (s *dcp) Start() {
 	}
 
 	logger.Log.Info("using metadata", "metadata", reflect.TypeOf(s.metadata))
+}
 
-	s.vBucketDiscovery = stream.NewVBucketDiscovery(s.client, s.config, vBuckets, s.bus)
+func (s *dcp) isClosing() bool {
+	s.mu.RLock()
+	closing := s.closing
+	s.mu.RUnlock()
+	return closing
+}
+
+//nolint:funlen
+func (s *dcp) Start() {
+	s.mu.Lock()
+	if s.closedCh == nil {
+		s.closedCh = make(chan struct{})
+	}
+	closedCh := s.closedCh
+	if s.closing {
+		s.mu.Unlock()
+		close(closedCh)
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+
+	defer close(closedCh)
+	defer s.close()
+
+	signal.Notify(s.cancelCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGABRT)
+	defer signal.Stop(s.cancelCh)
+
+	vBuckets := s.client.GetNumVBuckets()
+	s.initMetadata(vBuckets)
+
+	vbd := stream.NewVBucketDiscovery(s.client, s.config, vBuckets, s.bus)
+	s.mu.Lock()
+	s.vBucketDiscovery = vbd
+	closing := s.closing
+	s.mu.Unlock()
+	if closing {
+		return
+	}
 
 	tc := tracing.NewTracerComponent()
 
 	collectionIDs, err := s.client.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
 	if err != nil {
-		logger.Log.Error("error while getting vBucket seqNos", "error", err)
+		logger.Log.Error("error while getting collection ids", "error", err)
 		panic(err)
 	}
 
-	s.stream = stream.NewStream(
-		s.client, s.metadata, s.config, s.version, s.bucketInfo, s.vBucketDiscovery,
+	st := stream.NewStream(
+		s.client, s.metadata, s.config, s.version, s.bucketInfo, vbd,
 		s.consumer, collectionIDs, s.stopCh, s.eventHandler, tc,
 	)
+	s.mu.Lock()
+	s.stream = st
+	s.mu.Unlock()
 
 	if s.config.LeaderElection.Enabled {
 		s.serviceDiscovery = servicediscovery.NewServiceDiscovery(s.config, s.bus)
@@ -139,20 +199,46 @@ func (s *dcp) Start() {
 	}
 
 	if !s.config.API.Disabled {
-		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, s.stream, s.vBucketDiscovery))
-		s.api = api.NewAPI(s.config, s.client, s.stream, s.serviceDiscovery, s.metricCollectors, s.bus)
+		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, st, vbd))
+		s.api = api.NewAPI(s.config, s.client, st, s.serviceDiscovery, s.metricCollectors, s.bus)
 		apiInstance := s.api
-		apiShutdown := s.apiShutdown
+		apiDone := make(chan struct{})
+		s.apiDoneCh = apiDone
 
 		go func() {
-			<-apiShutdown
-			apiInstance.Shutdown()
+			defer close(apiDone)
+			apiInstance.Listen()
 		}()
-
-		go apiInstance.Listen()
 	}
 
-	s.stream.Open()
+	// Unblock vBucketDiscovery.Get() if SIGTERM/Close arrives while waiting for initial membership.
+	openDone := make(chan struct{})
+	var openDoneOnce sync.Once
+	closeOpenDone := func() { openDoneOnce.Do(func() { close(openDone) }) }
+	defer closeOpenDone()
+
+	go func() {
+		select {
+		case <-openDone:
+		case sig := <-s.cancelCh:
+			s.mu.Lock()
+			s.closing = true
+			s.closeWithCancel = true
+			s.mu.Unlock()
+			vbd.Close()
+			select {
+			case s.cancelCh <- sig:
+			default:
+			}
+		}
+	}()
+
+	st.Open()
+	closeOpenDone()
+
+	if s.isClosing() {
+		return
+	}
 
 	err = s.bus.SubscribeAsync(helpers.MembershipChangedBusEventName, s.membershipChangedListener, true)
 	if err != nil {
@@ -160,7 +246,10 @@ func (s *dcp) Start() {
 		panic(err)
 	}
 
-	signal.Notify(s.cancelCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGABRT, syscall.SIGQUIT)
+	// If a membership change arrived while st.Open() was loading checkpoints, trigger rebalance now.
+	if checker, ok := vbd.(pendingMembershipChecker); ok && checker.HasPendingMembershipChange() {
+		st.Rebalance()
+	}
 
 	if !s.config.HealthCheck.Disabled {
 		s.healthCheck = couchbase.NewHealthCheck(&s.config.HealthCheck, s.client)
@@ -169,17 +258,19 @@ func (s *dcp) Start() {
 
 	logger.Log.Info("dcp stream started")
 
-	s.readyCh <- struct{}{}
+	s.readyOnce.Do(func() {
+		close(s.readyCh)
+	})
 
 	select {
 	case <-s.stopCh:
 		logger.Log.Debug("stop channel triggered")
 	case <-s.cancelCh:
 		logger.Log.Debug("cancel channel triggered")
+		s.mu.Lock()
 		s.closeWithCancel = true
+		s.mu.Unlock()
 	}
-
-	s.close()
 }
 
 func (s *dcp) GetClient() couchbase.Client {
@@ -191,53 +282,109 @@ func (s *dcp) WaitUntilReady() chan struct{} {
 }
 
 func (s *dcp) Close() {
-	s.cancelCh <- syscall.SIGTERM
+	s.mu.Lock()
+	s.closing = true
+	started := s.started
+	vbd := s.vBucketDiscovery
+	closedCh := s.closedCh
+	s.mu.Unlock()
+
+	if !started {
+		s.closeOnce.Do(func() {
+			if s.client != nil {
+				s.client.DcpClose()
+				s.client.Close()
+			}
+		})
+		return
+	}
+
+	s.closeOnce.Do(func() {
+		select {
+		case s.cancelCh <- syscall.SIGTERM:
+		default:
+		}
+		if vbd != nil {
+			vbd.Close()
+		}
+	})
+
+	if closedCh != nil {
+		<-closedCh
+	}
 }
 
 func (s *dcp) close() {
-	signal.Stop(s.cancelCh)
+	s.cleanupOnce.Do(func() {
+		s.mu.Lock()
+		s.closing = true
+		closeWithCancel := s.closeWithCancel
+		st := s.stream
+		vbd := s.vBucketDiscovery
+		s.mu.Unlock()
 
-	if !s.config.HealthCheck.Disabled {
-		s.healthCheck.Stop()
-	}
-	s.vBucketDiscovery.Close()
+		if !s.config.HealthCheck.Disabled && s.healthCheck != nil {
+			s.healthCheck.Stop()
+		}
 
-	if s.config.Checkpoint.Type == stream.CheckpointTypeAuto {
-		s.stream.Save()
-	}
+		if s.api != nil && !s.config.API.Disabled {
+			s.api.Shutdown()
+			if s.apiDoneCh != nil {
+				<-s.apiDoneCh
+			}
+		}
 
-	err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener)
-	if err != nil {
-		logger.Log.Error("cannot while unsubscribe", "error", err)
-	}
+		if s.config.LeaderElection.Enabled {
+			if s.leaderElection != nil {
+				s.leaderElection.Stop()
+			}
+			if s.serviceDiscovery != nil {
+				s.serviceDiscovery.StopMonitor()
+				s.serviceDiscovery.StopHeartbeat()
+				s.serviceDiscovery.RemoveAll()
+				s.serviceDiscovery.RemoveLeader()
+			}
+		}
 
-	s.stream.Close(s.closeWithCancel)
+		if vbd != nil {
+			vbd.Close()
+		}
 
-	if s.config.LeaderElection.Enabled {
-		s.leaderElection.Stop()
+		if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
+			logger.Log.Debug("unsubscribe skipped", "error", err)
+		}
+		s.bus.WaitAsync()
 
-		s.serviceDiscovery.StopMonitor()
-		s.serviceDiscovery.StopHeartbeat()
-	}
+		if st != nil {
+			if stopper, ok := st.(permanentStreamStopper); ok {
+				stopper.StopPermanently(closeWithCancel)
+			} else {
+				st.Close(closeWithCancel)
+			}
+		}
 
-	if s.api != nil && !s.config.API.Disabled {
-		s.apiShutdown <- struct{}{}
-	}
+		if s.client != nil {
+			s.client.DcpClose()
+			s.client.Close()
+		}
 
-	s.client.DcpClose()
-	s.client.Close()
+		if s.api != nil && !s.config.API.Disabled {
+			s.api.UnregisterMetricCollectors()
+		}
 
-	if s.api != nil && !s.config.API.Disabled {
-		s.api.UnregisterMetricCollectors()
-	}
+		s.metricCollectors = []prometheus.Collector{}
 
-	s.metricCollectors = []prometheus.Collector{}
-
-	logger.Log.Info("dcp stream closed")
+		logger.Log.Info("dcp stream closed")
+	})
 }
 
 func (s *dcp) Commit() {
-	s.stream.Save()
+	s.mu.RLock()
+	st := s.stream
+	s.mu.RUnlock()
+	if st != nil {
+		st.Save()
+	}
 }
 
 func (s *dcp) GetConfig() *config.Dcp {
@@ -248,27 +395,42 @@ func (s *dcp) GetVersion() *couchbase.Version {
 	return s.version
 }
 
-var (
-	newCouchbaseClient     = couchbase.NewClient
-	newCouchbaseHTTPClient = couchbase.NewHTTPClient
-)
+func resolveDcpFeatureFlags(cfg *config.Dcp, version *couchbase.Version, bucketInfo *couchbase.BucketInfo) (bool, bool) {
+	useExpiryOpcode := version.Higher(couchbase.SrvVer650) || version.Equal(couchbase.SrvVer650)
+	useChangeStreams := !cfg.Dcp.Config.DisableChangeStreams &&
+		bucketInfo.IsMagma() &&
+		(version.Higher(couchbase.SrvVer720) || version.Equal(couchbase.SrvVer720))
+	return useExpiryOpcode, useChangeStreams
+}
 
-func newDcp(config *config.Dcp, consumer models.Consumer) (Dcp, error) {
-	config.ApplyDefaults()
-	copyOfConfig := config
-	printConfiguration(*copyOfConfig)
+func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
+	if cfg == nil {
+		return nil, errors.New("config cannot be nil")
+	}
+	if consumer == nil {
+		return nil, errors.New("consumer cannot be nil")
+	}
 
-	client := newCouchbaseClient(config)
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	printConfiguration(*cfg)
 
-	err := client.Connect()
-	if err != nil {
+	client := newCouchbaseClient(cfg)
+	if err := client.Connect(); err != nil {
 		return nil, err
 	}
 
-	httpClient := newCouchbaseHTTPClient(config, client)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			client.Close()
+		}
+	}()
 
-	err = httpClient.Connect()
-	if err != nil {
+	httpClient := newCouchbaseHTTPClient(cfg, client)
+	if err := httpClient.Connect(); err != nil {
 		return nil, err
 	}
 
@@ -282,32 +444,22 @@ func newDcp(config *config.Dcp, consumer models.Consumer) (Dcp, error) {
 		return nil, err
 	}
 
-	var useExpiryOpcode bool
-	var useChangeStreams bool
-
-	if version.Higher(couchbase.SrvVer650) || version.Equal(couchbase.SrvVer650) {
-		useExpiryOpcode = true
-	}
-
-	if bucketInfo.IsMagma() && (version.Higher(couchbase.SrvVer720) || version.Equal(couchbase.SrvVer720)) {
-		useChangeStreams = true
-	}
-
-	err = client.DcpConnect(useExpiryOpcode, useChangeStreams)
-	if err != nil {
+	useExpiryOpcode, useChangeStreams := resolveDcpFeatureFlags(cfg, version, bucketInfo)
+	if err := client.DcpConnect(useExpiryOpcode, useChangeStreams); err != nil {
 		return nil, err
 	}
 
+	succeeded = true
 	return &dcp{
 		client:           client,
 		consumer:         consumer,
-		config:           config,
+		config:           cfg,
 		version:          version,
 		bucketInfo:       bucketInfo,
-		apiShutdown:      make(chan struct{}, 1),
 		cancelCh:         make(chan os.Signal, 1),
 		stopCh:           make(chan struct{}, 1),
-		readyCh:          make(chan struct{}, 1),
+		readyCh:          make(chan struct{}),
+		closedCh:         make(chan struct{}),
 		metricCollectors: []prometheus.Collector{},
 		eventHandler:     models.DefaultEventHandler,
 		bus:              EventBus.New(),
@@ -333,6 +485,9 @@ func (s *simplifiedConsumer) TrackOffset(vbID uint16, offset *models.Offset) {}
 // config: path to a configuration file or a configuration struct
 // consumer must implement models.Consumer interface containing both ConsumeEvent and TrackOffset methods
 func NewExtendedDcp(cfg any, consumer models.Consumer) (Dcp, error) {
+	if consumer == nil {
+		return nil, errors.New("consumer cannot be nil")
+	}
 	switch v := cfg.(type) {
 	case *config.Dcp:
 		return newDcp(v, consumer)
@@ -350,6 +505,9 @@ func NewExtendedDcp(cfg any, consumer models.Consumer) (Dcp, error) {
 // config: path to a configuration file or a configuration struct
 // listener is a callback function that will be called when a mutation, deletion or expiration event occurs
 func NewDcp(cfg any, listener models.Listener) (Dcp, error) {
+	if listener == nil {
+		return nil, errors.New("listener cannot be nil")
+	}
 	switch v := cfg.(type) {
 	case *config.Dcp:
 		return newDcp(v, NewSimpleConsumer(listener))
@@ -370,30 +528,68 @@ func newDcpWithPath(path string, consumer models.Consumer) (Dcp, error) {
 	return newDcp(&c, consumer)
 }
 
+func isYAMLNullLiteral(val string) bool {
+	switch val {
+	case "", "~", "null", "Null", "NULL":
+		return true
+	default:
+		return false
+	}
+}
+
+func expandEnvInYAMLNode(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+
+	if node.Kind == yaml.ScalarNode {
+		replaced := false
+		expanded := envVarPattern.ReplaceAllStringFunc(node.Value, func(match string) string {
+			sub := envVarPattern.FindStringSubmatch(match)
+			if len(sub) == 2 {
+				if val, exists := os.LookupEnv(sub[1]); exists {
+					replaced = true
+					return val
+				}
+			}
+			return match
+		})
+		if replaced {
+			node.Value = expanded
+			// Clear Tag for unquoted non-null simple scalars so typed YAML fields (int/bool/duration) decode,
+			// while preserving null literals ("null", "~") and special/multiline strings as literal !!str.
+			if node.Style == 0 && !isYAMLNullLiteral(expanded) && !strings.ContainsAny(expanded, "\n\r#") {
+				node.Tag = ""
+			} else {
+				node.Tag = "!!str"
+			}
+		}
+		return
+	}
+
+	for _, child := range node.Content {
+		expandEnvInYAMLNode(child)
+	}
+}
+
 func newDcpConfig(path string) (config.Dcp, error) {
 	file, err := os.ReadFile(path)
 	if err != nil {
 		return config.Dcp{}, err
 	}
+
+	var root yaml.Node
+	if err = yaml.Unmarshal(file, &root); err != nil {
+		return config.Dcp{}, err
+	}
+
+	expandEnvInYAMLNode(&root)
+
 	var c config.Dcp
-	err = yaml.Unmarshal(file, &c)
-	if err != nil {
-		return config.Dcp{}, err
-	}
-
-	envPattern := regexp.MustCompile(`\${([^}]+)}`)
-	matches := envPattern.FindAllStringSubmatch(string(file), -1)
-	for _, match := range matches {
-		envVar := match[1]
-		if value, exists := os.LookupEnv(envVar); exists {
-			updatedFile := strings.ReplaceAll(string(file), "${"+envVar+"}", value)
-			file = []byte(updatedFile)
+	if root.Kind != 0 {
+		if err = root.Decode(&c); err != nil {
+			return config.Dcp{}, err
 		}
-	}
-
-	err = yaml.Unmarshal(file, &c)
-	if err != nil {
-		return config.Dcp{}, err
 	}
 
 	return c, nil
@@ -404,14 +600,90 @@ func NewDcpWithLogger(cfg any, listener models.Listener, log zerolog.Logger) (Dc
 	return NewDcp(cfg, listener)
 }
 
-func printConfiguration(config config.Dcp) {
-	config.Password = "*****"
-	configJSON, _ := sonic.Marshal(config)
+func sanitizeHostURL(host string) string {
+	schemePrefix := ""
+	rest := host
+	if schemeIdx := strings.Index(host, "://"); schemeIdx != -1 {
+		schemePrefix = host[:schemeIdx+3]
+		rest = host[schemeIdx+3:]
+	}
+
+	authorityEnd := len(rest)
+	if slashIdx := strings.IndexAny(rest, "/?"); slashIdx != -1 {
+		authorityEnd = slashIdx
+	}
+
+	authority := rest[:authorityEnd]
+	atIdx := strings.LastIndex(authority, "@")
+	if atIdx == -1 {
+		return host
+	}
+
+	return schemePrefix + "*****@" + authority[atIdx+1:] + rest[authorityEnd:]
+}
+
+func cloneAndSanitizeHosts(hosts []string) []string {
+	if hosts == nil {
+		return nil
+	}
+	sanitized := make([]string, len(hosts))
+	for i, h := range hosts {
+		sanitized[i] = sanitizeHostURL(h)
+	}
+	return sanitized
+}
+
+func isSensitiveConfigKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, needle := range []string{
+		"password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "credential", "private_key", "auth",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneAndRedactMap(src map[string]string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(src))
+	for k, v := range src {
+		switch {
+		case isSensitiveConfigKey(k):
+			cloned[k] = "*****"
+		case strings.EqualFold(k, config.CouchbaseMetadataHostsConfig):
+			parts := strings.Split(v, ",")
+			for i, p := range parts {
+				parts[i] = sanitizeHostURL(strings.TrimSpace(p))
+			}
+			cloned[k] = strings.Join(parts, ",")
+		default:
+			cloned[k] = v
+		}
+	}
+	return cloned
+}
+
+func printConfiguration(cfg config.Dcp) {
+	cfg.Password = "*****"
+	cfg.Hosts = cloneAndSanitizeHosts(cfg.Hosts)
+	cfg.Metadata.Config = cloneAndRedactMap(cfg.Metadata.Config)
+	cfg.Dcp.Group.Membership.Config = cloneAndRedactMap(cfg.Dcp.Group.Membership.Config)
+	cfg.LeaderElection.Config = cloneAndRedactMap(cfg.LeaderElection.Config)
+
+	configJSON, err := sonic.Marshal(cfg)
+	if err != nil {
+		logger.Log.Error("error while marshal configuration for logging", "error", err)
+		return
+	}
 
 	dst := &bytes.Buffer{}
 	if err := json.Compact(dst, configJSON); err != nil {
 		logger.Log.Error("error while print configuration", "error", err)
-		panic(err)
+		return
 	}
 
 	logger.Log.Info("using config", "config", dst.String())

@@ -1,13 +1,16 @@
 package couchbase
 
 import (
+	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
-
-	"github.com/Trendyol/go-dcp/logger"
+	"net/url"
+	"strings"
+	"time"
 
 	"github.com/Trendyol/go-dcp/config"
-
+	"github.com/Trendyol/go-dcp/logger"
 	"github.com/bytedance/sonic"
 	"github.com/valyala/fasthttp"
 )
@@ -40,6 +43,7 @@ type httpClient struct {
 	httpClient *fasthttp.Client
 	client     Client
 	baseURL    string
+	timeout    time.Duration
 }
 
 func (h *httpClient) Connect() error {
@@ -55,6 +59,10 @@ func (h *httpClient) Connect() error {
 }
 
 func (h *httpClient) doRequest(req *fasthttp.Request, v interface{}) error {
+	if h.config.SecureConnection && !strings.HasPrefix(strings.ToLower(h.baseURL), "https://") {
+		return errors.New("refusing to send credentials over non-https endpoint when secureConnection is enabled")
+	}
+
 	req.Header.Set(
 		"Authorization",
 		"Basic "+base64.StdEncoding.EncodeToString([]byte(h.config.Username+":"+h.config.Password)),
@@ -63,9 +71,19 @@ func (h *httpClient) doRequest(req *fasthttp.Request, v interface{}) error {
 	res := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(res)
 
-	err := h.httpClient.Do(req, res)
+	timeout := h.timeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+
+	err := h.httpClient.DoTimeout(req, res, timeout)
 	if err != nil {
 		return err
+	}
+
+	statusCode := res.StatusCode()
+	if statusCode < fasthttp.StatusOK || statusCode >= fasthttp.StatusMultipleChoices {
+		return fmt.Errorf("couchbase http request failed with status code %d", statusCode)
 	}
 
 	err = sonic.Unmarshal(res.Body(), v)
@@ -101,7 +119,7 @@ func (h *httpClient) GetBucketInfo() (*BucketInfo, error) {
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 
-	req.SetRequestURI(fmt.Sprintf("%v/pools/default/buckets/%v", h.baseURL, h.config.BucketName))
+	req.SetRequestURI(fmt.Sprintf("%v/pools/default/buckets/%s", h.baseURL, url.PathEscape(h.config.BucketName)))
 	req.Header.SetMethod("GET")
 
 	var result BucketInfo
@@ -115,15 +133,35 @@ func (h *httpClient) GetBucketInfo() (*BucketInfo, error) {
 
 func NewHTTPClient(config *config.Dcp, client Client) HTTPClient {
 	maxAttempts := config.MaxIdemponentCallAttempts
-	if maxAttempts == 0 {
+	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
 
+	timeout := config.ConnectionTimeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+
+	fc := &fasthttp.Client{
+		MaxIdemponentCallAttempts: maxAttempts,
+		ReadTimeout:               timeout,
+		WriteTimeout:              timeout,
+	}
+
+	if config.SecureConnection {
+		tlsConfig := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+		if config.RootCAPath != "" {
+			tlsConfig.RootCAs = CreateTLSRootCaProvider(config.RootCAPath)()
+		}
+		fc.TLSConfig = tlsConfig
+	}
+
 	return &httpClient{
-		config: config,
-		httpClient: &fasthttp.Client{
-			MaxIdemponentCallAttempts: maxAttempts,
-		},
-		client: client,
+		config:     config,
+		httpClient: fc,
+		client:     client,
+		timeout:    timeout,
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/couchbase/gocbcore/v10"
@@ -79,12 +80,28 @@ func IsCustom() bool {
 	return custom
 }
 
+var (
+	gocbcoreLoggerOnce sync.Once
+	gocbcoreLoggerInst = &goCbCoreLogger{}
+)
+
+func syncGoCbCoreLogger(level zerolog.Level) {
+	effective := level
+	if global := zerolog.GlobalLevel(); global > effective {
+		effective = global
+	}
+	gocbcoreLoggerInst.setMaxLevel(zeroToCore(effective))
+	gocbcoreLoggerOnce.Do(func() {
+		gocbcore.SetLogger(gocbcoreLoggerInst)
+	})
+}
+
 func Set(l zerolog.Logger) {
 	Log.mu.Lock()
 	Log.z = l
 	Log.custom = true
 	Log.mu.Unlock()
-	gocbcore.SetLogger(&goCbCoreLogger{maxLevel: zeroToCore(l.GetLevel())})
+	syncGoCbCoreLogger(l.GetLevel())
 }
 
 func InitDefaultLogger(logLevel string) {
@@ -98,7 +115,7 @@ func InitDefaultLogger(logLevel string) {
 	Log.z = newZerolog(os.Stdout, level)
 	Log.custom = false
 	Log.mu.Unlock()
-	gocbcore.SetLogger(&goCbCoreLogger{maxLevel: zeroToCore(level)})
+	syncGoCbCoreLogger(level)
 }
 
 func ParseLevel(level string) (zerolog.Level, error) {
@@ -208,11 +225,15 @@ var coreToZero = map[gocbcore.LogLevel]zerolog.Level{
 }
 
 type goCbCoreLogger struct {
-	maxLevel gocbcore.LogLevel
+	maxLevel atomic.Int32
+}
+
+func (l *goCbCoreLogger) setMaxLevel(level gocbcore.LogLevel) {
+	l.maxLevel.Store(int32(level))
 }
 
 func (l *goCbCoreLogger) Log(level gocbcore.LogLevel, _ int, format string, v ...any) error {
-	if level > l.maxLevel {
+	if int32(level) > l.maxLevel.Load() {
 		return nil
 	}
 
@@ -222,6 +243,11 @@ func (l *goCbCoreLogger) Log(level gocbcore.LogLevel, _ int, format string, v ..
 	}
 
 	z := Log.getZerolog()
-	z.WithLevel(zLevel).Str("component", "gocbcore").Msg(fmt.Sprintf(format, v...))
+	event := z.WithLevel(zLevel)
+	if !event.Enabled() {
+		return nil
+	}
+
+	event.Str("component", "gocbcore").Msg(fmt.Sprintf(format, v...))
 	return nil
 }

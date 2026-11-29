@@ -26,9 +26,13 @@ func (s *statefulSetMembership) Close() {
 var hostnameFunc = os.Hostname
 
 func getPodOrdinalFromHostname() (int, error) {
-	hostname, err := hostnameFunc()
-	if err != nil {
-		return -1, err
+	hostname := os.Getenv("POD_NAME")
+	if hostname == "" {
+		var err error
+		hostname, err = hostnameFunc()
+		if err != nil {
+			return -1, err
+		}
 	}
 
 	separatorIndex := strings.LastIndex(hostname, "-")

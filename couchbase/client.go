@@ -5,28 +5,29 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Trendyol/go-dcp/wrapper"
-
-	"golang.org/x/sync/errgroup"
-
-	"github.com/Trendyol/go-dcp/helpers"
-	"github.com/couchbase/gocbcore/v10/connstr"
-
 	"github.com/Trendyol/go-dcp/config"
-
-	"github.com/google/uuid"
-
+	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
-
+	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/connstr"
 	"github.com/couchbase/gocbcore/v10/memd"
+	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+)
+
+const (
+	dcpFlagIgnorePurgedTombstones = 0x80
+	maxRollbackAttempts           = 5
 )
 
 type Client interface {
@@ -56,6 +57,9 @@ type client struct {
 }
 
 func getServiceEndpoint(result *gocbcore.PingResult, serviceType gocbcore.ServiceType) string {
+	if result == nil {
+		return ""
+	}
 	if serviceResults, ok := result.Services[serviceType]; ok {
 		for _, serviceResult := range serviceResults {
 			if serviceResult.Error == nil &&
@@ -98,13 +102,29 @@ func printLatenciesOfServiceEndpoints(result *gocbcore.PingResult) {
 }
 
 func (s *client) Ping() (*models.PingResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.config.HealthCheck.Timeout)
+	return s.pingWithContext(context.Background())
+}
+
+func (s *client) pingWithContext(parentCtx context.Context) (*models.PingResult, error) {
+	if s.agent == nil {
+		return nil, errNilAgent
+	}
+
+	timeout := s.config.HealthCheck.Timeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	opm := NewAsyncOp(ctx)
-	errorCh := make(chan error, 1)
+	type pingOutcome struct {
+		result *models.PingResult
+		err    error
+	}
 
-	var pingResult models.PingResult
+	opm := NewAsyncOp(ctx)
+	outcomeCh := make(chan pingOutcome, 1)
 	deadline, _ := ctx.Deadline()
 
 	op, err := s.agent.Ping(gocbcore.PingOptions{
@@ -117,19 +137,20 @@ func (s *client) Ping() (*models.PingResult, error) {
 	}, func(result *gocbcore.PingResult, err error) {
 		printLatenciesOfServiceEndpoints(result)
 
+		var pr models.PingResult
 		if err == nil {
-			pingResult.MemdEndpoint = getServiceEndpoint(result, gocbcore.MemdService)
-			pingResult.MgmtEndpoint = getServiceEndpoint(result, gocbcore.MgmtService)
+			pr.MemdEndpoint = getServiceEndpoint(result, gocbcore.MemdService)
+			pr.MgmtEndpoint = getServiceEndpoint(result, gocbcore.MgmtService)
 		}
 
-		if pingResult.MemdEndpoint == "" || pingResult.MgmtEndpoint == "" {
+		if pr.MemdEndpoint == "" || pr.MgmtEndpoint == "" {
 			if err == nil {
 				err = errors.New("some services are not healthy")
 			}
 		}
 
+		outcomeCh <- pingOutcome{result: &pr, err: err}
 		opm.Resolve()
-		errorCh <- err
 	})
 
 	err = opm.Wait(op, err)
@@ -137,7 +158,8 @@ func (s *client) Ping() (*models.PingResult, error) {
 		return nil, err
 	}
 
-	return &pingResult, <-errorCh
+	outcome := <-outcomeCh
+	return outcome.result, outcome.err
 }
 
 func (s *client) GetAgent() *gocbcore.Agent {
@@ -156,7 +178,11 @@ func CreateTLSRootCaProvider(rootCAPath string) func() *x509.CertPool {
 	}
 
 	certPool := x509.NewCertPool()
-	certPool.AppendCertsFromPEM(cert)
+	if !certPool.AppendCertsFromPEM(cert) {
+		err = errors.New("failed to append root CA certificate from PEM")
+		logger.Log.Error("error while parsing cert file", "error", err)
+		panic(err)
+	}
 
 	return func() *x509.CertPool {
 		return certPool
@@ -173,7 +199,9 @@ func CreateSecurityConfig(username string, password string, secureConnection boo
 
 	if secureConnection {
 		securityConfig.UseTLS = true
-		securityConfig.TLSRootCAProvider = CreateTLSRootCaProvider(rootCAPath)
+		if rootCAPath != "" {
+			securityConfig.TLSRootCAProvider = CreateTLSRootCaProvider(rootCAPath)
+		}
 	}
 
 	return securityConfig
@@ -187,7 +215,7 @@ func CreateAgent(httpAddresses []string, bucketName string,
 		&gocbcore.AgentConfig{
 			BucketName: bucketName,
 			SeedConfig: gocbcore.SeedConfig{
-				HTTPAddrs: resolveHostsAsHTTP(httpAddresses),
+				HTTPAddrs: resolveHostsAsHTTPWithTLS(httpAddresses, secureConnection),
 			},
 			SecurityConfig: CreateSecurityConfig(username, password, secureConnection, rootCAPath),
 			CompressionConfig: gocbcore.CompressionConfig{
@@ -215,15 +243,17 @@ func CreateAgent(httpAddresses []string, bucketName string,
 		gocbcore.WaitUntilReadyOptions{
 			RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
 		},
-		func(result *gocbcore.WaitUntilReadyResult, err error) {
+		func(_ *gocbcore.WaitUntilReadyResult, err error) {
 			ch <- err
 		},
 	)
 	if err != nil {
+		_ = agent.Close()
 		return nil, err
 	}
 
 	if err = <-ch; err != nil {
+		_ = agent.Close()
 		return nil, err
 	}
 
@@ -241,24 +271,67 @@ func (s *client) connect(bucketName string,
 }
 
 func resolveHostsAsHTTP(hosts []string) []string {
+	return resolveHostsAsHTTPWithTLS(hosts, false)
+}
+
+func sanitizeHostForLog(host string) string {
+	schemePrefix := ""
+	rest := host
+	if schemeIdx := strings.Index(host, "://"); schemeIdx != -1 {
+		schemePrefix = host[:schemeIdx+3]
+		rest = host[schemeIdx+3:]
+	}
+
+	authorityEnd := len(rest)
+	if slashIdx := strings.IndexAny(rest, "/?"); slashIdx != -1 {
+		authorityEnd = slashIdx
+	}
+
+	authority := rest[:authorityEnd]
+	atIdx := strings.LastIndex(authority, "@")
+	if atIdx == -1 {
+		return host
+	}
+
+	return schemePrefix + "*****@" + authority[atIdx+1:] + rest[authorityEnd:]
+}
+
+func sanitizeHostsForLog(hosts []string) []string {
+	if hosts == nil {
+		return nil
+	}
+	sanitized := make([]string, len(hosts))
+	for i, h := range hosts {
+		sanitized[i] = sanitizeHostForLog(h)
+	}
+	return sanitized
+}
+
+func resolveHostsAsHTTPWithTLS(hosts []string, secureConnection bool) []string {
 	httpHosts := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		parsedConnStr, err := connstr.Parse(host)
 		if err != nil {
-			err := errors.New(host + " " + err.Error())
-			logger.Log.Error("error while parsing connection string", "error", err)
-			panic(err)
+			wrappedErr := fmt.Errorf("%s: %w", sanitizeHostForLog(host), err)
+			logger.Log.Error("error while parsing connection string", "error", wrappedErr)
+			panic(wrappedErr)
 		}
 
 		out, err := connstr.Resolve(parsedConnStr)
 		if err != nil {
-			err := errors.New(parsedConnStr.String() + " " + err.Error())
-			logger.Log.Error("error while resolving connection string", "error", err)
-			panic(err)
+			wrappedErr := fmt.Errorf("%s: %w", sanitizeHostForLog(parsedConnStr.String()), err)
+			logger.Log.Error("error while resolving connection string", "error", wrappedErr)
+			panic(wrappedErr)
 		}
 
-		for _, specHost := range out.HttpHosts {
-			httpHosts = append(httpHosts, fmt.Sprintf("%s:%d", specHost.Host, specHost.Port))
+		for idx, specHost := range out.HttpHosts {
+			port := specHost.Port
+			noExplicitPort := idx < len(parsedConnStr.Addresses) && parsedConnStr.Addresses[idx].Port == -1
+			if secureConnection && parsedConnStr.Scheme == "" && noExplicitPort {
+				port = connstr.DefaultSslHttpPort
+			}
+			cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
+			httpHosts = append(httpHosts, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
 		}
 	}
 
@@ -274,13 +347,22 @@ func (s *client) isDcpAndMetadataSameHost() bool {
 	return strings.Join(dcpHosts, ",") == strings.Join(metadataHosts, ",")
 }
 
+func (s *client) canReuseSourceAgentForMetadata(metaCfg *config.CouchbaseMetadata) bool {
+	return s.isDcpAndMetadataSameHost() &&
+		metaCfg.Bucket == s.config.BucketName &&
+		metaCfg.Username == s.config.Username &&
+		metaCfg.Password == s.config.Password &&
+		metaCfg.SecureConnection == s.config.SecureConnection &&
+		metaCfg.RootCAPath == s.config.RootCAPath
+}
+
 func (s *client) Connect() error {
 	connectionBufferSize := uint(helpers.ResolveUnionIntOrStringValue(s.config.ConnectionBufferSize))
 	connectionTimeout := s.config.ConnectionTimeout
 
 	if s.config.IsCouchbaseMetadata() {
 		couchbaseMetadataConfig := s.config.GetCouchbaseMetadata()
-		if couchbaseMetadataConfig.Bucket == s.config.BucketName && s.isDcpAndMetadataSameHost() {
+		if s.canReuseSourceAgentForMetadata(couchbaseMetadataConfig) {
 			if couchbaseMetadataConfig.ConnectionBufferSize > connectionBufferSize {
 				connectionBufferSize = couchbaseMetadataConfig.ConnectionBufferSize
 			}
@@ -305,13 +387,15 @@ func (s *client) Connect() error {
 
 		if metaErr != nil {
 			logger.Log.Error("error while connect to metadata bucket", "error", metaErr)
+			_ = s.agent.Close()
+			s.agent = nil
 			return metaErr
 		}
 
 		s.metaAgent = metaAgent
 
 		logger.Log.Info("connected",
-			"hosts", s.config.Hosts,
+			"hosts", sanitizeHostsForLog(s.config.Hosts),
 			"bucket", s.config.BucketName,
 			"metadataBucket", couchbaseMetadataConfig.Bucket,
 		)
@@ -319,24 +403,14 @@ func (s *client) Connect() error {
 		return nil
 	}
 
-	logger.Log.Info("connected", "hosts", s.config.Hosts, "bucket", s.config.BucketName)
+	logger.Log.Info("connected", "hosts", sanitizeHostsForLog(s.config.Hosts), "bucket", s.config.BucketName)
 
 	return nil
 }
 
 func (s *client) createMetadataAgent(couchbaseMetadataConfig *config.CouchbaseMetadata) (*gocbcore.Agent, error) {
-	if s.isDcpAndMetadataSameHost() {
-		if couchbaseMetadataConfig.Bucket == s.config.BucketName {
-			return s.agent, nil
-		}
-
-		return s.connect(
-			couchbaseMetadataConfig.Bucket,
-			couchbaseMetadataConfig.MaxQueueSize,
-			0,
-			couchbaseMetadataConfig.ConnectionBufferSize,
-			couchbaseMetadataConfig.ConnectionTimeout,
-		)
+	if s.canReuseSourceAgentForMetadata(couchbaseMetadataConfig) {
+		return s.agent, nil
 	}
 
 	return CreateAgent(
@@ -346,7 +420,7 @@ func (s *client) createMetadataAgent(couchbaseMetadataConfig *config.CouchbaseMe
 		couchbaseMetadataConfig.Password,
 		couchbaseMetadataConfig.SecureConnection,
 		couchbaseMetadataConfig.RootCAPath,
-		0,
+		couchbaseMetadataConfig.MaxQueueSize,
 		0,
 		couchbaseMetadataConfig.ConnectionBufferSize,
 		couchbaseMetadataConfig.ConnectionTimeout)
@@ -361,14 +435,14 @@ func (s *client) Close() {
 		_ = s.agent.Close()
 	}
 
-	logger.Log.Info("connections closed", "hosts", s.config.Hosts)
+	logger.Log.Info("connections closed", "hosts", sanitizeHostsForLog(s.config.Hosts))
 }
 
 func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 	agentConfig := &gocbcore.DCPAgentConfig{
 		BucketName: s.config.BucketName,
 		SeedConfig: gocbcore.SeedConfig{
-			HTTPAddrs: resolveHostsAsHTTP(s.config.Hosts),
+			HTTPAddrs: resolveHostsAsHTTPWithTLS(s.config.Hosts, s.config.SecureConnection),
 		},
 		SecurityConfig: CreateSecurityConfig(s.config.Username, s.config.Password, s.config.SecureConnection, s.config.RootCAPath),
 		CompressionConfig: gocbcore.CompressionConfig{
@@ -389,7 +463,7 @@ func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 		},
 	}
 
-	client, err := gocbcore.CreateDcpAgent(
+	dcpClient, err := gocbcore.CreateDcpAgent(
 		agentConfig,
 		fmt.Sprintf("%s_%s", s.config.Dcp.Group.Name, uuid.New().String()),
 		memd.DcpOpenFlagProducer,
@@ -401,27 +475,29 @@ func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 
 	ch := make(chan error, 1)
 
-	_, err = client.WaitUntilReady(
+	_, err = dcpClient.WaitUntilReady(
 		time.Now().Add(s.config.Dcp.ConnectionTimeout),
 		gocbcore.WaitUntilReadyOptions{
 			RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
 		},
-		func(result *gocbcore.WaitUntilReadyResult, err error) {
+		func(_ *gocbcore.WaitUntilReadyResult, err error) {
 			ch <- err
 		},
 	)
 	if err != nil {
+		_ = dcpClient.Close()
 		logger.Log.Error("error while wait until ready to dcp", "error", err)
 		return err
 	}
 
 	if err = <-ch; err != nil {
+		_ = dcpClient.Close()
 		logger.Log.Error("error while wait until ready to dcp on callback", "error", err)
 		return err
 	}
 
-	s.dcpAgent = client
-	logger.Log.Info("connected as dcp", "hosts", s.config.Hosts, "bucket", s.config.BucketName)
+	s.dcpAgent = dcpClient
+	logger.Log.Info("connected as dcp", "hosts", sanitizeHostsForLog(s.config.Hosts), "bucket", s.config.BucketName)
 
 	return nil
 }
@@ -431,55 +507,75 @@ func (s *client) GetAgentQueues() []*models.AgentQueue {
 	var dcp *gocbcore.ConfigSnapshot
 
 	agentConfigSnapshot, err := s.GetAgentConfigSnapshot()
-	if err == nil {
+	if err == nil && agentConfigSnapshot != nil {
 		configSnapshots = append(configSnapshots, agentConfigSnapshot)
 	}
 	dcpAgentConfigSnapshot, err := s.GetDcpAgentConfigSnapshot()
-	if err == nil {
+	if err == nil && dcpAgentConfigSnapshot != nil {
 		dcp = dcpAgentConfigSnapshot
 		configSnapshots = append(configSnapshots, dcp)
 	}
 
-	clientQueue := make([]*models.AgentQueue, 0)
+	clientQueue := make([]*models.AgentQueue, 0, len(configSnapshots))
 
 	for i := range configSnapshots {
 		configSnapshot := configSnapshots[i]
-		var isDcp bool
-		if configSnapshot == dcp {
-			isDcp = true
-		}
-
-		snapshot := reflect.ValueOf(configSnapshot).Elem()
-		state := snapshot.FieldByName("state").Elem()
-		pipelines := state.FieldByName("pipelines")
-		pipelineLen := pipelines.Len()
-
-		for i := 0; i < pipelineLen; i++ {
-			pipeline := pipelines.Index(i).Elem()
-
-			address := pipeline.FieldByName("address").String()
-			queue := pipeline.FieldByName("queue").Elem()
-			max := pipeline.FieldByName("maxItems").Int()
-			items := queue.FieldByName("items").Elem()
-			current := items.FieldByName("len").Int()
-
-			clientQueue = append(clientQueue, &models.AgentQueue{
-				Address: address,
-				IsDcp:   isDcp,
-				Current: int(current),
-				Max:     int(max),
-			})
-		}
+		isDcp := configSnapshot == dcp
+		clientQueue = append(clientQueue, extractPipelineQueues(configSnapshot, isDcp)...)
 	}
 
 	return clientQueue
+}
+
+// extractPipelineQueues safely reads immutable pipeline metadata (address and maxItems).
+// memdOpQueue.items.len is protected by an unexported sync.Mutex inside gocbcore and
+// cannot be read lock-free via reflection without introducing a data race.
+func extractPipelineQueues(configSnapshot *gocbcore.ConfigSnapshot, isDcp bool) []*models.AgentQueue {
+	if configSnapshot == nil {
+		return nil
+	}
+	snapshot := reflect.ValueOf(configSnapshot)
+	if snapshot.Kind() != reflect.Ptr || snapshot.IsNil() {
+		return nil
+	}
+	state := snapshot.Elem().FieldByName("state")
+	if !state.IsValid() || state.Kind() != reflect.Ptr || state.IsNil() {
+		return nil
+	}
+	pipelines := state.Elem().FieldByName("pipelines")
+	if !pipelines.IsValid() || pipelines.Kind() != reflect.Slice {
+		return nil
+	}
+
+	result := make([]*models.AgentQueue, 0, pipelines.Len())
+	for i := 0; i < pipelines.Len(); i++ {
+		p := pipelines.Index(i)
+		if p.Kind() != reflect.Ptr || p.IsNil() {
+			continue
+		}
+		pipeline := p.Elem()
+		addrField := pipeline.FieldByName("address")
+		maxField := pipeline.FieldByName("maxItems")
+		if !addrField.IsValid() || addrField.Kind() != reflect.String ||
+			!maxField.IsValid() || !maxField.CanInt() {
+			continue
+		}
+
+		result = append(result, &models.AgentQueue{
+			Address: addrField.String(),
+			IsDcp:   isDcp,
+			Current: 0,
+			Max:     int(maxField.Int()),
+		})
+	}
+	return result
 }
 
 func (s *client) DcpClose() {
 	if s.dcpAgent != nil {
 		_ = s.dcpAgent.Close()
 	}
-	logger.Log.Info("dcp connection closed", "hosts", s.config.Hosts)
+	logger.Log.Info("dcp connection closed", "hosts", sanitizeHostsForLog(s.config.Hosts))
 }
 
 //nolint:funlen
@@ -494,66 +590,79 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 		return nil, err
 	}
 
-	vBuckets := s.GetNumVBuckets()
-
-	eg := errgroup.Group{}
-
-	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(vBuckets))
-
-	hasCollectionSupport := awareCollection && s.dcpAgent.HasCollectionsSupport()
-
-	cIds, err := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
+	vBuckets, err := snapshot.NumVbuckets()
 	if err != nil {
 		return nil, err
 	}
-	collectionIDs := make([]uint32, 0, len(cIds))
-	for collectionID := range cIds {
-		collectionIDs = append(collectionIDs, collectionID)
+
+	eg := errgroup.Group{}
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(vBuckets))
+
+	hasCollectionSupport := awareCollection && s.dcpAgent != nil && s.dcpAgent.HasCollectionsSupport()
+	var collectionIDs []uint32
+
+	if hasCollectionSupport && len(s.config.CollectionNames) > 0 {
+		cIds, cidErr := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
+		if cidErr != nil {
+			return nil, cidErr
+		}
+		collectionIDs = make([]uint32, 0, len(cIds))
+		for collectionID := range cIds {
+			collectionIDs = append(collectionIDs, collectionID)
+		}
 	}
+
 	collectionIDSize := len(collectionIDs)
-	if !hasCollectionSupport {
+	if collectionIDSize == 0 {
+		hasCollectionSupport = false
 		collectionIDSize = 1
 	}
 
 	for i := 1; i <= numNodes; i++ {
 		for j := 0; j < collectionIDSize; j++ {
-			eg.Go(func(i int, j int) func() error {
+			eg.Go(func(nodeIdx int, colIdx int) func() error {
 				return func() error {
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
 					defer cancel()
 
 					opm := NewAsyncOp(ctx)
+					errCh := make(chan error, 1)
 
 					opts := gocbcore.GetVbucketSeqnoOptions{}
 					if hasCollectionSupport {
 						opts.FilterOptions = &gocbcore.GetVbucketSeqnoFilterOptions{
-							CollectionID: collectionIDs[j],
+							CollectionID: collectionIDs[colIdx],
 						}
 					}
 
-					op, err := s.dcpAgent.GetVbucketSeqnos(
-						i, memd.VbucketStateActive, opts,
-						func(entries []gocbcore.VbSeqNoEntry, err error) {
-							for _, entry := range entries {
-								if seqNo, exist := seqNos.Load(entry.VbID); !exist || (exist && uint64(entry.SeqNo) > seqNo) {
-									seqNos.Store(entry.VbID, uint64(entry.SeqNo))
+					op, opErr := s.dcpAgent.GetVbucketSeqnos(
+						nodeIdx, memd.VbucketStateActive, opts,
+						func(entries []gocbcore.VbSeqNoEntry, cbErr error) {
+							if cbErr == nil {
+								for _, entry := range entries {
+									entrySeq := uint64(entry.SeqNo)
+									seqNos.StoreIf(entry.VbID, func(prev uint64, found bool) (uint64, bool) {
+										if !found || entrySeq > prev {
+											return entrySeq, true
+										}
+										return prev, false
+									})
 								}
 							}
-
+							errCh <- cbErr
 							opm.Resolve()
 						},
 					)
-					if err != nil {
-						return err
+					if waitErr := opm.Wait(op, opErr); waitErr != nil {
+						return waitErr
 					}
-					return opm.Wait(op, err)
+					return <-errCh
 				}
 			}(i, j))
 		}
 	}
 
-	err = eg.Wait()
-	if err != nil {
+	if err = eg.Wait(); err != nil {
 		return nil, err
 	}
 
@@ -577,31 +686,40 @@ func (s *client) GetNumVBuckets() int {
 }
 
 func (s *client) GetAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) { //nolint:unused
+	if s.agent == nil {
+		return nil, errNilAgent
+	}
 	return s.agent.ConfigSnapshot()
 }
 
 func (s *client) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) { //nolint:unused
+	if s.dcpAgent == nil {
+		return nil, errNilAgent
+	}
 	return s.dcpAgent.ConfigSnapshot()
 }
 
 func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) {
+	if s.dcpAgent == nil {
+		return nil, errNilAgent
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
 	defer cancel()
 
+	type failoverOutcome struct {
+		entries []gocbcore.FailoverEntry
+		err     error
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	ch := make(chan error, 1)
-
-	var failOverLogs []gocbcore.FailoverEntry
+	outcomeCh := make(chan failoverOutcome, 1)
 
 	op, err := s.dcpAgent.GetFailoverLog(
 		vbID,
 		func(entries []gocbcore.FailoverEntry, err error) {
-			failOverLogs = entries
-
+			outcomeCh <- failoverOutcome{entries: entries, err: err}
 			opm.Resolve()
-
-			ch <- err
 		})
 
 	err = opm.Wait(op, err)
@@ -609,7 +727,96 @@ func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) 
 		return nil, err
 	}
 
-	return failOverLogs, <-ch
+	outcome := <-outcomeCh
+	return outcome.entries, outcome.err
+}
+
+func selectRollbackVbUUID(failOverLogs []gocbcore.FailoverEntry, rollbackSeqNo gocbcore.SeqNo) (gocbcore.VbUUID, gocbcore.SeqNo) {
+	var targetUUID gocbcore.VbUUID
+	found := false
+
+	for i := len(failOverLogs) - 1; i >= 0; i-- {
+		entry := failOverLogs[i]
+		if rollbackSeqNo >= entry.SeqNo {
+			targetUUID = entry.VbUUID
+			found = true
+		}
+	}
+
+	if !found && rollbackSeqNo > 0 {
+		return 0, 0
+	}
+
+	return targetUUID, rollbackSeqNo
+}
+
+type failoverAncestorRetirer interface {
+	retireFailoverAncestors(ancestors []gocbcore.FailoverEntry)
+}
+
+func (s *client) openStreamAttempt(
+	vbID uint16,
+	vbUUID gocbcore.VbUUID,
+	seqNo gocbcore.SeqNo,
+	latestSeqNo gocbcore.SeqNo,
+	snapStart gocbcore.SeqNo,
+	snapEnd gocbcore.SeqNo,
+	observer Observer,
+	openStreamOptions gocbcore.OpenStreamOptions,
+) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	opm := NewAsyncOp(ctx)
+	ch := make(chan error, 1)
+
+	op, err := s.dcpAgent.OpenStream(
+		vbID,
+		dcpFlagIgnorePurgedTombstones,
+		vbUUID,
+		seqNo,
+		latestSeqNo,
+		snapStart,
+		snapEnd,
+		observer,
+		openStreamOptions,
+		func(entries []gocbcore.FailoverEntry, cbErr error) {
+			if cbErr == nil {
+				if len(entries) == 0 {
+					cbErr = fmt.Errorf("empty failover logs returned on open stream for vbID %d", vbID)
+				} else {
+					if retirer, ok := observer.(failoverAncestorRetirer); ok && len(entries) > 1 {
+						retirer.retireFailoverAncestors(entries[1:])
+					}
+					observer.SetVbUUID(entries[0].VbUUID)
+				}
+			}
+
+			ch <- cbErr
+			opm.Resolve()
+		},
+	)
+	if waitErr := opm.Wait(op, err); waitErr != nil {
+		return waitErr
+	}
+	return <-ch
+}
+
+func (s *client) buildOpenStreamOptions(collectionIDs map[uint32]string) gocbcore.OpenStreamOptions {
+	openStreamOptions := gocbcore.OpenStreamOptions{}
+	if !s.dcpAgent.HasCollectionsSupport() {
+		return openStreamOptions
+	}
+
+	openStreamOptions.ManifestOptions = &gocbcore.OpenStreamManifestOptions{ManifestUID: 0}
+	if len(collectionIDs) > 0 {
+		ids := make([]uint32, 0, len(collectionIDs))
+		for id := range collectionIDs {
+			ids = append(ids, id)
+		}
+		openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{CollectionIDs: ids}
+	}
+	return openStreamOptions
 }
 
 func (s *client) openStreamWithRollback(vbID uint16,
@@ -619,63 +826,39 @@ func (s *client) openStreamWithRollback(vbID uint16,
 	observer Observer,
 	openStreamOptions gocbcore.OpenStreamOptions,
 ) error {
-	logger.Log.Info(
-		"open stream with rollback",
-		"vbID", vbID,
-		"failedSeqNo", failedSeqNo,
-		"rollbackSeqNo", rollbackSeqNo,
-	)
+	currentRollbackSeqNo := rollbackSeqNo
 
-	failOverLogs, err := s.GetFailOverLogs(vbID)
-	if err != nil {
-		logger.Log.Error("error while get failOver logs when rollback", "error", err)
-		return err
-	}
+	for attempt := 0; attempt < maxRollbackAttempts; attempt++ {
+		logger.Log.Info(
+			"open stream with rollback",
+			"vbID", vbID,
+			"failedSeqNo", failedSeqNo,
+			"rollbackSeqNo", currentRollbackSeqNo,
+			"attempt", attempt+1,
+		)
 
-	var targetUUID gocbcore.VbUUID = 0
-
-	for i := len(failOverLogs) - 1; i >= 0; i-- {
-		log := failOverLogs[i]
-		if rollbackSeqNo >= log.SeqNo {
-			targetUUID = log.VbUUID
+		failOverLogs, err := s.GetFailOverLogs(vbID)
+		if err != nil {
+			logger.Log.Error("error while get failOver logs when rollback", "error", err)
+			return err
 		}
-	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-	defer cancel()
+		targetUUID, effectiveSeqNo := selectRollbackVbUUID(failOverLogs, currentRollbackSeqNo)
+		err = s.openStreamAttempt(vbID, targetUUID, effectiveSeqNo, latestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions)
+		if err == nil {
+			return nil
+		}
 
-	opm := NewAsyncOp(ctx)
+		var nestedRollback gocbcore.DCPRollbackError
+		if errors.As(err, &nestedRollback) {
+			currentRollbackSeqNo = nestedRollback.SeqNo
+			continue
+		}
 
-	ch := make(chan error, 1)
-
-	op, err := s.dcpAgent.OpenStream(
-		vbID,
-		0,
-		targetUUID,
-		rollbackSeqNo,
-		latestSeqNo,
-		rollbackSeqNo,
-		rollbackSeqNo,
-		observer,
-		openStreamOptions,
-		func(failOverLogs []gocbcore.FailoverEntry, err error) {
-			if err == nil {
-				observer.SetVbUUID(failOverLogs[0].VbUUID)
-				observer.SetCatchup(failedSeqNo)
-			}
-
-			opm.Resolve()
-
-			ch <- err
-		},
-	)
-
-	err = opm.Wait(op, err)
-	if err != nil {
 		return err
 	}
 
-	return <-ch
+	return fmt.Errorf("exceeded max rollback attempts (%d) for vbID %d", maxRollbackAttempts, vbID)
 }
 
 func (s *client) OpenStream(
@@ -684,60 +867,34 @@ func (s *client) OpenStream(
 	offset *models.Offset,
 	observer Observer,
 ) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	opm := NewAsyncOp(ctx)
-
-	openStreamOptions := gocbcore.OpenStreamOptions{}
-
-	if s.dcpAgent.HasCollectionsSupport() {
-		openStreamOptions.ManifestOptions = &gocbcore.OpenStreamManifestOptions{ManifestUID: 0}
-
-		options := &gocbcore.OpenStreamFilterOptions{
-			CollectionIDs: []uint32{},
-		}
-
-		for id := range collectionIDs {
-			options.CollectionIDs = append(options.CollectionIDs, id)
-		}
-
-		if len(options.CollectionIDs) > 0 {
-			openStreamOptions.FilterOptions = options
-		}
+	if s.dcpAgent == nil {
+		return errNilAgent
+	}
+	if observer == nil {
+		return fmt.Errorf("nil observer for vbID %d", vbID)
 	}
 
-	ch := make(chan error, 1)
+	openStreamOptions := s.buildOpenStreamOptions(collectionIDs)
 
-	op, err := s.dcpAgent.OpenStream(
+	var startSeqNo, endSeqNo uint64
+	if offset.SnapshotMarker != nil {
+		startSeqNo = offset.StartSeqNo
+		endSeqNo = offset.EndSeqNo
+	}
+
+	err := s.openStreamAttempt(
 		vbID,
-		0x80,
 		offset.VbUUID,
 		gocbcore.SeqNo(offset.SeqNo),
 		gocbcore.SeqNo(offset.LatestSeqNo),
-		gocbcore.SeqNo(offset.StartSeqNo),
-		gocbcore.SeqNo(offset.EndSeqNo),
+		gocbcore.SeqNo(startSeqNo),
+		gocbcore.SeqNo(endSeqNo),
 		observer,
 		openStreamOptions,
-		func(failOverLogs []gocbcore.FailoverEntry, err error) {
-			if err == nil {
-				observer.SetVbUUID(failOverLogs[0].VbUUID)
-			}
-
-			opm.Resolve()
-
-			ch <- err
-		},
 	)
-
-	err = opm.Wait(op, err)
 	if err != nil {
-		return err
-	}
-
-	err = <-ch
-	if err != nil {
-		if rollbackErr, ok := err.(gocbcore.DCPRollbackError); ok {
+		var rollbackErr gocbcore.DCPRollbackError
+		if errors.As(err, &rollbackErr) {
 			logger.Log.Info("need to rollback", "vbID", vbID, "vbUUID", offset.VbUUID)
 			return s.openStreamWithRollback(vbID, gocbcore.SeqNo(offset.SeqNo), rollbackErr.SeqNo,
 				gocbcore.SeqNo(offset.LatestSeqNo), observer, openStreamOptions)
@@ -747,20 +904,22 @@ func (s *client) OpenStream(
 }
 
 func (s *client) CloseStream(vbID uint16) error {
+	if s.dcpAgent == nil {
+		return errNilAgent
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
 	defer cancel()
 
 	opm := NewAsyncOp(ctx)
-
 	ch := make(chan error, 1)
 
 	op, err := s.dcpAgent.CloseStream(
 		vbID,
 		gocbcore.CloseStreamOptions{},
 		func(err error) {
-			opm.Resolve()
-
 			ch <- err
+			opm.Resolve()
 		},
 	)
 
@@ -773,33 +932,41 @@ func (s *client) CloseStream(vbID uint16) error {
 }
 
 func (s *client) getCollectionID(ctx context.Context, scopeName string, collectionName string) (uint32, error) {
-	opm := NewAsyncOp(ctx)
+	if s.agent == nil {
+		return 0, errNilAgent
+	}
 
-	ch := make(chan error, 1)
-	var collectionID uint32
+	type colIDOutcome struct {
+		id  uint32
+		err error
+	}
+
+	opm := NewAsyncOp(ctx)
+	outcomeCh := make(chan colIDOutcome, 1)
+
 	op, err := s.agent.GetCollectionID(
 		scopeName,
 		collectionName,
 		gocbcore.GetCollectionIDOptions{
-			Deadline:      time.Now().Add(time.Second * 30),
+			Deadline:      resolveDocOpDeadline(ctx),
 			RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
 		},
 		func(result *gocbcore.GetCollectionIDResult, err error) {
-			if err == nil {
-				collectionID = result.CollectionID
+			var cid uint32
+			if err == nil && result != nil {
+				cid = result.CollectionID
 			}
-
+			outcomeCh <- colIDOutcome{id: cid, err: err}
 			opm.Resolve()
-
-			ch <- err
 		},
 	)
 	err = opm.Wait(op, err)
 	if err != nil {
-		return collectionID, err
+		return 0, err
 	}
 
-	return collectionID, <-ch
+	outcome := <-outcomeCh
+	return outcome.id, outcome.err
 }
 
 func (s *client) GetCollectionIDs(scopeName string, collectionNames []string) (map[uint32]string, error) {
@@ -808,7 +975,7 @@ func (s *client) GetCollectionIDs(scopeName string, collectionNames []string) (m
 
 	collectionIDs := map[uint32]string{}
 
-	if s.dcpAgent.HasCollectionsSupport() {
+	if s.dcpAgent != nil && s.dcpAgent.HasCollectionsSupport() {
 		for _, collectionName := range collectionNames {
 			collectionID, err := s.getCollectionID(ctx, scopeName, collectionName)
 			if err != nil {

@@ -8,6 +8,9 @@ on:
     types: [opened, reopened, synchronize]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -15,6 +18,7 @@ concurrency:
 jobs:
   dcp:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         version: [ "5.0.1", "5.1.3", "5.5.6", "6.0.5", "6.5.2", "6.6.6", "7.0.5", "7.1.6", "7.2.5", "7.6.5" ]
@@ -23,14 +27,17 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version: '1.24'
 
-      - name: Install dependencies
-        run: go get .
+      - name: Verify Dependencies
+        run: |
+          go mod verify
+          cd test/integration && go mod verify
 
       - name: Test DCP
         run: cd test/integration && go test -run "^\QTestDcp\E$"

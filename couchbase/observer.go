@@ -2,18 +2,16 @@ package couchbase
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/Trendyol/go-dcp/tracing"
-
-	"github.com/Trendyol/go-dcp/logger"
-
 	dcp "github.com/Trendyol/go-dcp/config"
-
+	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
-
+	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/couchbase/gocbcore/v10"
 )
 
@@ -61,55 +59,130 @@ func (om *ObserverMetric) AddExpiration() {
 }
 
 type observer struct {
-	config          *dcp.Dcp
-	currentSnapshot *models.SnapshotMarker
-	collectionIDs   map[uint32]string
-	metrics         *ObserverMetric
-	tracer          *tracing.TracerComponent
-	listener        func(args models.ListenerArgs)
-	endListener     func(context models.DcpStreamEndContext)
-	vbUUID          gocbcore.VbUUID
-	catchupSeqNo    uint64
-	persistSeqNo    gocbcore.SeqNo
-	latestSeqNo     uint64
-	vbID            uint16
-	isCatchupNeed   bool
-	closed          bool
-	endClosed       bool
+	config            *dcp.Dcp
+	currentSnapshot   *models.SnapshotMarker
+	collectionIDs     map[uint32]string
+	retiredVbUUIDs    map[gocbcore.VbUUID]struct{}
+	tracer            *tracing.TracerComponent
+	listener          func(args models.ListenerArgs)
+	endListener       func(context models.DcpStreamEndContext)
+	closeCh           chan struct{}
+	persistNotifyCh   chan struct{}
+	vbUUID            atomic.Uint64
+	totalMutations    atomic.Uint64
+	totalDeletions    atomic.Uint64
+	totalExpirations  atomic.Uint64
+	persistSeqNo      gocbcore.SeqNo
+	persistVbUUID     gocbcore.VbUUID
+	catchupSeqNo      uint64
+	latestSeqNo       uint64
+	persistMu         sync.RWMutex
+	catchupMu         sync.Mutex
+	closeOnce         sync.Once
+	vbID              uint16
+	isCatchupNeed     bool
+	branchInvalidated bool
+	closed            atomic.Bool
+	endClosed         atomic.Bool
+}
+
+func (so *observer) notifyPersist() {
+	select {
+	case so.persistNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (so *observer) cloneCurrentSnapshot() *models.SnapshotMarker {
+	if so.currentSnapshot == nil {
+		return &models.SnapshotMarker{}
+	}
+	return &models.SnapshotMarker{
+		StartSeqNo: so.currentSnapshot.StartSeqNo,
+		EndSeqNo:   so.currentSnapshot.EndSeqNo,
+	}
 }
 
 func (so *observer) SetCatchup(seqNo gocbcore.SeqNo) {
+	so.catchupMu.Lock()
 	so.catchupSeqNo = uint64(seqNo)
 	so.isCatchupNeed = true
+	so.catchupMu.Unlock()
 }
 
-func (so *observer) checkPersistSeqNo(seqNo uint64) bool {
-	return gocbcore.SeqNo(seqNo) <= so.persistSeqNo || so.closed
+func (so *observer) checkPersistSeqNo(seqNo uint64) (ready bool, drop bool) {
+	if so.closed.Load() {
+		return true, true
+	}
+
+	so.persistMu.RLock()
+	pSeq := uint64(so.persistSeqNo)
+	invalidated := so.branchInvalidated
+	so.persistMu.RUnlock()
+
+	if invalidated {
+		return true, true
+	}
+	return seqNo <= pSeq, false
 }
 
 func (so *observer) needCatchup(seqNo uint64) bool {
+	so.catchupMu.Lock()
+	defer so.catchupMu.Unlock()
+
 	if !so.isCatchupNeed {
 		return false
 	}
 
 	if seqNo >= so.catchupSeqNo {
 		so.isCatchupNeed = false
-		logger.Log.Info("catchup completed for vbID: %d", so.vbID)
+		logger.Log.Info("catchup completed", "vbID", so.vbID)
 		return seqNo == so.catchupSeqNo
 	}
 
 	return true
 }
 
-func (so *observer) waitRollbackMitigation(seqNo uint64) {
-	for !so.checkPersistSeqNo(seqNo) {
-		time.Sleep(so.config.RollbackMitigation.Interval / 5)
+func (so *observer) waitRollbackMitigation(seqNo uint64) bool {
+	if ready, drop := so.checkPersistSeqNo(seqNo); ready {
+		return !drop
+	}
+
+	sleepInterval := so.config.RollbackMitigation.Interval / 5
+	if sleepInterval <= 0 {
+		sleepInterval = time.Millisecond
+	}
+
+	timer := time.NewTimer(sleepInterval)
+	defer timer.Stop()
+
+	for {
+		if ready, drop := so.checkPersistSeqNo(seqNo); ready {
+			return !drop
+		}
+
+		select {
+		case <-so.closeCh:
+			return false
+		case <-so.persistNotifyCh:
+		case <-timer.C:
+			timer.Reset(sleepInterval)
+		}
 	}
 }
 
 func (so *observer) canForward(seqNo uint64, isControl bool) bool {
+	if so.closed.Load() {
+		return false
+	}
+
 	if !so.config.RollbackMitigation.Disabled {
-		so.waitRollbackMitigation(seqNo)
+		if !so.waitRollbackMitigation(seqNo) {
+			return false
+		}
+		if so.closed.Load() {
+			return false
+		}
 	}
 
 	return isControl || !so.needCatchup(seqNo)
@@ -131,15 +204,25 @@ func (so *observer) convertToCollectionName(collectionID uint32) string {
 }
 
 // nolint:staticcheck
-func (so *observer) sendOrSkip(args models.ListenerArgs) {
-	if so.closed {
-		return
+func (so *observer) sendOrSkip(args models.ListenerArgs) bool {
+	if so.closed.Load() {
+		return false
+	}
+
+	var eventName string
+	if args.Event != nil {
+		eventName = reflect.TypeOf(args.Event).Name()
+	}
+
+	if so.tracer == nil {
+		so.listener(args)
+		return true
 	}
 
 	opTrace := so.tracer.StartOpTelemeteryHandler(
 		"go-dcp-observer",
-		reflect.TypeOf(args.Event).Name(),
-		tracing.RequestSpanContext{RefCtx: context.Background(), Value: args.Event},
+		eventName,
+		tracing.RequestSpanContext{RefCtx: context.Background(), Value: eventName},
 		tracing.NewObserverLabels(so.vbID, so.collectionIDs),
 	)
 
@@ -148,6 +231,7 @@ func (so *observer) sendOrSkip(args models.ListenerArgs) {
 	so.listener(tracingContextAwareListenerArgs)
 
 	opTrace.Finish()
+	return true
 }
 
 func (so *observer) SnapshotMarker(event models.DcpSnapshotMarker) {
@@ -170,12 +254,27 @@ func (so *observer) IsInSnapshotMarker(seqNo uint64) bool {
 		seqNo >= so.currentSnapshot.StartSeqNo && seqNo <= so.currentSnapshot.EndSeqNo
 
 	if !isIn {
-		err := fmt.Errorf("seqNo not in snapshot: %v, vbID: %v", seqNo, so.vbID)
-		logger.Log.Error("error while snapshot marker check, err: %v", err)
+		err := errors.New("seqNo not in snapshot")
+		logger.Log.Error("seqNo not in snapshot", "seqNo", seqNo, "vbID", so.vbID)
 		panic(err)
 	}
 
 	return isIn
+}
+
+func (so *observer) decodeEventPayload(seqNo uint64, value []byte, datatype uint8) ([]byte, map[string][]byte, uint8) {
+	body, xattrs, outDatatype, err := decodeDcpPayload(value, datatype)
+	if err != nil {
+		logger.Log.Error(
+			"error while decoding dcp payload",
+			"vbID", so.vbID,
+			"seqNo", seqNo,
+			"datatype", datatype,
+			"error", err,
+		)
+		return value, nil, datatype
+	}
+	return body, xattrs, outDatatype
 }
 
 func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
@@ -189,21 +288,26 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
-		so.sendOrSkip(models.ListenerArgs{
+		body, xattrs, outDatatype := so.decodeEventPayload(event.SeqNo, event.Value, event.Datatype)
+		event.Value = body
+		event.Datatype = outDatatype
+
+		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpMutation{
 				DcpMutation: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
+				Xattrs:         xattrs,
 				CollectionName: so.convertToCollectionName(event.CollectionID),
 				EventTime:      eventTime,
 			},
-		})
-
-		so.metrics.AddMutation()
+		}) {
+			so.totalMutations.Add(1)
+		}
 	}
 }
 
@@ -218,21 +322,26 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
-		so.sendOrSkip(models.ListenerArgs{
+		body, xattrs, outDatatype := so.decodeEventPayload(event.SeqNo, event.Value, event.Datatype)
+		event.Value = body
+		event.Datatype = outDatatype
+
+		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpDeletion{
 				DcpDeletion: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
+				Xattrs:         xattrs,
 				CollectionName: so.convertToCollectionName(event.CollectionID),
 				EventTime:      eventTime,
 			},
-		})
-
-		so.metrics.AddDeletion()
+		}) {
+			so.totalDeletions.Add(1)
+		}
 	}
 }
 
@@ -247,27 +356,27 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
-		so.sendOrSkip(models.ListenerArgs{
+		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpExpiration{
 				DcpExpiration: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
 				CollectionName: so.convertToCollectionName(event.CollectionID),
 				EventTime:      eventTime,
 			},
-		})
-
-		so.metrics.AddExpiration()
+		}) {
+			so.totalExpirations.Add(1)
+		}
 	}
 }
 
 // nolint:staticcheck
 func (so *observer) End(event models.DcpStreamEnd, err error) {
-	if so.endClosed {
+	if so.endClosed.Load() {
 		return
 	}
 
@@ -287,8 +396,8 @@ func (so *observer) CreateCollection(event gocbcore.DcpCollectionCreation) {
 			Event: models.InternalDcpCollectionCreation{
 				DcpCollectionCreation: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
@@ -308,8 +417,8 @@ func (so *observer) DeleteCollection(event gocbcore.DcpCollectionDeletion) {
 			Event: models.InternalDcpCollectionDeletion{
 				DcpCollectionDeletion: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
@@ -329,8 +438,8 @@ func (so *observer) FlushCollection(event gocbcore.DcpCollectionFlush) {
 			Event: models.InternalDcpCollectionFlush{
 				DcpCollectionFlush: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
@@ -350,8 +459,8 @@ func (so *observer) CreateScope(event gocbcore.DcpScopeCreation) {
 			Event: models.InternalDcpScopeCreation{
 				DcpScopeCreation: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
@@ -370,8 +479,8 @@ func (so *observer) DeleteScope(event gocbcore.DcpScopeDeletion) {
 			Event: models.InternalDcpScopeDeletion{
 				DcpScopeDeletion: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
@@ -390,8 +499,8 @@ func (so *observer) ModifyCollection(event gocbcore.DcpCollectionModification) {
 			Event: models.InternalDcpCollectionModification{
 				DcpCollectionModification: &event,
 				Offset: &models.Offset{
-					SnapshotMarker: so.currentSnapshot,
-					VbUUID:         so.vbUUID,
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
@@ -408,23 +517,21 @@ func (so *observer) OSOSnapshot(event gocbcore.DcpOSOSnapshot) {
 }
 
 func (so *observer) SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced) {
-	if !so.canForward(advanced.SeqNo, true) {
+	if !so.canForward(advanced.SeqNo, false) {
 		return
 	}
 
-	snapshot := &models.SnapshotMarker{
+	so.currentSnapshot = &models.SnapshotMarker{
 		StartSeqNo: advanced.SeqNo,
 		EndSeqNo:   advanced.SeqNo,
 	}
-
-	so.currentSnapshot = snapshot
 
 	so.sendOrSkip(models.ListenerArgs{
 		Event: models.InternalDcpSeqNoAdvance{
 			DcpSeqNoAdvanced: &advanced,
 			Offset: &models.Offset{
-				SnapshotMarker: snapshot,
-				VbUUID:         so.vbUUID,
+				SnapshotMarker: so.cloneCurrentSnapshot(),
+				VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 				SeqNo:          advanced.SeqNo,
 				LatestSeqNo:    so.latestSeqNo,
 			},
@@ -433,37 +540,125 @@ func (so *observer) SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced) {
 }
 
 func (so *observer) GetMetrics() *ObserverMetric {
-	return so.metrics
+	return &ObserverMetric{
+		TotalMutations:   float64(so.totalMutations.Load()),
+		TotalDeletions:   float64(so.totalDeletions.Load()),
+		TotalExpirations: float64(so.totalExpirations.Load()),
+	}
 }
 
 func (so *observer) GetPersistSeqNo() gocbcore.SeqNo {
-	return so.persistSeqNo
+	so.persistMu.RLock()
+	seq := so.persistSeqNo
+	so.persistMu.RUnlock()
+	return seq
 }
 
 func (so *observer) SetPersistSeqNo(persistSeqNo gocbcore.SeqNo) {
-	if persistSeqNo != 0 {
-		if persistSeqNo > so.persistSeqNo {
-			so.persistSeqNo = persistSeqNo
-		}
-	} else {
-		logger.Log.Trace("persistSeqNo: %v on vbID: %v", persistSeqNo, so.vbID)
+	so.SetPersistSeqNoWithUUID(0, persistSeqNo)
+}
+
+// SetPersistSeqNoWithUUID updates the persisted seqNo watermark while tracking the
+// failover branch vbUUID. Reports from retired branches are ignored so stale ObserveVb
+// callbacks can never invalidate a freshly reopened stream; reports from a genuinely new
+// branch wake and drop events from the old branch so dcpBufferQ never deadlocks.
+func (so *observer) SetPersistSeqNoWithUUID(vbUUID gocbcore.VbUUID, persistSeqNo gocbcore.SeqNo) {
+	if persistSeqNo == 0 && vbUUID == 0 {
+		logger.Log.Trace("persist seqNo", "persistSeqNo", persistSeqNo, "vbID", so.vbID)
+		return
 	}
+
+	so.persistMu.Lock()
+	streamVbUUID := gocbcore.VbUUID(so.vbUUID.Load())
+
+	if vbUUID != 0 {
+		if _, retired := so.retiredVbUUIDs[vbUUID]; retired {
+			so.persistMu.Unlock()
+			return
+		}
+	}
+
+	if vbUUID != 0 && streamVbUUID != 0 && vbUUID != streamVbUUID {
+		so.branchInvalidated = true
+		so.persistVbUUID = vbUUID
+		so.persistSeqNo = persistSeqNo
+		so.persistMu.Unlock()
+		so.notifyPersist()
+		return
+	}
+
+	if vbUUID != 0 && streamVbUUID != 0 && vbUUID == streamVbUUID {
+		so.branchInvalidated = false
+	}
+
+	if vbUUID != 0 && vbUUID != so.persistVbUUID {
+		so.persistVbUUID = vbUUID
+		so.persistSeqNo = persistSeqNo
+		so.persistMu.Unlock()
+		so.notifyPersist()
+		return
+	}
+
+	if persistSeqNo > so.persistSeqNo {
+		so.persistSeqNo = persistSeqNo
+		so.persistMu.Unlock()
+		so.notifyPersist()
+		return
+	}
+	so.persistMu.Unlock()
+}
+
+func (so *observer) retireFailoverAncestors(ancestors []gocbcore.FailoverEntry) {
+	so.persistMu.Lock()
+	if so.retiredVbUUIDs == nil {
+		so.retiredVbUUIDs = make(map[gocbcore.VbUUID]struct{}, len(ancestors))
+	}
+	for _, entry := range ancestors {
+		if entry.VbUUID != 0 {
+			so.retiredVbUUIDs[entry.VbUUID] = struct{}{}
+		}
+	}
+	so.persistMu.Unlock()
 }
 
 // nolint:staticcheck
 func (so *observer) Close() {
 	logger.Log.Debug("observer closing")
-	so.closed = true
+	so.closed.Store(true)
+	so.closeOnce.Do(func() {
+		close(so.closeCh)
+	})
 	logger.Log.Debug("observer closed")
 }
 
 func (so *observer) SetVbUUID(vbUUID gocbcore.VbUUID) {
-	so.vbUUID = vbUUID
+	so.persistMu.Lock()
+	prev := gocbcore.VbUUID(so.vbUUID.Swap(uint64(vbUUID)))
+	if so.retiredVbUUIDs == nil {
+		so.retiredVbUUIDs = make(map[gocbcore.VbUUID]struct{})
+	}
+	if prev != 0 && prev != vbUUID {
+		so.retiredVbUUIDs[prev] = struct{}{}
+	}
+	if so.persistVbUUID != 0 && so.persistVbUUID != vbUUID {
+		so.retiredVbUUIDs[so.persistVbUUID] = struct{}{}
+	}
+	delete(so.retiredVbUUIDs, vbUUID)
+	so.branchInvalidated = false
+	// Always validate any previously cached watermark against the active stream branch,
+	// including initial startup (prev == 0), while preserving watermarks already observed for vbUUID.
+	if (prev != 0 && prev != vbUUID && so.persistVbUUID != vbUUID) ||
+		(so.persistVbUUID != 0 && so.persistVbUUID != vbUUID) {
+		so.persistSeqNo = 0
+		so.persistVbUUID = vbUUID
+	}
+	so.persistMu.Unlock()
+	so.notifyPersist()
 }
 
 // nolint:staticcheck
 func (so *observer) CloseEnd() {
-	so.endClosed = true
+	so.endClosed.Store(true)
 }
 
 func NewObserver(
@@ -476,13 +671,14 @@ func NewObserver(
 	tc *tracing.TracerComponent,
 ) Observer {
 	return &observer{
-		vbID:          vbID,
-		latestSeqNo:   latestSeqNo,
-		metrics:       &ObserverMetric{},
-		tracer:        tc,
-		collectionIDs: collectionIDs,
-		listener:      listener,
-		endListener:   endListener,
-		config:        config,
+		vbID:            vbID,
+		latestSeqNo:     latestSeqNo,
+		tracer:          tc,
+		collectionIDs:   collectionIDs,
+		listener:        listener,
+		endListener:     endListener,
+		config:          config,
+		closeCh:         make(chan struct{}),
+		persistNotifyCh: make(chan struct{}, 1),
 	}
 }

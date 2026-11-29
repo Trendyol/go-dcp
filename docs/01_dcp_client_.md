@@ -6,108 +6,92 @@ Think of the Dcp Client as the **control panel** or **orchestrator** for your co
 
 But why do we need this "control panel"?
 
-Couchbase DCP is a powerful way to get a real-time stream of every change happening in your database (documents being added, modified, or deleted). Setting this up involves several steps: connecting securely, figuring out which parts of the database you need to listen to, keeping track of where you stopped receiving events (so you can resume later), and managing the connection itself.
+Couchbase DCP is a powerful way to get a real-time stream of every change happening in your database (documents being added, modified, deleted, or expired). Setting this up involves several steps: connecting securely, negotiating DCP features for your Couchbase server version, figuring out which vBuckets you need to listen to, keeping track of where you stopped receiving events (so you can resume later), and managing the connection lifecycle itself.
 
-Doing all this manually can be complicated. The `go-dcp` library is here to simplify this by providing the `Dcp Client`. It handles all the complex details behind the scenes, letting you focus on what you want to *do* with the change events you receive.
-
-Let's look at the most common thing you'll want to do: **get all the changes from your Couchbase bucket and process them.**
-
-This is the basic use case the `Dcp Client` is designed for.
+Doing all this manually can be complicated. The `go-dcp` library simplifies this by providing the `Dcp Client`. It handles all the complex details behind the scenes, letting you focus on what you want to *do* with the change events you receive.
 
 ## How to Use the Dcp Client
 
-Getting started with the `Dcp Client` is straightforward. You typically need two things:
+Getting started with the `Dcp Client` requires two things:
 
-1.  **Configuration:** Details about how to connect to your Couchbase cluster (hosts, username, password, bucket name, etc.). This is usually provided in a file (like `config.yml`).
-2.  **A Listener Function:** Your Go code that will be called every time `go-dcp` receives a change event (a mutation, deletion, or expiration) from Couchbase.
+1.  **Configuration:** Details about how to connect to your Couchbase cluster (hosts, username, password, bucket name, etc.), supplied either as a YAML file path (`string`) or directly as a `config.Dcp` / `*config.Dcp` struct.
+2.  **A Listener Function (or Consumer):** Your Go code that will be called every time `go-dcp` receives a change event (a mutation, deletion, or expiration) from Couchbase.
 
-Here's the minimal Go code to create and start the Dcp Client, taken directly from the `go-dcp` README example:
+Here's the minimal Go code to create and start the Dcp Client:
 
 ```go
 package main
 
 import (
 	"github.com/Trendyol/go-dcp"
-	"github.com/Trendyol/go-dcp/logger" // For logging
-	"github.com/Trendyol/go-dcp/models" // For event types
+	"github.com/Trendyol/go-dcp/logger" // Structured logging (zerolog)
+	"github.com/Trendyol/go-dcp/models" // Event types
 )
 
 // This function will be called for each change event
 func listener(ctx *models.ListenerContext) {
 	switch event := ctx.Event.(type) {
 	case models.DcpMutation:
-		logger.Log.Info("Mutation received for document ID: %v", string(event.Key))
-		// You would process the mutation event here
+		logger.Log.Info("mutation received", "id", string(event.Key))
 	case models.DcpDeletion:
-		logger.Log.Info("Deletion received for document ID: %v", string(event.Key))
-		// You would process the deletion event here
+		logger.Log.Info("deletion received", "id", string(event.Key))
 	case models.DcpExpiration:
-		logger.Log.Info("Expiration received for document ID: %v", string(event.Key))
-		// You would process the expiration event here
+		logger.Log.Info("expiration received", "id", string(event.Key))
 	}
 
-	// It's important to acknowledge the event
+	// Acknowledge the event so checkpointing can advance
 	ctx.Ack()
 }
 
 func main() {
-	// 1. Create the Dcp Client
-	// We pass the config file path and our listener function
+	// 1. Create the Dcp Client (loads config, validates it, and connects to Couchbase)
 	connector, err := dcp.NewDcp("config.yml", listener)
 	if err != nil {
-		// Handle the error if connection fails
 		panic(err)
 	}
 
 	// 2. Ensure the client is closed when main exits
 	defer connector.Close()
 
-	// 3. Start the DCP stream!
+	// 3. Start the DCP stream (blocks until stopped or finished in finite mode)
 	connector.Start()
-
-	// The program will now block and process events via the listener function
-	// until interrupted (e.g., Ctrl+C) or connector.Close() is called elsewhere
 }
 ```
 
-Let's break down the key parts:
+### Constructors and Client Methods
+
+`go-dcp` provides three constructors:
+
+*   `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` and a `models.Listener` function.
+*   `dcp.NewDcpWithLogger(cfg, listener, zerologLogger)` — installs a custom `zerolog.Logger` before creating the client.
+*   `dcp.NewExtendedDcp(cfg, consumer)` — accepts a full `models.Consumer` implementation (`ConsumeEvent` + `TrackOffset`).
+
+The returned `dcp.Dcp` interface provides lifecycle and extension hooks:
 
 ```go
-func listener(ctx *models.ListenerContext) {
-	// ... process events ...
-	ctx.Ack()
+type Dcp interface {
+	WaitUntilReady() chan struct{}
+	Start()
+	Close()
+	Commit()
+	GetClient() couchbase.Client
+	GetConfig() *config.Dcp
+	GetVersion() *couchbase.Version
+	SetMetadata(metadata metadata.Metadata)
+	SetMetricCollectors(collectors ...prometheus.Collector)
+	SetEventHandler(handler models.EventHandler)
 }
 ```
 
-This is **your** code that handles the incoming events. The `Dcp Client` receives change events from Couchbase and passes them one by one to this function. The `ctx *models.ListenerContext` contains the event data and other useful information. You'll learn more about the [Consumer / Listener](03_consumer___listener_.md) in a later chapter.
-
-It's crucial to call `ctx.Ack()` after you have successfully processed an event. This tells `go-dcp` that you are done with this event and it can keep track of your progress, which is important for [Checkpointing](06_checkpoint_.md).
-
-```go
-connector, err := dcp.NewDcp("config.yml", listener)
-```
-
-This line creates the `Dcp Client` instance.
-*   `"config.yml"`: This points to a file containing all the necessary [Configuration](02_configuration_.md) details for connecting to Couchbase and setting up the DCP stream.
-*   `listener`: This is the function *you* provided that will process the incoming events.
-
-If there's a problem creating the client (e.g., invalid config or cannot connect), `err` will be non-nil.
-
-```go
-defer connector.Close()
-```
-
-This ensures that when your `main` function finishes (either successfully or due to an error/signal), the `Dcp Client` connection to Couchbase is properly closed and resources are cleaned up.
-
-```go
-connector.Start()
-```
-
-This is the command that tells the `Dcp Client` to **connect to Couchbase and begin streaming change events**. Once `Start()` is called, the client will connect, identify the relevant vBuckets (partitions of data in Couchbase), start streaming from them, and call your `listener` function for each event it receives. This call is blocking, meaning your program will stay inside `connector.Start()` until the client is stopped (e.g., by an OS signal or calling `connector.Close()`).
+*   `WaitUntilReady()` returns a channel that is closed once metadata, membership, API, health checks, and initial stream opening have started.
+*   `Commit()` flushes dirty acknowledged offsets immediately (useful with `checkpoint.type: manual` or before shutdown).
+*   `SetMetadata(...)`, `SetMetricCollectors(...)`, and `SetEventHandler(...)` let you plug in custom checkpoint storage, extra Prometheus collectors, or rebalance/stream lifecycle hooks before calling `Start()`.
+*   `Start()` blocks until interrupted by `SIGINT`/`SIGTERM`, explicitly stopped via `Close()`, or automatically completed when `dcp.mode: finite` finishes draining all assigned vBuckets.
+*   `Close()` is idempotent and cleanly shuts down streams, commits pending offsets, stops rollback mitigation/healthcheck/membership/API, and closes Couchbase connections.
 
 ## Behind the Scenes
 
-When you call `dcp.NewDcp` and then `connector.Start()`, the `Dcp Client` orchestrates several actions. Let's look at a simplified flow:
+When you call `dcp.NewDcp` and then `connector.Start()`, the `Dcp Client` orchestrates startup and streaming as follows:
 
 ```mermaid
 sequenceDiagram
@@ -117,55 +101,52 @@ sequenceDiagram
     Participant Stream as Stream Manager
     Participant CBSrv as Couchbase Server
 
-    App->DcpClient: NewDcp("config.yml", listener)
-    DcpClient-->App: Return DcpClient instance
+    App->>DcpClient: NewDcp("config.yml", listener)
+    Note over DcpClient: Loads YAML / struct, applies defaults & validates
+    DcpClient->>CBCli: Connect()
+    CBCli->>CBSrv: Establish KV / Metadata connections
+    CBSrv-->>CBCli: Connected
+    DcpClient->>CBSrv: Fetch cluster version & bucket info (HTTP)
+    DcpClient->>CBCli: DcpConnect(useExpiryOpcode, useChangeStreams)
+    CBCli->>CBSrv: Establish DCP connection
+    CBSrv-->>CBCli: DCP Ready
+    DcpClient-->>App: Return Dcp instance
 
-    App->DcpClient: Start()
-    Note over DcpClient: Reads config, initializes components
-    DcpClient->CBCli: Connect(config)
-    CBCli->CBSrv: Establish Connection
-    CBSrv-->CBCli: Connection OK
-    CBCli-->DcpClient: Connection Success
-
-    DcpClient->Stream: NewStream(config, client, listener, ...)
-    Stream->CBCli: Open DCP streams for vBuckets
-    CBCli->CBSrv: Send DCP requests (Open, AddStream)
-    CBSrv-->CBCli: Start sending events
+    App->>DcpClient: Start()
+    Note over DcpClient: Init Metadata, Membership/VBucketDiscovery, HealthCheck, API
+    DcpClient->>Stream: NewStream(...) & Open()
+    Stream->>CBCli: OpenStream for assigned vBuckets
+    CBCli->>CBSrv: DCP_ADD_STREAM
+    CBSrv-->>CBCli: Stream events
 
     loop Event Stream
-        CBSrv-->CBCli: Send Event (Mutation, Deletion, etc.)
-        CBCli-->Stream: Deliver Event
-        Stream-->DcpClient: Deliver Event
-        DcpClient->App: Call listener(event)
-        App->DcpClient: listener finishes, calls ctx.Ack()
-        DcpClient->Stream: Event Acknowledged
-        Note over Stream: May update checkpoint based on config
+        CBSrv-->>CBCli: Send Event (Mutation, Deletion, Expiration)
+        CBCli-->>Stream: Deliver via per-vBucket Observer
+        Stream->>App: Call listener(ctx)
+        App->>Stream: ctx.Ack()
+        Note over Stream: Marks vBucket offset dirty for checkpointing
     end
 
-    App->DcpClient: Close() (or OS signal)
-    DcpClient->Stream: Close Streams
-    Stream->CBCli: Close DCP connections
-    CBCli->CBSrv: Close connections
-    CBCli-->DcpClient: Connections Closed
-    DcpClient-->App: Return from Start()
+    App->>DcpClient: Close() (or SIGINT/SIGTERM, or finite completion)
+    DcpClient->>Stream: Close Streams & flush checkpoints
+    DcpClient->>CBCli: DcpClose() & Close()
+    CBCli->>CBSrv: Close connections
+    DcpClient-->>App: Return from Start()
 ```
 
-As you can see, the `Dcp Client` is the conductor of this orchestra. It uses several other components internally:
+As you can see, the `Dcp Client` is the conductor of this orchestra. It coordinates:
 
-*   A wrapper around Couchbase's low-level Go client ([Couchbase Client](04_couchbase_client__gocbcore_wrapper__.md)) to handle the actual network communication and DCP protocol details.
-*   A [Stream](05_stream_.md) manager to handle starting, stopping, and managing the flow of events for different parts of your data (vBuckets).
-*   A [Checkpoint](06_checkpoint_.md) system to keep track of your progress so you can resume the stream correctly if your application stops and restarts.
-*   Potentially, components for [Membership / VBucket Discovery](09_membership___vbucket_discovery_.md) if you're running multiple instances of your application to distribute the workload.
-
-The `Dcp Client` brings all these pieces together based on the [Configuration](02_configuration_.md) you provide and routes the incoming events to your [Consumer / Listener](03_consumer___listener_.md) code.
+*   A wrapper around Couchbase's low-level Go client ([Couchbase Client](04_couchbase_client__gocbcore_wrapper__.md)) to handle network communication, DCP feature negotiation, and protocol details.
+*   A [Stream](05_stream_.md) manager to open, reopen, rebalance, and close per-vBucket streams.
+*   A [Checkpoint](06_checkpoint_.md) system to persist acknowledged offsets so streams resume reliably after restarts.
+*   A [Rollback Mitigation](07_rollback_mitigation_.md) monitor to guard against unpersisted mutations being rolled back during failovers.
+*   [Membership / VBucket Discovery](09_membership___vbucket_discovery_.md) to partition vBuckets across multiple running instances.
+*   An optional HTTP [API](10_api_.md) exposing health checks, Prometheus metrics, and operational controls.
 
 ## Conclusion
 
-In this chapter, you learned that the `Dcp Client` is the main entry point for using the `go-dcp` library. It acts as an orchestrator, handling the complex task of connecting to Couchbase DCP and managing the stream of change events. You saw the minimal code required to create and start the client, providing it with configuration and your own event listener function.
+In this chapter, you learned that the `Dcp Client` is the main entry point for `go-dcp`. `NewDcp` loads and validates configuration and connects to Couchbase; `Start()` wires up metadata, membership, health checks, API, and vBucket streams to deliver events to your listener; and `Close()` tears everything down cleanly.
 
-You also got a glimpse of the internal workings, understanding that the `Dcp Client` coordinates several other components to deliver events to your application.
+Next, let's dive into how configuration works in detail.
 
-Now that you understand the role of the `Dcp Client`, the next step is to dive into how you configure it.
-
-Let's move on to the next chapter: [Configuration](02_configuration_.md).
-
+[Chapter 2: Configuration](02_configuration_.md)

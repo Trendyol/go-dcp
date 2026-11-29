@@ -23,10 +23,16 @@ func (s *statefulSetMembership) GetInfo() *membership.Model {
 func (s *statefulSetMembership) Close() {
 }
 
+var hostnameFunc = os.Hostname
+
 func getPodOrdinalFromHostname() (int, error) {
-	hostname, err := os.Hostname()
-	if err != nil {
-		return -1, err
+	hostname := os.Getenv("POD_NAME")
+	if hostname == "" {
+		var err error
+		hostname, err = hostnameFunc()
+		if err != nil {
+			return -1, err
+		}
 	}
 
 	separatorIndex := strings.LastIndex(hostname, "-")
@@ -46,7 +52,7 @@ func getPodOrdinalFromHostname() (int, error) {
 func NewStatefulSetMembership(config *config.Dcp) membership.Membership {
 	podOrdinal, err := getPodOrdinalFromHostname()
 	if err != nil {
-		logger.Log.Error("error while get pod ordinal from hostname, err: %v", err)
+		logger.Log.Error("error while get pod ordinal from hostname", "error", err)
 		panic(err)
 	}
 
@@ -55,8 +61,10 @@ func NewStatefulSetMembership(config *config.Dcp) membership.Membership {
 	if memberNumber > config.Dcp.Group.Membership.TotalMembers {
 		err := fmt.Errorf("memberNumber is greater than totalMembers")
 		logger.Log.Error(
-			"error while statefulSet membership memberNumber: %v, totalMembers: %v, err: %v",
-			memberNumber, config.Dcp.Group.Membership.TotalMembers, err,
+			"error while statefulSet membership",
+			"memberNumber", memberNumber,
+			"totalMembers", config.Dcp.Group.Membership.TotalMembers,
+			"error", err,
 		)
 		panic(err)
 	}

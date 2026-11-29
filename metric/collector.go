@@ -3,19 +3,21 @@ package metric
 import (
 	"strconv"
 
-	"github.com/Trendyol/go-dcp/models"
-
 	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/stream"
-
+	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
 )
 
 type metricCollector struct {
 	stream           stream.Stream
 	client           couchbase.Client
 	vBucketDiscovery stream.VBucketDiscovery
+	seqNoFlight      singleflight.Group
 
 	mutation   *prometheus.Desc
 	deletion   *prometheus.Desc
@@ -49,222 +51,170 @@ type metricCollector struct {
 }
 
 func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
-	prometheus.DescribeByCollect(s, ch)
+	ch <- s.mutation
+	ch <- s.deletion
+	ch <- s.expiration
+	ch <- s.agentQueueCurrent
+	ch <- s.agentQueueMax
+	ch <- s.currentSeqNo
+	ch <- s.startSeqNo
+	ch <- s.endSeqNo
+	ch <- s.persistSeqNo
+	ch <- s.processLatency
+	ch <- s.dcpLatency
+	ch <- s.rebalance
+	ch <- s.lag
+	ch <- s.totalLag
+	ch <- s.activeStream
+	ch <- s.totalMembers
+	ch <- s.memberNumber
+	ch <- s.membershipType
+	ch <- s.vBucketCount
+	ch <- s.vBucketRangeStart
+	ch <- s.vBucketRangeEnd
+	ch <- s.offsetWrite
+	ch <- s.offsetWriteLatency
 }
 
-//nolint:funlen
-func (s *metricCollector) Collect(ch chan<- prometheus.Metric) {
-	observers := s.stream.GetObservers()
-	if observers == nil {
+func emitConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, valueType prometheus.ValueType, val float64, labels ...string) {
+	m, err := prometheus.NewConstMetric(desc, valueType, val, labels...)
+	if err != nil {
+		logger.Log.Warn("failed to create prometheus metric", "error", err)
 		return
 	}
+	ch <- m
+}
 
-	seqNoMap, err := s.client.GetVBucketSeqNos(true)
+func (s *metricCollector) collectObservers(ch chan<- prometheus.Metric) bool {
+	if s.stream == nil {
+		return false
+	}
+	observers := s.stream.GetObservers()
+	if observers == nil {
+		return false
+	}
 
 	observers.Range(func(vbID uint16, observer couchbase.Observer) bool {
-		ch <- prometheus.MustNewConstMetric(
-			s.persistSeqNo,
-			prometheus.CounterValue,
-			float64(observer.GetPersistSeqNo()),
-			strconv.Itoa(int(vbID)),
-		)
+		if observer == nil {
+			return true
+		}
+		vbLabel := strconv.Itoa(int(vbID))
+		emitConstMetric(ch, s.persistSeqNo, prometheus.GaugeValue, float64(observer.GetPersistSeqNo()), vbLabel)
 
-		metrics := observer.GetMetrics()
-
-		ch <- prometheus.MustNewConstMetric(
-			s.mutation,
-			prometheus.CounterValue,
-			metrics.TotalMutations,
-			strconv.Itoa(int(vbID)),
-		)
-
-		ch <- prometheus.MustNewConstMetric(
-			s.deletion,
-			prometheus.CounterValue,
-			metrics.TotalDeletions,
-			strconv.Itoa(int(vbID)),
-		)
-
-		ch <- prometheus.MustNewConstMetric(
-			s.expiration,
-			prometheus.CounterValue,
-			metrics.TotalExpirations,
-			strconv.Itoa(int(vbID)),
-		)
+		if metrics := observer.GetMetrics(); metrics != nil {
+			emitConstMetric(ch, s.mutation, prometheus.CounterValue, metrics.TotalMutations, vbLabel)
+			emitConstMetric(ch, s.deletion, prometheus.CounterValue, metrics.TotalDeletions, vbLabel)
+			emitConstMetric(ch, s.expiration, prometheus.CounterValue, metrics.TotalExpirations, vbLabel)
+		}
 
 		return true
 	})
+	return true
+}
 
-	queues := s.client.GetAgentQueues()
-	for i := range queues {
-		queue := queues[i]
+func (s *metricCollector) fetchSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	v, err, _ := s.seqNoFlight.Do("seqnos", func() (interface{}, error) {
+		return s.client.GetVBucketSeqNos(true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := v.(*wrapper.ConcurrentSwissMap[uint16, uint64]); ok {
+		return m, nil
+	}
+	return nil, nil
+}
 
-		ch <- prometheus.MustNewConstMetric(
-			s.agentQueueCurrent,
-			prometheus.GaugeValue,
-			float64(queue.Current),
-			queue.Address,
-			strconv.FormatBool(queue.IsDcp),
-		)
-
-		ch <- prometheus.MustNewConstMetric(
-			s.agentQueueMax,
-			prometheus.GaugeValue,
-			float64(queue.Max),
-			queue.Address,
-			strconv.FormatBool(queue.IsDcp),
-		)
+func (s *metricCollector) collectOffsets(ch chan<- prometheus.Metric) {
+	seqNoMap, err := s.fetchSeqNos()
+	if err != nil {
+		logger.Log.Warn("failed to fetch vbucket seqNos for lag metrics", "error", err)
 	}
 
 	offsets, _, _ := s.stream.GetOffsets()
+	if offsets == nil {
+		return
+	}
 
 	var totalLag float64
+	hasLagData := err == nil && seqNoMap != nil
 
 	offsets.Range(func(vbID uint16, offset *models.Offset) bool {
-		ch <- prometheus.MustNewConstMetric(
-			s.currentSeqNo,
-			prometheus.GaugeValue,
-			float64(offset.SeqNo),
-			strconv.Itoa(int(vbID)),
-		)
+		if offset == nil {
+			return true
+		}
+		vbLabel := strconv.Itoa(int(vbID))
+		emitConstMetric(ch, s.currentSeqNo, prometheus.GaugeValue, float64(offset.SeqNo), vbLabel)
 
-		ch <- prometheus.MustNewConstMetric(
-			s.startSeqNo,
-			prometheus.GaugeValue,
-			float64(offset.StartSeqNo),
-			strconv.Itoa(int(vbID)),
-		)
+		var startSeq, endSeq uint64
+		if offset.SnapshotMarker != nil {
+			startSeq = offset.StartSeqNo
+			endSeq = offset.EndSeqNo
+		}
+		emitConstMetric(ch, s.startSeqNo, prometheus.GaugeValue, float64(startSeq), vbLabel)
+		emitConstMetric(ch, s.endSeqNo, prometheus.GaugeValue, float64(endSeq), vbLabel)
 
-		ch <- prometheus.MustNewConstMetric(
-			s.endSeqNo,
-			prometheus.GaugeValue,
-			float64(offset.EndSeqNo),
-			strconv.Itoa(int(vbID)),
-		)
-
-		if err != nil {
-			ch <- prometheus.NewInvalidMetric(
-				s.lag,
-				err,
-			)
-		} else {
+		if hasLagData {
 			var lag float64
-
 			seqNo, _ := seqNoMap.Load(vbID)
-
 			if seqNo > offset.SeqNo {
 				lag = float64(seqNo - offset.SeqNo)
 			}
-
 			totalLag += lag
-
-			ch <- prometheus.MustNewConstMetric(
-				s.lag,
-				prometheus.GaugeValue,
-				lag,
-				strconv.Itoa(int(vbID)),
-			)
+			emitConstMetric(ch, s.lag, prometheus.GaugeValue, lag, vbLabel)
 		}
 
 		return true
 	})
 
-	ch <- prometheus.MustNewConstMetric(
-		s.totalLag,
-		prometheus.GaugeValue,
-		totalLag,
-		[]string{}...,
-	)
+	if hasLagData {
+		emitConstMetric(ch, s.totalLag, prometheus.GaugeValue, totalLag)
+	}
+}
 
-	streamMetric, activeStream := s.stream.GetMetric()
+func (s *metricCollector) Collect(ch chan<- prometheus.Metric) {
+	hasObservers := s.collectObservers(ch)
 
-	ch <- prometheus.MustNewConstMetric(
-		s.activeStream,
-		prometheus.GaugeValue,
-		float64(activeStream),
-		[]string{}...,
-	)
+	if hasObservers {
+		for _, queue := range s.client.GetAgentQueues() {
+			if queue == nil {
+				continue
+			}
+			isDcpLabel := strconv.FormatBool(queue.IsDcp)
+			emitConstMetric(ch, s.agentQueueCurrent, prometheus.GaugeValue, float64(queue.Current), queue.Address, isDcpLabel)
+			emitConstMetric(ch, s.agentQueueMax, prometheus.GaugeValue, float64(queue.Max), queue.Address, isDcpLabel)
+		}
 
-	ch <- prometheus.MustNewConstMetric(
-		s.processLatency,
-		prometheus.GaugeValue,
-		float64(streamMetric.ProcessLatency),
-		[]string{}...,
-	)
+		s.collectOffsets(ch)
+	}
 
-	ch <- prometheus.MustNewConstMetric(
-		s.dcpLatency,
-		prometheus.GaugeValue,
-		float64(streamMetric.DcpLatency),
-		[]string{}...,
-	)
+	if s.stream != nil {
+		streamMetric, activeStream := s.stream.GetMetric()
+		emitConstMetric(ch, s.activeStream, prometheus.GaugeValue, float64(activeStream))
+		if streamMetric != nil {
+			emitConstMetric(ch, s.processLatency, prometheus.GaugeValue, float64(streamMetric.ProcessLatency))
+			emitConstMetric(ch, s.dcpLatency, prometheus.GaugeValue, float64(streamMetric.DcpLatency))
+			emitConstMetric(ch, s.rebalance, prometheus.CounterValue, float64(streamMetric.Rebalance))
+		}
+	}
 
-	ch <- prometheus.MustNewConstMetric(
-		s.rebalance,
-		prometheus.CounterValue,
-		float64(streamMetric.Rebalance),
-		[]string{}...,
-	)
+	if s.vBucketDiscovery != nil {
+		if vbdMetric := s.vBucketDiscovery.GetMetric(); vbdMetric != nil {
+			emitConstMetric(ch, s.totalMembers, prometheus.GaugeValue, float64(vbdMetric.TotalMembers))
+			emitConstMetric(ch, s.memberNumber, prometheus.GaugeValue, float64(vbdMetric.MemberNumber))
+			emitConstMetric(ch, s.membershipType, prometheus.GaugeValue, 0, vbdMetric.Type)
+			emitConstMetric(ch, s.vBucketCount, prometheus.GaugeValue, float64(vbdMetric.VBucketCount))
+			emitConstMetric(ch, s.vBucketRangeStart, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeStart))
+			emitConstMetric(ch, s.vBucketRangeEnd, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeEnd))
+		}
+	}
 
-	vBucketDiscoveryMetric := s.vBucketDiscovery.GetMetric()
-
-	ch <- prometheus.MustNewConstMetric(
-		s.totalMembers,
-		prometheus.GaugeValue,
-		float64(vBucketDiscoveryMetric.TotalMembers),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.memberNumber,
-		prometheus.GaugeValue,
-		float64(vBucketDiscoveryMetric.MemberNumber),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.membershipType,
-		prometheus.GaugeValue,
-		0,
-		[]string{vBucketDiscoveryMetric.Type}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.vBucketCount,
-		prometheus.GaugeValue,
-		float64(vBucketDiscoveryMetric.VBucketCount),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.vBucketRangeStart,
-		prometheus.GaugeValue,
-		float64(vBucketDiscoveryMetric.VBucketRangeStart),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.vBucketRangeEnd,
-		prometheus.GaugeValue,
-		float64(vBucketDiscoveryMetric.VBucketRangeEnd),
-		[]string{}...,
-	)
-
-	checkpointMetric := s.stream.GetCheckpointMetric()
-
-	ch <- prometheus.MustNewConstMetric(
-		s.offsetWrite,
-		prometheus.GaugeValue,
-		float64(checkpointMetric.OffsetWrite),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.offsetWriteLatency,
-		prometheus.GaugeValue,
-		float64(checkpointMetric.OffsetWriteLatency),
-		[]string{}...,
-	)
+	if s.stream != nil {
+		if checkpointMetric := s.stream.GetCheckpointMetric(); checkpointMetric != nil {
+			emitConstMetric(ch, s.offsetWrite, prometheus.GaugeValue, float64(checkpointMetric.OffsetWrite))
+			emitConstMetric(ch, s.offsetWriteLatency, prometheus.GaugeValue, float64(checkpointMetric.OffsetWriteLatency))
+		}
+	}
 }
 
 //nolint:funlen
@@ -402,13 +352,13 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 		),
 		offsetWrite: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "offset_write", "current"),
-			"Average offset write",
+			"Latest checkpoint offset write count",
 			[]string{},
 			nil,
 		),
 		offsetWriteLatency: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "offset_write_latency_ms", "current"),
-			"Average offset write latency ms",
+			"Latest checkpoint offset write latency ms",
 			[]string{},
 			nil,
 		),

@@ -2,12 +2,42 @@ package couchbase
 
 import (
 	"context"
+	"errors"
 	"time"
 
-	"github.com/couchbase/gocbcore/v10/memd"
-
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/memd"
 )
+
+const defaultDocOpTimeout = 30 * time.Second
+
+var (
+	errNilAgent      = errors.New("couchbase agent is nil")
+	createDocumentFn = CreateDocument
+	updateDocumentFn = UpdateDocument
+	deleteDocumentFn = DeleteDocument
+	upsertXattrsFn   = UpsertXattrs
+	getXattrsFn      = GetXattrs
+	getDocumentFn    = Get
+	createPathFn     = CreatePath
+)
+
+func resolveDocOpDeadline(ctx context.Context) time.Time {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline
+	}
+	return time.Now().Add(defaultDocOpTimeout)
+}
+
+func extractMutateInErr(result *gocbcore.MutateInResult, err error) error {
+	if err != nil {
+		return err
+	}
+	if result != nil && len(result.Ops) > 0 && result.Ops[0].Err != nil {
+		return result.Ops[0].Err
+	}
+	return nil
+}
 
 func CreateDocument(ctx context.Context,
 	agent *gocbcore.Agent,
@@ -18,10 +48,12 @@ func CreateDocument(ctx context.Context,
 	flags uint32,
 	expiry uint32,
 ) error {
+	if agent == nil {
+		return errNilAgent
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	deadline, _ := ctx.Deadline()
-
+	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan error, 1)
 
 	op, err := agent.Set(gocbcore.SetOptions{
@@ -33,10 +65,9 @@ func CreateDocument(ctx context.Context,
 		ScopeName:      scopeName,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(result *gocbcore.StoreResult, err error) {
-		opm.Resolve()
-
+	}, func(_ *gocbcore.StoreResult, err error) {
 		ch <- err
+		opm.Resolve()
 	})
 
 	err = opm.Wait(op, err)
@@ -56,10 +87,12 @@ func UpdateDocument(ctx context.Context,
 	expiry uint32,
 	cas *gocbcore.Cas,
 ) error {
+	if agent == nil {
+		return errNilAgent
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	deadline, _ := ctx.Deadline()
-
+	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan error, 1)
 
 	mutateInOptions := gocbcore.MutateInOptions{
@@ -80,9 +113,8 @@ func UpdateDocument(ctx context.Context,
 		mutateInOptions.Cas = *cas
 	}
 	op, err := agent.MutateIn(mutateInOptions, func(result *gocbcore.MutateInResult, err error) {
+		ch <- extractMutateInErr(result, err)
 		opm.Resolve()
-
-		ch <- err
 	})
 
 	err = opm.Wait(op, err)
@@ -90,16 +122,16 @@ func UpdateDocument(ctx context.Context,
 		return err
 	}
 
-	err = <-ch
-
-	return err
+	return <-ch
 }
 
 func DeleteDocument(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte) error {
+	if agent == nil {
+		return errNilAgent
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	deadline, _ := ctx.Deadline()
-
+	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan error, 1)
 
 	op, err := agent.Delete(gocbcore.DeleteOptions{
@@ -108,10 +140,9 @@ func DeleteDocument(ctx context.Context, agent *gocbcore.Agent, scopeName string
 		ScopeName:      scopeName,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(result *gocbcore.DeleteResult, err error) {
-		opm.Resolve()
-
+	}, func(_ *gocbcore.DeleteResult, err error) {
 		ch <- err
+		opm.Resolve()
 	})
 
 	err = opm.Wait(op, err)
@@ -131,10 +162,12 @@ func UpsertXattrs(ctx context.Context,
 	value []byte,
 	expiry uint32,
 ) error {
+	if agent == nil {
+		return errNilAgent
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	deadline, _ := ctx.Deadline()
-
+	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan error, 1)
 
 	op, err := agent.MutateIn(gocbcore.MutateInOptions{
@@ -153,9 +186,8 @@ func UpsertXattrs(ctx context.Context,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(result *gocbcore.MutateInResult, err error) {
+		ch <- extractMutateInErr(result, err)
 		opm.Resolve()
-
-		ch <- err
 	})
 
 	err = opm.Wait(op, err)
@@ -163,14 +195,16 @@ func UpsertXattrs(ctx context.Context,
 		return err
 	}
 
-	err = <-ch
-
-	return err
+	return <-ch
 }
 
 func GetXattrs(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte, path string) ([]byte, error) { //nolint:lll
-	opm := NewAsyncOp(ctx)
+	if agent == nil {
+		return nil, errNilAgent
+	}
 
+	opm := NewAsyncOp(ctx)
+	deadline := resolveDocOpDeadline(ctx)
 	errorCh := make(chan error, 1)
 	documentCh := make(chan []byte, 1)
 
@@ -183,20 +217,27 @@ func GetXattrs(ctx context.Context, agent *gocbcore.Agent, scopeName string, col
 				Path:  path,
 			},
 		},
-		Deadline:       time.Now().Add(time.Second * 5),
+		Deadline:       deadline,
 		ScopeName:      scopeName,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(result *gocbcore.LookupInResult, err error) {
-		opm.Resolve()
-
-		if err == nil {
-			documentCh <- result.Ops[0].Value
-		} else {
+		switch {
+		case err != nil:
 			documentCh <- nil
+			errorCh <- err
+		case result == nil || len(result.Ops) == 0:
+			documentCh <- nil
+			errorCh <- errors.New("empty lookup-in result")
+		case result.Ops[0].Err != nil:
+			documentCh <- nil
+			errorCh <- result.Ops[0].Err
+		default:
+			documentCh <- result.Ops[0].Value
+			errorCh <- nil
 		}
 
-		errorCh <- err
+		opm.Resolve()
 	})
 
 	err = opm.Wait(op, err)
@@ -211,10 +252,12 @@ func GetXattrs(ctx context.Context, agent *gocbcore.Agent, scopeName string, col
 }
 
 func Get(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte) (*gocbcore.GetResult, error) {
+	if agent == nil {
+		return nil, errNilAgent
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	deadline, _ := ctx.Deadline()
-
+	deadline := resolveDocOpDeadline(ctx)
 	errorCh := make(chan error, 1)
 	documentCh := make(chan *gocbcore.GetResult, 1)
 
@@ -225,8 +268,6 @@ func Get(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectio
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(result *gocbcore.GetResult, err error) {
-		opm.Resolve()
-
 		if err == nil {
 			documentCh <- result
 		} else {
@@ -234,6 +275,7 @@ func Get(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectio
 		}
 
 		errorCh <- err
+		opm.Resolve()
 	})
 
 	err = opm.Wait(op, err)
@@ -256,10 +298,12 @@ func CreatePath(ctx context.Context,
 	value []byte,
 	flags memd.SubdocDocFlag,
 ) error {
+	if agent == nil {
+		return errNilAgent
+	}
+
 	opm := NewAsyncOp(ctx)
-
-	deadline, _ := ctx.Deadline()
-
+	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan error, 1)
 
 	op, err := agent.MutateIn(gocbcore.MutateInOptions{
@@ -277,9 +321,8 @@ func CreatePath(ctx context.Context,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(result *gocbcore.MutateInResult, err error) {
+		ch <- extractMutateInErr(result, err)
 		opm.Resolve()
-
-		ch <- err
 	})
 
 	err = opm.Wait(op, err)
@@ -287,7 +330,5 @@ func CreatePath(ctx context.Context,
 		return err
 	}
 
-	err = <-ch
-
-	return err
+	return <-ch
 }

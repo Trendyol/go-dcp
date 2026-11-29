@@ -1,28 +1,36 @@
 package api
 
 import (
+	"errors"
 	"fmt"
-
-	"github.com/Trendyol/go-dcp/helpers"
-	"github.com/Trendyol/go-dcp/membership"
-	"github.com/asaskevich/EventBus"
-
-	"github.com/Trendyol/go-dcp/models"
-
-	"github.com/Trendyol/go-dcp/metric"
-	"github.com/ansrivas/fiberprometheus/v2"
-	"github.com/prometheus/client_golang/prometheus"
+	"net"
+	"sync"
+	"time"
 
 	dcp "github.com/Trendyol/go-dcp/config"
-
-	"github.com/gofiber/fiber/v2/middleware/pprof"
-
 	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/metric"
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/servicediscovery"
 	"github.com/Trendyol/go-dcp/stream"
-
+	"github.com/ansrivas/fiberprometheus/v2"
+	"github.com/asaskevich/EventBus"
 	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/pprof"
+	"github.com/gofiber/fiber/v2/middleware/recover"
+	"github.com/prometheus/client_golang/prometheus"
+	promcollectors "github.com/prometheus/client_golang/prometheus/collectors"
+)
+
+const (
+	defaultAPIReadTimeout     = 10 * time.Second
+	defaultAPIWriteTimeout    = 10 * time.Second
+	defaultAPIIdleTimeout     = 30 * time.Second
+	defaultAPIShutdownTimeout = 5 * time.Second
+	defaultAPIBodyLimit       = 1024 * 1024
 )
 
 type API interface {
@@ -40,25 +48,52 @@ type api struct {
 	registerer       *metric.Registerer
 	membershipInfo   *membership.Model
 	bus              EventBus.Bus
+	listener         net.Listener
+	membershipInfoMu sync.Mutex
+	lifecycleMu      sync.Mutex
+	shutdownCalled   bool
 }
 
 func (s *api) Listen() {
-	logger.Log.Info("api starting on port %d", s.config.API.Port)
+	logger.Log.Info("api starting", "port", s.config.API.Port)
 
-	err := s.app.Listen(fmt.Sprintf(":%d", s.config.API.Port))
-
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", s.config.API.Port))
 	if err != nil {
-		logger.Log.Error("api cannot start on port %d, err: %v", s.config.API.Port, err)
+		logger.Log.Error("api cannot start", "port", s.config.API.Port, "error", err)
+		return
+	}
+
+	s.lifecycleMu.Lock()
+	if s.shutdownCalled {
+		s.lifecycleMu.Unlock()
+		_ = ln.Close()
+		logger.Log.Info("api stopped before listen")
+		return
+	}
+	s.listener = ln
+	s.lifecycleMu.Unlock()
+
+	err = s.app.Listener(ln)
+	if err != nil {
+		logger.Log.Error("api cannot start", "port", s.config.API.Port, "error", err)
 	} else {
 		logger.Log.Info("api stopped")
 	}
 }
 
 func (s *api) Shutdown() {
-	err := s.app.Shutdown()
-	if err != nil {
-		logger.Log.Error("error while api cannot be shutdown, err: %v", err)
-		panic(err)
+	s.lifecycleMu.Lock()
+	s.shutdownCalled = true
+	ln := s.listener
+	s.listener = nil
+	s.lifecycleMu.Unlock()
+
+	if ln != nil {
+		_ = ln.Close()
+	}
+
+	if err := s.app.ShutdownWithTimeout(defaultAPIShutdownTimeout); err != nil && !errors.Is(err, net.ErrClosed) {
+		logger.Log.Error("error while api shutdown", "error", err)
 	}
 }
 
@@ -68,7 +103,8 @@ func (s *api) UnregisterMetricCollectors() {
 
 func (s *api) status(c *fiber.Ctx) error {
 	if _, err := s.client.Ping(); err != nil {
-		return err
+		logger.Log.Warn("status health check failed", "error", err)
+		return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
 	}
 
 	if s.stream.IsOpen() {
@@ -107,15 +143,23 @@ func (s *api) info(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
 	}
 
+	if req.TotalMembers < 1 || req.TotalMembers > dcp.MaxTotalMembers ||
+		req.MemberNumber < 1 || req.MemberNumber > req.TotalMembers {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid memberNumber or totalMembers")
+	}
+
 	newInfo := &membership.Model{
 		MemberNumber: req.MemberNumber,
 		TotalMembers: req.TotalMembers,
 	}
 
+	s.membershipInfoMu.Lock()
+	defer s.membershipInfoMu.Unlock()
+
 	if newInfo.IsChanged(s.membershipInfo) {
 		s.membershipInfo = newInfo
 
-		logger.Log.Debug("new info arrived for member: %v/%v", newInfo.MemberNumber, newInfo.TotalMembers)
+		logger.Log.Debug("new info arrived for member", "memberNumber", newInfo.MemberNumber, "totalMembers", newInfo.TotalMembers)
 
 		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
 	}
@@ -138,7 +182,18 @@ func NewAPI(config *dcp.Dcp,
 	collectors []prometheus.Collector,
 	bus EventBus.Bus,
 ) API {
-	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	app := fiber.New(fiber.Config{
+		DisableStartupMessage: true,
+		ReadTimeout:           defaultAPIReadTimeout,
+		WriteTimeout:          defaultAPIWriteTimeout,
+		IdleTimeout:           defaultAPIIdleTimeout,
+		BodyLimit:             defaultAPIBodyLimit,
+	})
+	app.Use(recover.New())
+
+	registry := prometheus.NewRegistry()
+	_ = registry.Register(promcollectors.NewGoCollector())
+	_ = registry.Register(promcollectors.NewProcessCollector(promcollectors.ProcessCollectorOpts{}))
 
 	api := &api{
 		app:              app,
@@ -146,16 +201,15 @@ func NewAPI(config *dcp.Dcp,
 		client:           client,
 		stream:           stream,
 		serviceDiscovery: serviceDiscovery,
-		registerer:       metric.WrapWithRegisterer(prometheus.DefaultRegisterer),
+		registerer:       metric.WrapWithRegisterer(registry),
 		bus:              bus,
 	}
 
-	err := api.registerer.RegisterAll(collectors)
-	if err == nil {
-		app.Use(newMetricMiddleware(app, config))
-	} else {
-		logger.Log.Error("metric middleware cannot be initialized: %v", err)
+	if err := api.registerer.RegisterAll(collectors); err != nil {
+		logger.Log.Error("some metric collectors cannot be registered", "error", err)
 	}
+
+	app.Use(newMetricMiddleware(app, config, registry))
 
 	if config.Debug {
 		app.Use(pprof.New())
@@ -168,16 +222,22 @@ func NewAPI(config *dcp.Dcp,
 	}
 
 	app.Get("/rebalance", api.rebalance)
-	app.Put("/membership/info", api.info)
+	if config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
+		app.Put("/membership/info", api.info)
+	}
 
 	return api
 }
 
-func newMetricMiddleware(app *fiber.App, config *dcp.Dcp) func(ctx *fiber.Ctx) error {
-	fiberPrometheus := fiberprometheus.NewWithRegistry(prometheus.DefaultRegisterer, config.Dcp.Group.Name, "http", "", nil)
-	fiberPrometheus.RegisterAt(app, config.Metric.Path)
+func newMetricMiddleware(app *fiber.App, config *dcp.Dcp, registry prometheus.Registerer) func(ctx *fiber.Ctx) error {
+	metricPath := config.Metric.Path
+	if metricPath == "" {
+		metricPath = "/metrics"
+	}
+	fiberPrometheus := fiberprometheus.NewWithRegistry(registry, config.Dcp.Group.Name, "http", "", nil)
+	fiberPrometheus.RegisterAt(app, metricPath)
 
-	logger.Log.Info("metric middleware registered on path %s", config.Metric.Path)
+	logger.Log.Info("metric middleware registered", "path", metricPath)
 
 	return fiberPrometheus.Middleware
 }

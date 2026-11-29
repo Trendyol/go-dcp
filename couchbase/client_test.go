@@ -1,64 +1,286 @@
 package couchbase
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/memd"
 )
 
 func TestClient_ResolveHttpAddress(t *testing.T) {
 	t.Run("single host with port", func(t *testing.T) {
-		// Arrange
-		givenHosts := []string{"localhost:8091"}
-		expectedHosts := []string{"localhost:8091"}
-
-		// Act
-		resolvedHosts := resolveHostsAsHTTP(givenHosts)
-
-		// Assert
-		if !reflect.DeepEqual(resolvedHosts, expectedHosts) {
-			t.Errorf("Unexpected result. got %v want %v", resolvedHosts, expectedHosts)
+		resolvedHosts := resolveHostsAsHTTP([]string{"localhost:8091"})
+		if !reflect.DeepEqual(resolvedHosts, []string{"localhost:8091"}) {
+			t.Errorf("Unexpected result. got %v", resolvedHosts)
 		}
 	})
 
 	t.Run("single host without port", func(t *testing.T) {
-		// Arrange
-		givenHosts := []string{"localhost"}
-		expectedHosts := []string{"localhost:8091"}
-
-		// Act
-		resolvedHosts := resolveHostsAsHTTP(givenHosts)
-
-		// Assert
-		if !reflect.DeepEqual(resolvedHosts, expectedHosts) {
-			t.Errorf("Unexpected result. got %v want %v", resolvedHosts, expectedHosts)
+		resolvedHosts := resolveHostsAsHTTP([]string{"localhost"})
+		if !reflect.DeepEqual(resolvedHosts, []string{"localhost:8091"}) {
+			t.Errorf("Unexpected result. got %v", resolvedHosts)
 		}
 	})
 
 	t.Run("multi host with port", func(t *testing.T) {
-		// Arrange
 		givenHosts := []string{"localhost:8091", "localhost_2:8091", "localhost_3:8091"}
-		expectedHosts := []string{"localhost:8091", "localhost_2:8091", "localhost_3:8091"}
-
-		// Act
 		resolvedHosts := resolveHostsAsHTTP(givenHosts)
-
-		// Assert
-		if !reflect.DeepEqual(resolvedHosts, expectedHosts) {
-			t.Errorf("Unexpected result. got %v want %v", resolvedHosts, expectedHosts)
+		if !reflect.DeepEqual(resolvedHosts, givenHosts) {
+			t.Errorf("Unexpected result. got %v", resolvedHosts)
 		}
 	})
 
 	t.Run("multi host without port", func(t *testing.T) {
-		// Arrange
-		givenHosts := []string{"localhost", "localhost_2", "localhost_3"}
-		expectedHosts := []string{"localhost:8091", "localhost_2:8091", "localhost_3:8091"}
-
-		// Act
-		resolvedHosts := resolveHostsAsHTTP(givenHosts)
-
-		// Assert
-		if !reflect.DeepEqual(resolvedHosts, expectedHosts) {
-			t.Errorf("Unexpected result. got %v want %v", resolvedHosts, expectedHosts)
+		resolvedHosts := resolveHostsAsHTTP([]string{"localhost", "localhost_2", "localhost_3"})
+		expected := []string{"localhost:8091", "localhost_2:8091", "localhost_3:8091"}
+		if !reflect.DeepEqual(resolvedHosts, expected) {
+			t.Errorf("Unexpected result. got %v want %v", resolvedHosts, expected)
 		}
 	})
+
+	t.Run("invalid connection string panics on parse", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on invalid connection string scheme")
+			}
+		}()
+		resolveHostsAsHTTP([]string{"ftp://localhost"})
+	})
+
+	t.Run("invalid connection string panics on resolve", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on invalid port for scheme")
+			}
+		}()
+		resolveHostsAsHTTP([]string{"couchbase://localhost:8091"})
+	})
+}
+
+func TestClient_ServiceEndpointAndLatencies(t *testing.T) {
+	printLatenciesOfServiceEndpoints(nil)
+
+	res := &gocbcore.PingResult{
+		Services: map[gocbcore.ServiceType][]gocbcore.EndpointPingResult{
+			gocbcore.MemdService: {
+				{Endpoint: "bad:11210", State: gocbcore.PingStateError, Error: errors.New("fail"), Latency: time.Millisecond},
+				{Endpoint: "ok:11210", State: gocbcore.PingStateOK, Latency: 2 * time.Millisecond},
+			},
+			gocbcore.MgmtService: {
+				{Endpoint: "down:8091", State: gocbcore.PingStateTimeout, Latency: time.Second},
+			},
+		},
+	}
+
+	printLatenciesOfServiceEndpoints(res)
+
+	if got := getServiceEndpoint(res, gocbcore.MemdService); got != "ok:11210" {
+		t.Fatalf("MemdService endpoint = %q, want ok:11210", got)
+	}
+	if got := getServiceEndpoint(res, gocbcore.MgmtService); got != "" {
+		t.Fatalf("MgmtService endpoint = %q, want empty", got)
+	}
+	if got := getServiceEndpoint(res, gocbcore.N1qlService); got != "" {
+		t.Fatalf("missing service endpoint = %q, want empty", got)
+	}
+}
+
+func writeTestCertPEM(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-ca"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IsCA:         true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(t.TempDir(), "ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(certPath, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath
+}
+
+func TestClient_SecurityConfigAndTLS(t *testing.T) {
+	insecure := CreateSecurityConfig("user", "pass", false, "")
+	if insecure.UseTLS || insecure.TLSRootCAProvider != nil {
+		t.Fatal("expected insecure security config")
+	}
+
+	certPath := writeTestCertPEM(t)
+	secure := CreateSecurityConfig("user", "pass", true, certPath)
+	if !secure.UseTLS || secure.TLSRootCAProvider == nil {
+		t.Fatal("expected secure config with TLSRootCAProvider")
+	}
+	if pool := secure.TLSRootCAProvider(); pool == nil {
+		t.Fatal("expected non-nil cert pool")
+	}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on missing cert file")
+		}
+	}()
+	CreateTLSRootCaProvider(filepath.Join(t.TempDir(), "does-not-exist.pem"))
+}
+
+func TestClient_BasicHelpersAndSameHost(t *testing.T) {
+	cfg := &config.Dcp{
+		Hosts: []string{"h2:8091", "h1:8091"},
+		Metadata: config.Metadata{
+			Config: map[string]string{
+				config.CouchbaseMetadataHostsConfig: "h1:8091,h2:8091",
+			},
+		},
+	}
+
+	c := NewClient(cfg).(*client)
+	if c.GetAgent() != nil || c.GetMetaAgent() != nil {
+		t.Fatal("expected nil agents before Connect")
+	}
+	if !c.isDcpAndMetadataSameHost() {
+		t.Fatal("expected isDcpAndMetadataSameHost true for reordered identical hosts")
+	}
+
+	cfg.Metadata.Config[config.CouchbaseMetadataHostsConfig] = "h3:8091"
+	if c.isDcpAndMetadataSameHost() {
+		t.Fatal("expected isDcpAndMetadataSameHost false for different hosts")
+	}
+
+	// Safe Close/DcpClose on nil agents.
+	c.Close()
+	c.DcpClose()
+}
+
+func TestClient_HardeningHelpers(t *testing.T) {
+	// Bare host under TLS defaults to SSL port 18091.
+	tlsHosts := resolveHostsAsHTTPWithTLS([]string{"cb-node"}, true)
+	if !reflect.DeepEqual(tlsHosts, []string{"cb-node:18091"}) {
+		t.Fatalf("resolveHostsAsHTTPWithTLS = %v, want [cb-node:18091]", tlsHosts)
+	}
+
+	// Secure config with empty rootCAPath allows system CAs without panicking.
+	secSys := CreateSecurityConfig("u", "p", true, "")
+	if !secSys.UseTLS || secSys.TLSRootCAProvider != nil {
+		t.Fatal("expected system CA fallback when rootCAPath is empty")
+	}
+
+	// Malformed PEM cert panics loudly instead of silently returning empty pool.
+	badCert := filepath.Join(t.TempDir(), "bad.pem")
+	if err := os.WriteFile(badCert, []byte("not-a-pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on malformed PEM cert")
+			}
+		}()
+		CreateTLSRootCaProvider(badCert)
+	}()
+
+	// canReuseSourceAgentForMetadata must reject credential or TLS mismatches.
+	c := NewClient(&config.Dcp{
+		Hosts:            []string{"h1:8091"},
+		BucketName:       "b",
+		Username:         "u1",
+		Password:         "p1",
+		SecureConnection: false,
+	}).(*client)
+	metaSame := &config.CouchbaseMetadata{Hosts: []string{"h1:8091"}, Bucket: "b", Username: "u1", Password: "p1"}
+	metaTLS := &config.CouchbaseMetadata{Hosts: []string{"h1:8091"}, Bucket: "b", Username: "u1", Password: "p1", SecureConnection: true}
+	if !c.canReuseSourceAgentForMetadata(metaSame) || c.canReuseSourceAgentForMetadata(metaTLS) {
+		t.Fatal("unexpected canReuseSourceAgentForMetadata results")
+	}
+
+	// Nil agent operations return errNilAgent cleanly instead of panicking.
+	if _, err := c.Ping(); !errors.Is(err, errNilAgent) {
+		t.Fatalf("Ping err = %v, want errNilAgent", err)
+	}
+	if _, err := c.GetFailOverLogs(0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("GetFailOverLogs err = %v, want errNilAgent", err)
+	}
+	if err := c.OpenStream(0, nil, nil, nil); !errors.Is(err, errNilAgent) {
+		t.Fatalf("OpenStream err = %v, want errNilAgent", err)
+	}
+	if err := c.CloseStream(0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("CloseStream err = %v, want errNilAgent", err)
+	}
+	if queues := c.GetAgentQueues(); len(queues) != 0 {
+		t.Fatalf("expected empty queues for nil agents, got %d", len(queues))
+	}
+	if queues := extractPipelineQueues(nil, false); queues != nil {
+		t.Fatalf("expected nil queues for nil snapshot")
+	}
+
+	// selectRollbackVbUUID handles normal lookup and truncated failover logs.
+	logs := []gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 50}, {VbUUID: 10, SeqNo: 0}}
+	uuid, seq := selectRollbackVbUUID(logs, 60)
+	if uuid != 20 || seq != 60 {
+		t.Fatalf("selectRollbackVbUUID(60) = (%d, %d), want (20, 60)", uuid, seq)
+	}
+	uuid, seq = selectRollbackVbUUID([]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 100}}, 50)
+	if uuid != 0 || seq != 0 {
+		t.Fatalf("truncated failover table should fall back to (0, 0), got (%d, %d)", uuid, seq)
+	}
+}
+
+func TestClient_SanitizeAndIPv6Resolution(t *testing.T) {
+	// sanitizeHostsForLog masks credentials with '@' in username/password and leaves query '@' intact.
+	sanitized := sanitizeHostsForLog([]string{
+		"http://alice@corp.com:p@ssword@cb1:8091/bucket?opt=a@b",
+		"couchbase://cb2:11210/bucket?opt=a@b",
+		"cb3:8091",
+	})
+	if sanitized[0] != "http://*****@cb1:8091/bucket?opt=a@b" ||
+		sanitized[1] != "couchbase://cb2:11210/bucket?opt=a@b" ||
+		sanitized[2] != "cb3:8091" {
+		t.Fatalf("unexpected sanitized hosts: %v", sanitized)
+	}
+
+	// IPv6 host resolution must not double-bracket [::1].
+	ipv6Hosts := resolveHostsAsHTTPWithTLS([]string{"[::1]:8091", "[::1]"}, true)
+	if !reflect.DeepEqual(ipv6Hosts, []string{"[::1]:8091", "[::1]:18091"}) {
+		t.Fatalf("IPv6 hosts double-bracketed or malformed: %v", ipv6Hosts)
+	}
+}
+
+func TestClient_ResolveDcpOpenFlags(t *testing.T) {
+	if got := resolveDcpOpenFlags(false, false); got != memd.DcpOpenFlagProducer {
+		t.Fatalf("resolveDcpOpenFlags(false, false) = %v, want %v", got, memd.DcpOpenFlagProducer)
+	}
+	wantExpiry := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes
+	if got := resolveDcpOpenFlags(true, false); got != wantExpiry {
+		t.Fatalf("resolveDcpOpenFlags(true, false) = %v, want %v", got, wantExpiry)
+	}
+	wantXattr := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeXattrs
+	if got := resolveDcpOpenFlags(false, true); got != wantXattr {
+		t.Fatalf("resolveDcpOpenFlags(false, true) = %v, want %v", got, wantXattr)
+	}
+	wantBoth := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes | memd.DcpOpenFlagIncludeXattrs
+	if got := resolveDcpOpenFlags(true, true); got != wantBoth {
+		t.Fatalf("resolveDcpOpenFlags(true, true) = %v, want %v", got, wantBoth)
+	}
 }

@@ -2,15 +2,14 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Trendyol/go-dcp/helpers"
-
 	"github.com/Trendyol/go-dcp/logger"
-
 	"github.com/couchbase/gocbcore/v10"
 )
 
@@ -22,6 +21,7 @@ const (
 	MetadataTypeFile                                = "file"
 	MetadataTypeNoop                                = "noop"
 	MembershipTypeCouchbase                         = "couchbase"
+	MembershipTypeLilCouchbase                      = "lilCouchbase"
 	CouchbaseMetadataHostsConfig                    = "hosts"
 	CouchbaseMetadataUsernameConfig                 = "username"
 	CouchbaseMetadataPasswordConfig                 = "password"
@@ -74,19 +74,21 @@ type DCPListener struct {
 }
 
 type ExternalDcpConfig struct {
-	DisableChangeStreams bool   `yaml:"disableChangeStreams"`
 	Priority             string `yaml:"priority"`
+	DisableChangeStreams bool   `yaml:"disableChangeStreams"`
+	IncludeXattrs        bool   `yaml:"includeXattrs"`
+	DisableCompression   bool   `yaml:"disableCompression"`
 }
 
 type ExternalDcp struct {
 	BufferSize           any               `yaml:"bufferSize"`
-	Mode                 DcpMode           `yaml:"mode"`
 	ConnectionBufferSize any               `yaml:"connectionBufferSize"`
 	Listener             DCPListener       `yaml:"listener"`
+	Config               ExternalDcpConfig `yaml:"config"`
+	Mode                 DcpMode           `yaml:"mode"`
 	Group                DCPGroup          `yaml:"group"`
 	MaxQueueSize         int               `yaml:"maxQueueSize"`
 	ConnectionTimeout    time.Duration     `yaml:"connectionTimeout"`
-	Config               ExternalDcpConfig `yaml:"config"`
 }
 
 type API struct {
@@ -139,27 +141,28 @@ type Logging struct {
 }
 
 type Dcp struct {
-	ConnectionBufferSize any                `yaml:"connectionBufferSize"`
-	Metric               Metric             `yaml:"metric"`
-	BucketName           string             `yaml:"bucketName"`
-	RootCAPath           string             `yaml:"rootCAPath"`
-	Username             string             `yaml:"username"`
-	Logging              Logging            `yaml:"logging"`
-	ScopeName            string             `yaml:"scopeName"`
-	Password             string             `yaml:"password"`
-	Metadata             Metadata           `yaml:"metadata"`
-	CollectionNames      []string           `yaml:"collectionNames"`
-	Hosts                []string           `yaml:"hosts"`
-	Checkpoint           Checkpoint         `yaml:"checkpoint"`
-	LeaderElection       LeaderElection     `yaml:"leaderElection"`
-	Dcp                  ExternalDcp        `yaml:"dcp"`
-	HealthCheck          HealthCheck        `yaml:"healthCheck"`
-	RollbackMitigation   RollbackMitigation `yaml:"rollbackMitigation"`
-	API                  API                `yaml:"api"`
-	MaxQueueSize         int                `yaml:"maxQueueSize"`
-	ConnectionTimeout    time.Duration      `yaml:"connectionTimeout"`
-	SecureConnection     bool               `yaml:"secureConnection"`
-	Debug                bool               `yaml:"debug"`
+	ConnectionBufferSize      any                `yaml:"connectionBufferSize"`
+	Metric                    Metric             `yaml:"metric"`
+	BucketName                string             `yaml:"bucketName"`
+	RootCAPath                string             `yaml:"rootCAPath"`
+	Username                  string             `yaml:"username"`
+	Logging                   Logging            `yaml:"logging"`
+	ScopeName                 string             `yaml:"scopeName"`
+	Password                  string             `yaml:"password"`
+	Metadata                  Metadata           `yaml:"metadata"`
+	Hosts                     []string           `yaml:"hosts"`
+	CollectionNames           []string           `yaml:"collectionNames"`
+	Checkpoint                Checkpoint         `yaml:"checkpoint"`
+	LeaderElection            LeaderElection     `yaml:"leaderElection"`
+	Dcp                       ExternalDcp        `yaml:"dcp"`
+	HealthCheck               HealthCheck        `yaml:"healthCheck"`
+	RollbackMitigation        RollbackMitigation `yaml:"rollbackMitigation"`
+	API                       API                `yaml:"api"`
+	MaxQueueSize              int                `yaml:"maxQueueSize"`
+	ConnectionTimeout         time.Duration      `yaml:"connectionTimeout"`
+	MaxIdemponentCallAttempts int                `yaml:"maxIdemponentCallAttempts"`
+	SecureConnection          bool               `yaml:"secureConnection"`
+	Debug                     bool               `yaml:"debug"`
 }
 
 func (c *Dcp) IsCouchbaseMetadata() bool {
@@ -178,6 +181,34 @@ func (c *Dcp) IsNoopMetadata() bool {
 	return c.Metadata.Type == MetadataTypeNoop
 }
 
+func (c *Dcp) IsCouchbaseMembership() bool {
+	return c.Dcp.Group.Membership.Type == MembershipTypeCouchbase ||
+		c.Dcp.Group.Membership.Type == MembershipTypeLilCouchbase
+}
+
+const MaxTotalMembers = 4096
+
+func (c *Dcp) Validate() error {
+	if c.Dcp.Group.Membership.TotalMembers < 1 || c.Dcp.Group.Membership.TotalMembers > MaxTotalMembers {
+		return fmt.Errorf("totalMembers must be between 1 and %d, got %d", MaxTotalMembers, c.Dcp.Group.Membership.TotalMembers)
+	}
+	if c.Dcp.Group.Membership.MemberNumber < 1 ||
+		c.Dcp.Group.Membership.MemberNumber > c.Dcp.Group.Membership.TotalMembers {
+		return fmt.Errorf(
+			"memberNumber (%d) must be between 1 and totalMembers (%d)",
+			c.Dcp.Group.Membership.MemberNumber,
+			c.Dcp.Group.Membership.TotalMembers,
+		)
+	}
+	if c.API.Port < 0 || c.API.Port > 65535 {
+		return fmt.Errorf("api.port must be between 0 and 65535, got %d", c.API.Port)
+	}
+	if c.LeaderElection.RPC.Port < 0 || c.LeaderElection.RPC.Port > 65535 {
+		return fmt.Errorf("leaderElection.rpc.port must be between 0 and 65535, got %d", c.LeaderElection.RPC.Port)
+	}
+	return nil
+}
+
 func (c *Dcp) GetDcpAgentPriority() gocbcore.DcpAgentPriority {
 	switch strings.ToLower(strings.TrimSpace(c.Dcp.Config.Priority)) {
 	case "", DcpPriorityLow:
@@ -187,7 +218,7 @@ func (c *Dcp) GetDcpAgentPriority() gocbcore.DcpAgentPriority {
 	case DcpPriorityHigh:
 		return gocbcore.DcpAgentPriorityHigh
 	default:
-		logger.Log.Warn("invalid dcp.config.priority %q, falling back to %q", c.Dcp.Config.Priority, DcpPriorityLow)
+		logger.Log.Warn("invalid dcp config priority, falling back", "priority", c.Dcp.Config.Priority, "fallback", DcpPriorityLow)
 		return gocbcore.DcpAgentPriorityLow
 	}
 }
@@ -199,13 +230,13 @@ func (c *Dcp) GetFileMetadata() string {
 		fileName = c.Metadata.Config[FileMetadataFileNameConfig]
 	} else {
 		err := errors.New("file metadata file name is not set")
-		logger.Log.Error("error while get metadata file name, err: %v", err)
+		logger.Log.Error("error while get metadata file name", "error", err)
 		panic(err)
 	}
 
 	if fileName == "" {
 		err := errors.New("file metadata file name is empty")
-		logger.Log.Error("error while get metadata file name, err: %v", err)
+		logger.Log.Error("error while get metadata file name", "error", err)
 		panic(err)
 	}
 
@@ -220,6 +251,18 @@ type CouchbaseMembership struct {
 	Timeout                    time.Duration `yaml:"timeout"`
 }
 
+func parsePositiveDuration(raw, errMsg string) time.Duration {
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		if err == nil {
+			err = fmt.Errorf("duration must be positive: %s", raw)
+		}
+		logger.Log.Error(errMsg, "error", err)
+		panic(err)
+	}
+	return d
+}
+
 func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
 	couchbaseMembership := CouchbaseMembership{
 		ExpirySeconds:              120,
@@ -232,7 +275,7 @@ func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
 	if expirySeconds, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipExpirySecondsConfig]; ok {
 		parsedExpirySeconds, err := strconv.ParseUint(expirySeconds, 10, 32)
 		if err != nil {
-			logger.Log.Error("error while parse membership expiry seconds, err: %v", err)
+			logger.Log.Error("error while parse membership expiry seconds", "error", err)
 			panic(err)
 		}
 
@@ -240,43 +283,22 @@ func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
 	}
 
 	if heartbeatInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipHeartbeatIntervalConfig]; ok {
-		parsedHeartbeatInterval, err := time.ParseDuration(heartbeatInterval)
-		if err != nil {
-			logger.Log.Error("error while parse membership heartbeat interval, err: %v", err)
-			panic(err)
-		}
-
-		couchbaseMembership.HeartbeatInterval = parsedHeartbeatInterval
+		couchbaseMembership.HeartbeatInterval = parsePositiveDuration(heartbeatInterval, "error while parse membership heartbeat interval")
 	}
 
 	if heartbeatToleranceDuration, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipHeartbeatToleranceConfig]; ok {
-		parsedHeartbeatToleranceDuration, err := time.ParseDuration(heartbeatToleranceDuration)
-		if err != nil {
-			logger.Log.Error("error while parse membership heartbeat tolerance duration, err: %v", err)
-			panic(err)
-		}
-
-		couchbaseMembership.HeartbeatToleranceDuration = parsedHeartbeatToleranceDuration
+		couchbaseMembership.HeartbeatToleranceDuration = parsePositiveDuration(
+			heartbeatToleranceDuration,
+			"error while parse membership heartbeat tolerance duration",
+		)
 	}
 
 	if monitorInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipMonitorIntervalConfig]; ok {
-		parsedMonitorInterval, err := time.ParseDuration(monitorInterval)
-		if err != nil {
-			logger.Log.Error("error while parse membership monitor interval, err: %v", err)
-			panic(err)
-		}
-
-		couchbaseMembership.MonitorInterval = parsedMonitorInterval
+		couchbaseMembership.MonitorInterval = parsePositiveDuration(monitorInterval, "error while parse membership monitor interval")
 	}
 
 	if timeout, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipTimeoutConfig]; ok {
-		parsedTimeout, err := time.ParseDuration(timeout)
-		if err != nil {
-			logger.Log.Error("error while parse membership timeout, err: %v", err)
-			panic(err)
-		}
-
-		couchbaseMembership.Timeout = parsedTimeout
+		couchbaseMembership.Timeout = parsePositiveDuration(timeout, "error while parse membership timeout")
 	}
 
 	return &couchbaseMembership
@@ -297,50 +319,39 @@ func (c *Dcp) GetKubernetesLeaderElector() *KubernetesLeaderElector {
 		RetryPeriod:   1 * time.Second,
 	}
 
-	if leaseLockName, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNameConfig]; ok {
+	if leaseLockName, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNameConfig]; ok && strings.TrimSpace(leaseLockName) != "" {
 		kubernetesLeaderElector.LeaseLockName = leaseLockName
 	} else {
 		err := errors.New("leaseLockName is not defined")
-		logger.Log.Error("error while creating leader elector, err: %v", err)
+		logger.Log.Error("error while creating leader elector", "error", err)
 		panic(err)
 	}
 
-	if leaseLockNamespace, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNamespaceConfig]; ok {
+	if leaseLockNamespace, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNamespaceConfig]; ok && strings.TrimSpace(leaseLockNamespace) != "" { //nolint:lll
 		kubernetesLeaderElector.LeaseLockNamespace = leaseLockNamespace
 	} else {
 		err := errors.New("leaseLockNamespace is not defined")
-		logger.Log.Error("error while creating leader elector, err: %v", err)
+		logger.Log.Error("error while creating leader elector", "error", err)
 		panic(err)
 	}
 
 	if leaseDuration, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseDurationConfig]; ok {
-		parsedLeaseDuration, err := time.ParseDuration(leaseDuration)
-		if err != nil {
-			logger.Log.Error("error while parse leader election lease duration, err: %v", err)
-			panic(err)
-		}
-
-		kubernetesLeaderElector.LeaseDuration = parsedLeaseDuration
+		kubernetesLeaderElector.LeaseDuration = parsePositiveDuration(leaseDuration, "error while parse leader election lease duration")
 	}
 
 	if renewDeadline, ok := c.LeaderElection.Config[KubernetesLeaderElectorRenewDeadlineConfig]; ok {
-		parsedRenewDeadline, err := time.ParseDuration(renewDeadline)
-		if err != nil {
-			logger.Log.Error("error while parse leader election renew deadline, err: %v", err)
-			panic(err)
-		}
-
-		kubernetesLeaderElector.RenewDeadline = parsedRenewDeadline
+		kubernetesLeaderElector.RenewDeadline = parsePositiveDuration(renewDeadline, "error while parse leader election renew deadline")
 	}
 
 	if retryPeriod, ok := c.LeaderElection.Config[KubernetesLeaderElectorRetryPeriodConfig]; ok {
-		parsedRetryPeriod, err := time.ParseDuration(retryPeriod)
-		if err != nil {
-			logger.Log.Error("error while parse leader election retry period, err: %v", err)
-			panic(err)
-		}
+		kubernetesLeaderElector.RetryPeriod = parsePositiveDuration(retryPeriod, "error while parse leader election retry period")
+	}
 
-		kubernetesLeaderElector.RetryPeriod = parsedRetryPeriod
+	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline ||
+		kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod {
+		err := errors.New("leader election requires leaseDuration > renewDeadline > retryPeriod")
+		logger.Log.Error("invalid leader election durations", "error", err)
+		panic(err)
 	}
 
 	return &kubernetesLeaderElector
@@ -360,6 +371,43 @@ type CouchbaseMetadata struct {
 	SecureConnection     bool          `yaml:"secureConnection"`
 }
 
+func parseMetadataHosts(raw string) []string {
+	parts := strings.Split(raw, ",")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return cleaned
+}
+
+func (c *Dcp) applyCouchbaseMetadataStrings(m *CouchbaseMetadata) {
+	if hosts, ok := c.Metadata.Config[CouchbaseMetadataHostsConfig]; ok {
+		if cleaned := parseMetadataHosts(hosts); len(cleaned) > 0 {
+			m.Hosts = cleaned
+		}
+	}
+	if username, ok := c.Metadata.Config[CouchbaseMetadataUsernameConfig]; ok {
+		m.Username = username
+	}
+	if password, ok := c.Metadata.Config[CouchbaseMetadataPasswordConfig]; ok {
+		m.Password = password
+	}
+	if bucket, ok := c.Metadata.Config[CouchbaseMetadataBucketConfig]; ok {
+		m.Bucket = bucket
+	}
+	if scope, ok := c.Metadata.Config[CouchbaseMetadataScopeConfig]; ok {
+		m.Scope = scope
+	}
+	if collection, ok := c.Metadata.Config[CouchbaseMetadataCollectionConfig]; ok {
+		m.Collection = collection
+	}
+	if rootCAPath, ok := c.Metadata.Config[CouchbaseMetadataRootCAPathConfig]; ok {
+		m.RootCAPath = rootCAPath
+	}
+}
+
 func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	couchbaseMetadata := CouchbaseMetadata{
 		Hosts:                c.Hosts,
@@ -375,29 +423,7 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 		RootCAPath:           c.RootCAPath,
 	}
 
-	if hosts, ok := c.Metadata.Config[CouchbaseMetadataHostsConfig]; ok {
-		couchbaseMetadata.Hosts = strings.Split(hosts, ",")
-	}
-
-	if username, ok := c.Metadata.Config[CouchbaseMetadataUsernameConfig]; ok {
-		couchbaseMetadata.Username = username
-	}
-
-	if password, ok := c.Metadata.Config[CouchbaseMetadataPasswordConfig]; ok {
-		couchbaseMetadata.Password = password
-	}
-
-	if bucket, ok := c.Metadata.Config[CouchbaseMetadataBucketConfig]; ok {
-		couchbaseMetadata.Bucket = bucket
-	}
-
-	if scope, ok := c.Metadata.Config[CouchbaseMetadataScopeConfig]; ok {
-		couchbaseMetadata.Scope = scope
-	}
-
-	if collection, ok := c.Metadata.Config[CouchbaseMetadataCollectionConfig]; ok {
-		couchbaseMetadata.Collection = collection
-	}
+	c.applyCouchbaseMetadataStrings(&couchbaseMetadata)
 
 	if maxQueueSize, ok := c.Metadata.Config[CouchbaseMetadataMaxQueueSizeConfig]; ok {
 		couchbaseMetadata.MaxQueueSize = helpers.ResolveUnionIntOrStringValue(maxQueueSize)
@@ -408,26 +434,16 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	}
 
 	if connectionTimeout, ok := c.Metadata.Config[CouchbaseMetadataConnectionTimeoutConfig]; ok {
-		parsedConnectionTimeout, err := time.ParseDuration(connectionTimeout)
-		if err != nil {
-			logger.Log.Error("error while parse metadata connection timeout, err: %v", err)
-			panic(err)
-		}
-
-		couchbaseMetadata.ConnectionTimeout = parsedConnectionTimeout
+		couchbaseMetadata.ConnectionTimeout = parsePositiveDuration(connectionTimeout, "error while parse metadata connection timeout")
 	}
 
 	if secureConnection, ok := c.Metadata.Config[CouchbaseMetadataSecureConnectionConfig]; ok {
 		v, err := strconv.ParseBool(secureConnection)
 		if err != nil {
-			logger.Log.Error("error while parse metadata secure connection, err: %v", err)
+			logger.Log.Error("error while parse metadata secure connection", "error", err)
 			panic(err)
 		}
 		couchbaseMetadata.SecureConnection = v
-	}
-
-	if rootCAPath, ok := c.Metadata.Config[CouchbaseMetadataRootCAPathConfig]; ok {
-		couchbaseMetadata.RootCAPath = rootCAPath
 	}
 
 	return &couchbaseMetadata
@@ -452,21 +468,21 @@ func (c *Dcp) ApplyDefaults() {
 }
 
 func (c *Dcp) applyDefaultRollbackMitigation() {
-	if c.RollbackMitigation.Interval == 0 {
+	if c.RollbackMitigation.Interval <= 0 {
 		c.RollbackMitigation.Interval = time.Second
 	}
 
-	if c.RollbackMitigation.ConfigWatchInterval == 0 {
+	if c.RollbackMitigation.ConfigWatchInterval <= 0 {
 		c.RollbackMitigation.ConfigWatchInterval = 10 * time.Second
 	}
 }
 
 func (c *Dcp) applyDefaultCheckpoint() {
-	if c.Checkpoint.Interval == 0 {
+	if c.Checkpoint.Interval <= 0 {
 		c.Checkpoint.Interval = time.Minute
 	}
 
-	if c.Checkpoint.Timeout == 0 {
+	if c.Checkpoint.Timeout <= 0 {
 		c.Checkpoint.Timeout = time.Minute
 	}
 
@@ -480,17 +496,17 @@ func (c *Dcp) applyDefaultCheckpoint() {
 }
 
 func (c *Dcp) applyDefaultHealthCheck() {
-	if c.HealthCheck.Interval == 0 {
+	if c.HealthCheck.Interval <= 0 {
 		c.HealthCheck.Interval = time.Minute
 	}
 
-	if c.HealthCheck.Timeout == 0 {
+	if c.HealthCheck.Timeout <= 0 {
 		c.HealthCheck.Timeout = time.Minute
 	}
 }
 
 func (c *Dcp) applyDefaultGroupMembership() {
-	if c.Dcp.Group.Membership.RebalanceDelay == 0 {
+	if c.Dcp.Group.Membership.RebalanceDelay <= 0 {
 		c.Dcp.Group.Membership.RebalanceDelay = 30 * time.Second
 	}
 
@@ -510,7 +526,7 @@ func (c *Dcp) applyDefaultGroupMembership() {
 		t, err := strconv.Atoi(totalMembersFromEnvVariable)
 		if err != nil {
 			err := errors.New("a non-integer environment variable was entered for 'totalMembers'")
-			logger.Log.Error("error while membership configuration, err: %v", err)
+			logger.Log.Error("error while membership configuration", "error", err)
 			panic(err)
 		}
 		c.Dcp.Group.Membership.TotalMembers = t
@@ -520,7 +536,7 @@ func (c *Dcp) applyDefaultGroupMembership() {
 		t, err := strconv.Atoi(memberNumberFromEnvVariable)
 		if err != nil {
 			err := errors.New("a non-integer environment variable was entered for 'memberNumber'")
-			logger.Log.Error("error while membership configuration, err: %v", err)
+			logger.Log.Error("error while membership configuration", "error", err)
 			panic(err)
 		}
 		c.Dcp.Group.Membership.MemberNumber = t
@@ -528,17 +544,17 @@ func (c *Dcp) applyDefaultGroupMembership() {
 }
 
 func (c *Dcp) applyDefaultConnectionTimeout() {
-	if c.Dcp.ConnectionTimeout == 0 {
+	if c.Dcp.ConnectionTimeout <= 0 {
 		c.Dcp.ConnectionTimeout = time.Minute
 	}
 
-	if c.ConnectionTimeout == 0 {
+	if c.ConnectionTimeout <= 0 {
 		c.ConnectionTimeout = time.Minute
 	}
 }
 
 func (c *Dcp) applyDefaultCollections() {
-	if c.CollectionNames == nil {
+	if len(c.CollectionNames) == 0 {
 		c.CollectionNames = []string{DefaultCollectionName}
 	}
 }
@@ -556,7 +572,7 @@ func (c *Dcp) applyDefaultConnectionBufferSize() {
 }
 
 func (c *Dcp) applyDefaultMaxQueueSize() {
-	if c.MaxQueueSize == 0 {
+	if c.MaxQueueSize <= 0 {
 		c.MaxQueueSize = 2048
 	}
 }
@@ -592,7 +608,7 @@ func (c *Dcp) applyDefaultDcp() {
 		c.Dcp.ConnectionBufferSize = helpers.ResolveUnionIntOrStringValue("20mb")
 	}
 
-	if c.Dcp.MaxQueueSize == 0 {
+	if c.Dcp.MaxQueueSize <= 0 {
 		c.Dcp.MaxQueueSize = 2048
 	}
 }
@@ -604,7 +620,7 @@ func (c *Dcp) applyDefaultMetadata() {
 }
 
 func (c *Dcp) applyLogging() {
-	if logger.Log != nil {
+	if logger.IsCustom() {
 		return
 	}
 

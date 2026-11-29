@@ -1,6 +1,8 @@
 package models
 
 import (
+	"errors"
+
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/bytedance/sonic"
 )
@@ -14,7 +16,7 @@ type Identity struct {
 func (k *Identity) String() string {
 	str, err := sonic.Marshal(k)
 	if err != nil {
-		logger.Log.Error("error while marshalling identity, err: %v", err)
+		logger.Log.Error("error while marshalling identity", "error", err)
 		panic(err)
 	}
 
@@ -22,17 +24,32 @@ func (k *Identity) String() string {
 }
 
 func (k *Identity) Equal(other *Identity) bool {
+	if k == nil || other == nil {
+		return k == other
+	}
 	return k.IP == other.IP && k.Name == other.Name
 }
 
-func NewIdentityFromStr(str string) *Identity {
-	var identity Identity
+func ParseIdentityFromStr(str string) (*Identity, error) {
+	if str == "" {
+		return nil, errors.New("empty identity string")
+	}
 
+	var identity Identity
 	err := sonic.Unmarshal([]byte(str), &identity)
 	if err != nil {
-		logger.Log.Error("error while unmarshalling identity, err: %v", err)
+		return nil, err
+	}
+
+	return &identity, nil
+}
+
+func NewIdentityFromStr(str string) *Identity {
+	identity, err := ParseIdentityFromStr(str)
+	if err != nil {
+		logger.Log.Error("error while unmarshalling identity", "error", err)
 		panic(err)
 	}
 
-	return &identity
+	return identity
 }

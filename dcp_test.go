@@ -1,46 +1,605 @@
 package dcp
 
 import (
+	"bytes"
+	"errors"
+	"net"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/metadata"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/wrapper"
+	"github.com/asaskevich/EventBus"
+	"github.com/couchbase/gocbcore/v10"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 )
 
 func TestNewDcpConfigWithEnvVariables(t *testing.T) {
-	os.Setenv("DCP_USERNAME", "envUser")
-	os.Setenv("DCP_PASSWORD", "envPass")
-	os.Setenv("DCP_BUCKET_NAME", "envBucket")
+	t.Setenv("DCP_USERNAME", "envUser")
+	t.Setenv("DCP_PASSWORD", "p#1: [val]\ndebug: true")
+	t.Setenv("DCP_BUCKET_NAME", "envBucket")
+	t.Setenv("DCP_API_PORT", "9090")
+	t.Setenv("DCP_SECURE", "true")
+	t.Setenv("DCP_EMPTY_SCOPE", "")
 
 	configContent := `
 hosts: ["localhost:8091"]
 username: ${DCP_USERNAME}
 password: ${DCP_PASSWORD}
 bucketName: ${DCP_BUCKET_NAME}
+scopeName: ${DCP_EMPTY_SCOPE}
+rootCAPath: ${UNSET_VAR_STAY}
+secureConnection: ${DCP_SECURE}
+api:
+  port: ${DCP_API_PORT}
 `
-	tmpFile, err := os.CreateTemp("", "dcpConfig-*.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.Write([]byte(configContent)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tmpFile.Close(); err != nil {
+	tmpFile := filepath.Join(t.TempDir(), "dcpConfig.yaml")
+	if err := os.WriteFile(tmpFile, []byte(configContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	dcpConfig, err := newDcpConfig(tmpFile.Name())
+	dcpConfig, err := newDcpConfig(tmpFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if dcpConfig.Username != "envUser" {
-		t.Errorf("expected username to be 'envUser', got '%s'", dcpConfig.Username)
+	if dcpConfig.Username != "envUser" ||
+		dcpConfig.Password != "p#1: [val]\ndebug: true" ||
+		dcpConfig.Debug ||
+		dcpConfig.BucketName != "envBucket" ||
+		dcpConfig.ScopeName != "" ||
+		dcpConfig.RootCAPath != "${UNSET_VAR_STAY}" ||
+		!dcpConfig.SecureConnection ||
+		dcpConfig.API.Port != 9090 {
+		t.Fatalf("unexpected parsed config: %+v", dcpConfig)
 	}
-	if dcpConfig.Password != "envPass" {
-		t.Errorf("expected password to be 'envPass', got '%s'", dcpConfig.Password)
+
+	if _, err := newDcpConfig(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+		t.Fatal("expected error for missing file")
 	}
-	if dcpConfig.BucketName != "envBucket" {
-		t.Errorf("expected bucketName to be 'envBucket', got '%s'", dcpConfig.BucketName)
+
+	badYAML := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(badYAML, []byte(":\t[invalid"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := newDcpConfig(badYAML); err == nil {
+		t.Fatal("expected error for invalid YAML")
+	}
+}
+
+func TestConstructorsInvalidInputsAndSimpleConsumer(t *testing.T) {
+	if _, err := NewDcp(12345, func(*models.ListenerContext) {}); err == nil {
+		t.Fatal("expected error for invalid config type in NewDcp")
+	}
+	if _, err := NewExtendedDcp(12345, NewSimpleConsumer(func(*models.ListenerContext) {})); err == nil {
+		t.Fatal("expected error for invalid config type in NewExtendedDcp")
+	}
+	if _, err := NewDcp(filepath.Join(t.TempDir(), "missing.yaml"), func(*models.ListenerContext) {}); err == nil {
+		t.Fatal("expected error for missing config path in NewDcp")
+	}
+	if _, err := NewExtendedDcp(filepath.Join(t.TempDir(), "missing.yaml"), NewSimpleConsumer(func(*models.ListenerContext) {})); err == nil {
+		t.Fatal("expected error for missing config path in NewExtendedDcp")
+	}
+
+	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })
+	var buf bytes.Buffer
+	if _, err := NewDcpWithLogger(12345, func(*models.ListenerContext) {}, zerolog.New(&buf)); err == nil {
+		t.Fatal("expected error from NewDcpWithLogger on invalid config")
+	}
+	if !logger.IsCustom() {
+		t.Fatal("expected custom logger to be installed by NewDcpWithLogger")
+	}
+
+	var called bool
+	sc := NewSimpleConsumer(func(*models.ListenerContext) { called = true })
+	sc.ConsumeEvent(&models.ListenerContext{})
+	sc.TrackOffset(0, &models.Offset{})
+	if !called {
+		t.Fatal("expected simple consumer to call listener")
+	}
+}
+
+func TestPrintConfigurationMasksPassword(t *testing.T) {
+	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })
+	var buf bytes.Buffer
+	logger.Set(zerolog.New(&buf).Level(zerolog.InfoLevel))
+
+	cfg := config.Dcp{
+		Hosts:    []string{"http://admin:hostsecret@cb-1:8091"},
+		Username: "u",
+		Password: "super-secret-password",
+		Metadata: config.Metadata{
+			Config: map[string]string{
+				config.CouchbaseMetadataPasswordConfig: "meta-secret-password",
+				config.CouchbaseMetadataHostsConfig:    "http://metauser:metahostpass@cb-meta:8091",
+				"apiToken":                             "tok-secret",
+				"bucket":                               "meta-bucket",
+			},
+		},
+	}
+	printConfiguration(cfg)
+
+	out := buf.String()
+	for _, secret := range []string{"super-secret-password", "meta-secret-password", "tok-secret", "hostsecret", "metahostpass"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("secret %q leaked in config log: %s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "*****") {
+		t.Fatalf("expected redaction markers in config log: %s", out)
+	}
+	if cfg.Password != "super-secret-password" ||
+		cfg.Metadata.Config[config.CouchbaseMetadataPasswordConfig] != "meta-secret-password" ||
+		cfg.Hosts[0] != "http://admin:hostsecret@cb-1:8091" {
+		t.Fatal("printConfiguration mutated caller's config or metadata map")
+	}
+}
+
+type fakeDcpClient struct {
+	couchbase.Client
+	numVBuckets   int
+	collectionErr error
+	dcpClosed     atomic.Bool
+	closed        atomic.Bool
+	openCount     atomic.Int32
+	pingCount     atomic.Int32
+}
+
+func (f *fakeDcpClient) GetNumVBuckets() int { return f.numVBuckets }
+
+func (f *fakeDcpClient) GetCollectionIDs(string, []string) (map[uint32]string, error) {
+	if f.collectionErr != nil {
+		return nil, f.collectionErr
+	}
+	return map[uint32]string{0: "_default"}, nil
+}
+
+func (f *fakeDcpClient) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
+	return nil, nil
+}
+
+func (f *fakeDcpClient) GetVBucketSeqNos(bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	m := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(f.numVBuckets))
+	for i := range uint16(f.numVBuckets) {
+		m.Store(i, 10)
+	}
+	return m, nil
+}
+
+func (f *fakeDcpClient) OpenStream(uint16, map[uint32]string, *models.Offset, couchbase.Observer) error {
+	f.openCount.Add(1)
+	return nil
+}
+
+func (f *fakeDcpClient) CloseStream(uint16) error { return nil }
+
+func (f *fakeDcpClient) Ping() (*models.PingResult, error) {
+	f.pingCount.Add(1)
+	return &models.PingResult{}, nil
+}
+
+func (f *fakeDcpClient) GetAgentQueues() []*models.AgentQueue { return nil }
+func (f *fakeDcpClient) DcpClose()                            { f.dcpClosed.Store(true) }
+func (f *fakeDcpClient) Close()                               { f.closed.Store(true) }
+
+func newUnitDcp(cfg *config.Dcp, client couchbase.Client) *dcp {
+	return &dcp{
+		client:           client,
+		consumer:         NewSimpleConsumer(func(*models.ListenerContext) {}),
+		config:           cfg,
+		version:          couchbase.SrvVer720,
+		bucketInfo:       &couchbase.BucketInfo{},
+		cancelCh:         make(chan os.Signal, 1),
+		stopCh:           make(chan struct{}, 1),
+		readyCh:          make(chan struct{}),
+		closedCh:         make(chan struct{}),
+		metricCollectors: []prometheus.Collector{},
+		eventHandler:     models.DefaultEventHandler,
+		bus:              EventBus.New(),
+	}
+}
+
+func TestDcp_StartCommitRebalanceAndClose(t *testing.T) {
+	origReg := prometheus.DefaultRegisterer
+	origGath := prometheus.DefaultGatherer
+	reg := prometheus.NewRegistry()
+	prometheus.DefaultRegisterer = reg
+	prometheus.DefaultGatherer = reg
+	t.Cleanup(func() {
+		prometheus.DefaultRegisterer = origReg
+		prometheus.DefaultGatherer = origGath
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop, ReadOnly: true},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: false, Interval: 20 * time.Millisecond},
+		API:                config.API{Disabled: false, Port: port},
+		Metric:             config.Metric{Path: "/metrics"},
+		Checkpoint:         config.Checkpoint{Type: "auto", Interval: time.Hour, AutoReset: "earliest"},
+	}
+	cfg.Dcp.Group.Name = "unit-dcp-group"
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+	cfg.Dcp.Group.Membership.RebalanceDelay = 20 * time.Millisecond
+
+	fc := &fakeDcpClient{numVBuckets: 2}
+	d := newUnitDcp(cfg, fc)
+	d.SetEventHandler(&models.EmptyEventHandler{})
+	d.SetMetricCollectors(prometheus.NewCounter(prometheus.CounterOpts{Name: "custom_dcp_c", Help: "h"}))
+
+	if d.GetClient() != fc || d.GetConfig() != cfg || !d.GetVersion().Equal(couchbase.SrvVer720) {
+		t.Fatal("unexpected getters")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Start()
+	}()
+
+	select {
+	case <-d.WaitUntilReady():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dcp ready")
+	}
+
+	// Give API listener a brief moment to bind before closing.
+	time.Sleep(50 * time.Millisecond)
+
+	d.Commit()
+	d.membershipChangedListener(&membership.Model{MemberNumber: 1, TotalMembers: 1})
+	time.Sleep(50 * time.Millisecond)
+
+	d.Close()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dcp did not exit after Close")
+	}
+
+	if !fc.dcpClosed.Load() || !fc.closed.Load() {
+		t.Fatal("expected DcpClose and Close to be called")
+	}
+}
+
+type fakeHTTPClient struct {
+	connectErr    error
+	version       *couchbase.Version
+	versionErr    error
+	bucketInfo    *couchbase.BucketInfo
+	bucketInfoErr error
+}
+
+func (f *fakeHTTPClient) Connect() error                          { return f.connectErr }
+func (f *fakeHTTPClient) GetVersion() (*couchbase.Version, error) { return f.version, f.versionErr }
+func (f *fakeHTTPClient) GetBucketInfo() (*couchbase.BucketInfo, error) {
+	return f.bucketInfo, f.bucketInfoErr
+}
+
+type fakeConnectClient struct {
+	fakeDcpClient
+	connectErr          error
+	dcpConnectErr       error
+	gotExpiryOpcode     bool
+	gotUseChangeStreams bool
+}
+
+func (f *fakeConnectClient) Connect() error { return f.connectErr }
+
+func (f *fakeConnectClient) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
+	f.gotExpiryOpcode = useExpiryOpcode
+	f.gotUseChangeStreams = useChangeStreams
+	return f.dcpConnectErr
+}
+
+func TestNewDcp_FeatureNegotiation(t *testing.T) {
+	origClient := newCouchbaseClient
+	origHTTP := newCouchbaseHTTPClient
+	t.Cleanup(func() {
+		newCouchbaseClient = origClient
+		newCouchbaseHTTPClient = origHTTP
+	})
+
+	var fc *fakeConnectClient
+	var fhc *fakeHTTPClient
+	newCouchbaseClient = func(*config.Dcp) couchbase.Client { return fc }
+	newCouchbaseHTTPClient = func(*config.Dcp, couchbase.Client) couchbase.HTTPClient { return fhc }
+
+	fc = &fakeConnectClient{}
+	fhc = &fakeHTTPClient{
+		version:    couchbase.SrvVer720,
+		bucketInfo: &couchbase.BucketInfo{StorageBackend: "magma"},
+	}
+	d, err := NewDcp(&config.Dcp{}, func(*models.ListenerContext) {})
+	if err != nil || d == nil || !fc.gotExpiryOpcode || !fc.gotUseChangeStreams {
+		t.Fatalf("expected both flags enabled, err=%v exp=%v cs=%v", err, fc.gotExpiryOpcode, fc.gotUseChangeStreams)
+	}
+
+	fc = &fakeConnectClient{}
+	fhc = &fakeHTTPClient{
+		version:    &couchbase.Version{Major: 6, Minor: 0},
+		bucketInfo: &couchbase.BucketInfo{StorageBackend: "couchstore"},
+	}
+	if _, err := NewDcp(config.Dcp{}, func(*models.ListenerContext) {}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if fc.gotExpiryOpcode || fc.gotUseChangeStreams {
+		t.Fatalf("expected both flags false for 6.0 couchstore, got exp=%v cs=%v", fc.gotExpiryOpcode, fc.gotUseChangeStreams)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "ok.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bucketName: test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	consumer := NewSimpleConsumer(func(*models.ListenerContext) {})
+	if _, err := NewExtendedDcp(&config.Dcp{}, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewExtendedDcp(config.Dcp{}, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewExtendedDcp(cfgPath, consumer); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewDcp_ConnectionErrors(t *testing.T) {
+	origClient := newCouchbaseClient
+	origHTTP := newCouchbaseHTTPClient
+	t.Cleanup(func() {
+		newCouchbaseClient = origClient
+		newCouchbaseHTTPClient = origHTTP
+	})
+
+	var fc *fakeConnectClient
+	var fhc *fakeHTTPClient
+	newCouchbaseClient = func(*config.Dcp) couchbase.Client { return fc }
+	newCouchbaseHTTPClient = func(*config.Dcp, couchbase.Client) couchbase.HTTPClient { return fhc }
+
+	errCases := []struct {
+		name  string
+		setup func()
+	}{
+		{"client Connect", func() { fc = &fakeConnectClient{connectErr: errors.New("c")} }},
+		{"http Connect", func() { fc = &fakeConnectClient{}; fhc = &fakeHTTPClient{connectErr: errors.New("hc")} }},
+		{"http GetVersion", func() { fc = &fakeConnectClient{}; fhc = &fakeHTTPClient{versionErr: errors.New("v")} }},
+		{"http GetBucketInfo", func() {
+			fc = &fakeConnectClient{}
+			fhc = &fakeHTTPClient{version: couchbase.SrvVer720, bucketInfoErr: errors.New("bi")}
+		}},
+		{"client DcpConnect", func() {
+			fc = &fakeConnectClient{dcpConnectErr: errors.New("dc")}
+			fhc = &fakeHTTPClient{version: couchbase.SrvVer650, bucketInfo: &couchbase.BucketInfo{}}
+		}},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup()
+			if _, err := NewDcp(&config.Dcp{}, func(*models.ListenerContext) {}); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if tc.name != "client Connect" && !fc.closed.Load() {
+				t.Fatalf("expected client.Close() to run on %s error to prevent connection leak", tc.name)
+			}
+		})
+	}
+
+	// DisableChangeStreams respected even on Magma 7.2+.
+	fc = &fakeConnectClient{}
+	fhc = &fakeHTTPClient{
+		version:    couchbase.SrvVer720,
+		bucketInfo: &couchbase.BucketInfo{StorageBackend: "magma"},
+	}
+	disableCfg := &config.Dcp{Dcp: config.ExternalDcp{Config: config.ExternalDcpConfig{DisableChangeStreams: true}}}
+	if _, err := NewDcp(disableCfg, func(*models.ListenerContext) {}); err != nil {
+		t.Fatal(err)
+	}
+	if fc.gotUseChangeStreams {
+		t.Fatal("expected DisableChangeStreams to disable useChangeStreams")
+	}
+
+	// Nil config/listener/consumer rejected cleanly.
+	if _, err := NewDcp((*config.Dcp)(nil), func(*models.ListenerContext) {}); err == nil {
+		t.Fatal("expected error for nil *config.Dcp")
+	}
+	if _, err := NewDcp(&config.Dcp{}, nil); err == nil {
+		t.Fatal("expected error for nil listener")
+	}
+	if _, err := NewExtendedDcp(&config.Dcp{}, nil); err == nil {
+		t.Fatal("expected error for nil consumer")
+	}
+}
+
+func TestDcp_CloseIdempotentMultiWaiterAndPreStartCleanup(t *testing.T) {
+	// Close before Start closes Couchbase connections directly without deadlocking.
+	fc0 := &fakeDcpClient{numVBuckets: 1}
+	d0 := newUnitDcp(&config.Dcp{}, fc0)
+	d0.Close()
+	d0.Close()
+	if !fc0.closed.Load() || !fc0.dcpClosed.Load() {
+		t.Fatal("expected Close before Start to close Couchbase clients")
+	}
+
+	// Multiple WaitUntilReady waiters + Close during pending rebalance + double Close.
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+	}
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+	cfg.Dcp.Group.Membership.RebalanceDelay = 50 * time.Millisecond
+
+	fc := &fakeDcpClient{numVBuckets: 1}
+	d := newUnitDcp(cfg, fc)
+	go d.Start()
+
+	// Two independent waiters must BOTH unblock on WaitUntilReady().
+	for i := range 2 {
+		select {
+		case <-d.WaitUntilReady():
+		case <-time.After(2 * time.Second):
+			t.Fatalf("waiter %d timed out on WaitUntilReady()", i)
+		}
+	}
+
+	// Trigger rebalance and immediately Close twice; must complete cleanly with zero deadlock.
+	d.membershipChangedListener(&membership.Model{MemberNumber: 1, TotalMembers: 1})
+	d.Close()
+	d.Close()
+	if !fc.closed.Load() || !fc.dcpClosed.Load() {
+		t.Fatal("expected Close to complete shutdown before returning")
+	}
+}
+
+func TestDcp_DynamicMembershipStartupNoSpuriousRebalanceAndCancelUnblocks(t *testing.T) {
+	// C2 repro: initial dynamic membership event must NOT cause a spurious rebalance during startup.
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+	}
+	cfg.Dcp.Group.Membership.Type = membership.DynamicMembershipType
+	cfg.Dcp.Group.Membership.RebalanceDelay = 50 * time.Millisecond
+
+	fc := &fakeDcpClient{numVBuckets: 2}
+	d := newUnitDcp(cfg, fc)
+	go d.Start()
+
+	time.Sleep(25 * time.Millisecond)
+	d.bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 1})
+
+	select {
+	case <-d.WaitUntilReady():
+	case <-time.After(2 * time.Second):
+		d.Close()
+		t.Fatal("timed out waiting for dynamic membership startup")
+	}
+	// Each of the 2 vBuckets should have been opened exactly once (no spurious startup rebalance).
+	if opens := fc.openCount.Load(); opens != 2 {
+		d.Close()
+		t.Fatalf("expected 2 initial stream opens without spurious rebalance, got %d", opens)
+	}
+	d.Close()
+
+	// H3 repro: Close() while Start() is blocked waiting for initial dynamic membership must not deadlock.
+	fc2 := &fakeDcpClient{numVBuckets: 2}
+	d2 := newUnitDcp(cfg, fc2)
+	go d2.Start()
+	time.Sleep(25 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		d2.Close()
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dcp.Close() deadlocked while Start() was waiting for initial membership")
+	}
+}
+
+func TestNewDcpConfig_NullLiteralPreservedAsString(t *testing.T) {
+	t.Setenv("DCP_NULL_PASS", "null")
+	tmpFile := filepath.Join(t.TempDir(), "nullpass.yaml")
+	if err := os.WriteFile(tmpFile, []byte("password: ${DCP_NULL_PASS}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := newDcpConfig(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Password != "null" {
+		t.Fatalf("expected literal password 'null', got %q", c.Password)
+	}
+}
+
+func TestDcp_StartVariantsAndPanics(t *testing.T) {
+	t.Run("file metadata and stop via stopCh", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Metadata: config.Metadata{
+				Type: config.MetadataTypeFile,
+				Config: map[string]string{
+					config.FileMetadataFileNameConfig: filepath.Join(t.TempDir(), "meta.json"),
+				},
+			},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			HealthCheck:        config.HealthCheck{Disabled: true},
+			API:                config.API{Disabled: true},
+			Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+		}
+		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.MemberNumber = 1
+		cfg.Dcp.Group.Membership.TotalMembers = 1
+
+		d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 1})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.Start()
+		}()
+		<-d.WaitUntilReady()
+		d.stopCh <- struct{}{}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("dcp did not stop via stopCh")
+		}
+	})
+
+	t.Run("custom metadata and GetCollectionIDs error panics", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Metadata: config.Metadata{Type: config.MetadataTypeNoop},
+		}
+		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.MemberNumber = 1
+		cfg.Dcp.Group.Membership.TotalMembers = 1
+
+		d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 1, collectionErr: errors.New("col err")})
+		d.SetMetadata(metadata.NewNoopMetadata(cfg, 1))
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on GetCollectionIDs error")
+			}
+		}()
+		d.Start()
+	})
+
+	t.Run("invalid metadata type panics", func(t *testing.T) {
+		cfg := &config.Dcp{Metadata: config.Metadata{Type: "invalid"}}
+		d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 1})
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on invalid metadata type")
+			}
+		}()
+		d.Start()
+	})
 }

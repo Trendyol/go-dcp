@@ -1,0 +1,357 @@
+package stream
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/stream/offset"
+	"github.com/Trendyol/go-dcp/wrapper"
+	"github.com/couchbase/gocbcore/v10"
+)
+
+type fakeCheckpointMetadata struct {
+	mu         sync.Mutex
+	loadState  *wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument]
+	loadExist  bool
+	loadErr    error
+	saveErr    error
+	saveCalls  atomic.Int32
+	clearCalls atomic.Int32
+	savedDump  map[uint16]*models.CheckpointDocument
+	savedDirty map[uint16]bool
+}
+
+func (m *fakeCheckpointMetadata) Save(
+	state map[uint16]*models.CheckpointDocument, dirty map[uint16]bool, _ string,
+) error {
+	m.saveCalls.Add(1)
+	m.mu.Lock()
+	m.savedDump = state
+	m.savedDirty = dirty
+	err := m.saveErr
+	m.mu.Unlock()
+	return err
+}
+
+func (m *fakeCheckpointMetadata) Load(
+	_ []uint16, _ string,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	return m.loadState, m.loadExist, m.loadErr
+}
+
+func (m *fakeCheckpointMetadata) Clear(_ []uint16) error {
+	m.clearCalls.Add(1)
+	return nil
+}
+
+type fakeCheckpointStream struct {
+	Stream
+	mu           sync.Mutex
+	offsets      *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
+	dirtyOffsets *wrapper.ConcurrentSwissMap[uint16, bool]
+	anyDirty     bool
+	unmarkCalls  atomic.Int32
+}
+
+func (f *fakeCheckpointStream) GetOffsets() (
+	*wrapper.ConcurrentSwissMap[uint16, *models.Offset],
+	*wrapper.ConcurrentSwissMap[uint16, bool],
+	bool,
+) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.offsets, f.dirtyOffsets, f.anyDirty
+}
+
+func (f *fakeCheckpointStream) UnmarkDirtyOffsets() {
+	f.unmarkCalls.Add(1)
+	f.mu.Lock()
+	f.anyDirty = false
+	f.mu.Unlock()
+}
+
+type fakeCheckpointClient struct {
+	couchbase.Client
+	numVBuckets   int
+	seqNos        *wrapper.ConcurrentSwissMap[uint16, uint64]
+	seqNosErr     error
+	failoverLogs  map[uint16][]gocbcore.FailoverEntry
+	failoverErr   error
+	configSnapErr error
+}
+
+func (c *fakeCheckpointClient) GetNumVBuckets() int { return c.numVBuckets }
+
+func (c *fakeCheckpointClient) GetVBucketSeqNos(bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	return c.seqNos, c.seqNosErr
+}
+
+func (c *fakeCheckpointClient) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) {
+	if c.failoverErr != nil {
+		return nil, c.failoverErr
+	}
+	return c.failoverLogs[vbID], nil
+}
+
+func (c *fakeCheckpointClient) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
+	return nil, c.configSnapErr
+}
+
+func newCheckpointFixture() (*fakeCheckpointStream, *fakeCheckpointMetadata, *fakeCheckpointClient, *config.Dcp) {
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2)
+	offsets.Store(0, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 10},
+		VbUUID:         7,
+		SeqNo:          5,
+	})
+	dirty := wrapper.CreateConcurrentSwissMap[uint16, bool](2)
+	dirty.Store(0, true)
+
+	fs := &fakeCheckpointStream{offsets: offsets, dirtyOffsets: dirty, anyDirty: false}
+	fm := &fakeCheckpointMetadata{}
+	fc := &fakeCheckpointClient{numVBuckets: 2}
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{Type: CheckpointTypeAuto, Interval: 15 * time.Millisecond},
+	}
+	return fs, fm, fc, cfg
+}
+
+func TestCheckpoint_SaveAndClear(t *testing.T) {
+	fs, fm, fc, cfg := newCheckpointFixture()
+	cp := NewCheckpoint(fs, []uint16{0}, fc, fm, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+
+	cp.Save()
+	if fm.saveCalls.Load() != 0 {
+		t.Fatal("expected Save to skip when no dirty offsets")
+	}
+
+	fs.anyDirty = true
+	fm.saveErr = errors.New("save err")
+	cp.Save()
+	if fm.saveCalls.Load() != 1 || fs.unmarkCalls.Load() != 0 {
+		t.Fatalf("unexpected save/unmark counts on error: %d/%d", fm.saveCalls.Load(), fs.unmarkCalls.Load())
+	}
+
+	fm.saveErr = nil
+	cp.Save()
+	if fs.unmarkCalls.Load() != 1 || cp.GetMetric().OffsetWrite != 1 {
+		t.Fatalf("unexpected unmark=%d offsetWrite=%d", fs.unmarkCalls.Load(), cp.GetMetric().OffsetWrite)
+	}
+
+	cp.Clear()
+	if fm.clearCalls.Load() != 1 {
+		t.Fatalf("expected 1 Clear call, got %d", fm.clearCalls.Load())
+	}
+}
+
+func TestCheckpoint_Schedule(t *testing.T) {
+	fs, fm, fc, cfg := newCheckpointFixture()
+	fs.anyDirty = true
+	cp := NewCheckpoint(fs, []uint16{0}, fc, fm, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+
+	cp.StartSchedule()
+	cp.StartSchedule()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_ = cp.GetMetric()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+	cp.StopSchedule()
+	cp.StopSchedule()
+	wg.Wait()
+
+	if fm.saveCalls.Load() < 1 {
+		t.Fatalf("expected scheduled Save to run, saveCalls=%d", fm.saveCalls.Load())
+	}
+
+	manualCfg := &config.Dcp{Checkpoint: config.Checkpoint{Type: "manual"}}
+	manualCP := NewCheckpoint(fs, []uint16{0}, fc, fm, manualCfg, offset.NewOffsetLatestSeqNoInit(manualCfg))
+	manualCP.StartSchedule()
+	manualCP.StopSchedule()
+}
+
+func TestCheckpoint_LoadLatest(t *testing.T) {
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](3)
+	dump.Store(0, &models.CheckpointDocument{
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   11,
+			SeqNo:    5,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+		},
+	})
+	dump.Store(1, models.NewEmptyCheckpointDocument(""))
+	dump.Store(2, models.NewEmptyCheckpointDocument(""))
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](3)
+	seqNos.Store(0, 20)
+	seqNos.Store(1, 50)
+	seqNos.Store(2, 0)
+
+	fc := &fakeCheckpointClient{
+		numVBuckets:  3,
+		seqNos:       seqNos,
+		failoverLogs: map[uint16][]gocbcore.FailoverEntry{1: {{VbUUID: 99}}, 2: {{VbUUID: 88}}},
+	}
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{AutoReset: CheckpointAutoResetTypeLatest},
+		Dcp:        config.ExternalDcp{Mode: config.DcpModeFinite},
+	}
+
+	cp := NewCheckpoint(
+		nil,
+		[]uint16{0, 1, 2},
+		fc,
+		&fakeCheckpointMetadata{loadState: dump, loadExist: true},
+		cfg,
+		offset.NewOffsetLatestSeqNoInit(cfg),
+	)
+	offsets, dirty, anyDirty := cp.Load()
+
+	if !anyDirty {
+		t.Fatal("expected anyDirty=true for vb 1 reset to non-zero latest seqNo")
+	}
+	if d, _ := dirty.Load(1); !d {
+		t.Fatal("expected vb 1 to be marked dirty")
+	}
+	if o0, _ := offsets.Load(0); o0.SeqNo != 5 || o0.LatestSeqNo != 20 {
+		t.Fatalf("unexpected vb 0 offset: %+v", o0)
+	}
+	if o1, _ := offsets.Load(1); o1.SeqNo != 50 || o1.VbUUID != 99 || o1.LatestSeqNo != 50 {
+		t.Fatalf("unexpected vb 1 offset: %+v", o1)
+	}
+	if o2, _ := offsets.Load(2); o2.SeqNo != 0 || o2.VbUUID != 88 {
+		t.Fatalf("unexpected vb 2 offset: %+v", o2)
+	}
+}
+
+func TestCheckpoint_LoadEarliest(t *testing.T) {
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+	dump.Store(0, models.NewEmptyCheckpointDocument(""))
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+	seqNos.Store(0, 10)
+
+	cfg := &config.Dcp{Checkpoint: config.Checkpoint{AutoReset: "earliest"}}
+	cp := NewCheckpoint(
+		nil, []uint16{0},
+		&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos},
+		&fakeCheckpointMetadata{loadState: dump, loadExist: false},
+		cfg, offset.NewOffsetLatestSeqNoInit(cfg),
+	)
+	offsets, _, anyDirty := cp.Load()
+	if anyDirty {
+		t.Fatal("expected anyDirty=false")
+	}
+	if o, _ := offsets.Load(0); o.SeqNo != 0 {
+		t.Fatalf("expected SeqNo 0, got %d", o.SeqNo)
+	}
+}
+
+func TestCheckpoint_PanicPaths(t *testing.T) {
+	assertPanic := func(t *testing.T, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic")
+			}
+		}()
+		fn()
+	}
+
+	cfg := &config.Dcp{Checkpoint: config.Checkpoint{AutoReset: CheckpointAutoResetTypeLatest}}
+
+	t.Run("getBucketUUID error panics", func(t *testing.T) {
+		assertPanic(t, func() {
+			NewCheckpoint(nil, nil, &fakeCheckpointClient{configSnapErr: errors.New("snap")}, nil, cfg, nil)
+		})
+	})
+
+	t.Run("metadata load error panics", func(t *testing.T) {
+		cp := NewCheckpoint(nil, []uint16{0}, &fakeCheckpointClient{numVBuckets: 1},
+			&fakeCheckpointMetadata{loadErr: errors.New("load")}, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+		assertPanic(t, func() { cp.Load() })
+	})
+
+	t.Run("seqNos error panics", func(t *testing.T) {
+		cp := NewCheckpoint(nil, []uint16{0},
+			&fakeCheckpointClient{numVBuckets: 1, seqNosErr: errors.New("seq")},
+			&fakeCheckpointMetadata{loadState: wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)},
+			cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+		assertPanic(t, func() { cp.Load() })
+	})
+
+	t.Run("failover log error panics", func(t *testing.T) {
+		dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		dump.Store(0, models.NewEmptyCheckpointDocument(""))
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 10)
+		cp := NewCheckpoint(nil, []uint16{0},
+			&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos, failoverErr: errors.New("fo")},
+			&fakeCheckpointMetadata{loadState: dump}, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+		assertPanic(t, func() { cp.Load() })
+	})
+
+	t.Run("empty failover logs panics with explicit error", func(t *testing.T) {
+		dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		dump.Store(0, models.NewEmptyCheckpointDocument(""))
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 10)
+		cp := NewCheckpoint(nil, []uint16{0},
+			&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos, failoverLogs: map[uint16][]gocbcore.FailoverEntry{}},
+			&fakeCheckpointMetadata{loadState: dump}, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+		assertPanic(t, func() { cp.Load() })
+	})
+}
+
+func TestCheckpoint_HardFailoverAndBucketUUIDMismatch(t *testing.T) {
+	// Hard failover: checkpoint SeqNo (99) > currentSeqNo (10) must load cleanly without crash-looping.
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+	dump.Store(0, &models.CheckpointDocument{
+		BucketUUID: "bucket-A",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   1,
+			SeqNo:    99,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 90, EndSeqNo: 100},
+		},
+	})
+	// Stale BucketUUID must reset checkpoint.
+	dump.Store(1, &models.CheckpointDocument{
+		BucketUUID: "old-flushed-bucket",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   2,
+			SeqNo:    50,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 40, EndSeqNo: 50},
+		},
+	})
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqNos.Store(0, 10)
+	seqNos.Store(1, 20)
+
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{AutoReset: "earliest"},
+		Dcp:        config.ExternalDcp{Mode: config.DcpModeFinite},
+	}
+	cp := NewCheckpoint(nil, []uint16{0, 1},
+		&fakeCheckpointClient{numVBuckets: 2, seqNos: seqNos},
+		&fakeCheckpointMetadata{loadState: dump, loadExist: true}, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+	cp.bucketUUID = "bucket-A"
+
+	offsets, _, _ := cp.Load()
+	if o0, _ := offsets.Load(0); o0.SeqNo != 99 || o0.LatestSeqNo < 99 {
+		t.Fatalf("expected failover checkpoint SeqNo=99 with LatestSeqNo>=99 (no ERANGE), got %+v", o0)
+	}
+	if o1, _ := offsets.Load(1); o1.SeqNo != 0 {
+		t.Fatalf("expected mismatched bucketUUID checkpoint reset to 0, got %d", o1.SeqNo)
+	}
+}

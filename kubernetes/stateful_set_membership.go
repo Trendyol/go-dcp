@@ -23,8 +23,10 @@ func (s *statefulSetMembership) GetInfo() *membership.Model {
 func (s *statefulSetMembership) Close() {
 }
 
+var hostnameFunc = os.Hostname
+
 func getPodOrdinalFromHostname() (int, error) {
-	hostname, err := os.Hostname()
+	hostname, err := hostnameFunc()
 	if err != nil {
 		return -1, err
 	}

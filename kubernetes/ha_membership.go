@@ -1,6 +1,8 @@
 package kubernetes
 
 import (
+	"sync"
+
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
@@ -10,16 +12,26 @@ import (
 
 type haMembership struct {
 	info     *membership.Model
-	infoChan chan *membership.Model
+	infoChan chan struct{}
 	bus      EventBus.Bus
+	mu       sync.RWMutex
+	once     sync.Once
 }
 
 func (h *haMembership) GetInfo() *membership.Model {
-	if h.info != nil {
-		return h.info
+	h.mu.RLock()
+	info := h.info
+	h.mu.RUnlock()
+	if info != nil {
+		return info
 	}
 
-	return <-h.infoChan
+	<-h.infoChan
+
+	h.mu.RLock()
+	info = h.info
+	h.mu.RUnlock()
+	return info
 }
 
 func (h *haMembership) Close() {
@@ -30,18 +42,17 @@ func (h *haMembership) Close() {
 }
 
 func (h *haMembership) membershipChangedListener(model *membership.Model) {
-	shouldSendMessage := h.info == nil
+	h.mu.Lock()
 	h.info = model
-	if shouldSendMessage {
-		go func() {
-			h.infoChan <- model
-		}()
-	}
+	h.mu.Unlock()
+	h.once.Do(func() {
+		close(h.infoChan)
+	})
 }
 
 func NewHaMembership(_ *config.Dcp, bus EventBus.Bus) membership.Membership {
 	ham := &haMembership{
-		infoChan: make(chan *membership.Model),
+		infoChan: make(chan struct{}),
 		bus:      bus,
 	}
 

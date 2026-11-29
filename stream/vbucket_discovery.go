@@ -2,18 +2,15 @@ package stream
 
 import (
 	"errors"
-
-	"github.com/asaskevich/EventBus"
+	"sync"
 
 	"github.com/Trendyol/go-dcp/config"
-
-	"github.com/Trendyol/go-dcp/kubernetes"
-
 	"github.com/Trendyol/go-dcp/couchbase"
-
 	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/kubernetes"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/membership"
+	"github.com/asaskevich/EventBus"
 )
 
 type VBucketDiscovery interface {
@@ -26,6 +23,7 @@ type vBucketDiscovery struct {
 	membership             membership.Membership
 	vBucketDiscoveryMetric *VBucketDiscoveryMetric
 	vBucketNumber          int
+	mu                     sync.RWMutex
 }
 
 type VBucketDiscoveryMetric struct {
@@ -59,10 +57,12 @@ func (s *vBucketDiscovery) Get() []uint16 {
 		"end", end,
 	)
 
+	s.mu.Lock()
 	s.vBucketDiscoveryMetric.TotalMembers = receivedInfo.TotalMembers
 	s.vBucketDiscoveryMetric.MemberNumber = receivedInfo.MemberNumber
 	s.vBucketDiscoveryMetric.VBucketRangeStart = start
 	s.vBucketDiscoveryMetric.VBucketRangeEnd = end
+	s.mu.Unlock()
 
 	return readyToStreamVBuckets
 }
@@ -73,7 +73,10 @@ func (s *vBucketDiscovery) Close() {
 }
 
 func (s *vBucketDiscovery) GetMetric() *VBucketDiscoveryMetric {
-	return s.vBucketDiscoveryMetric
+	s.mu.RLock()
+	m := *s.vBucketDiscoveryMetric
+	s.mu.RUnlock()
+	return &m
 }
 
 func NewVBucketDiscovery(client couchbase.Client,

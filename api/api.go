@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/membership"
@@ -40,6 +41,7 @@ type api struct {
 	registerer       *metric.Registerer
 	membershipInfo   *membership.Model
 	bus              EventBus.Bus
+	membershipInfoMu sync.Mutex
 }
 
 func (s *api) Listen() {
@@ -101,9 +103,14 @@ func (s *api) info(c *fiber.Ctx) error {
 		TotalMembers: req.TotalMembers,
 	}
 
-	if newInfo.IsChanged(s.membershipInfo) {
+	s.membershipInfoMu.Lock()
+	changed := newInfo.IsChanged(s.membershipInfo)
+	if changed {
 		s.membershipInfo = newInfo
+	}
+	s.membershipInfoMu.Unlock()
 
+	if changed {
 		logger.Log.Debug("new info arrived for member", "memberNumber", newInfo.MemberNumber, "totalMembers", newInfo.TotalMembers)
 
 		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)

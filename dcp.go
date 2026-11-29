@@ -139,16 +139,17 @@ func (s *dcp) Start() {
 	}
 
 	if !s.config.API.Disabled {
-		go func() {
-			go func() {
-				<-s.apiShutdown
-				s.api.Shutdown()
-			}()
+		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, s.stream, s.vBucketDiscovery))
+		s.api = api.NewAPI(s.config, s.client, s.stream, s.serviceDiscovery, s.metricCollectors, s.bus)
+		apiInstance := s.api
+		apiShutdown := s.apiShutdown
 
-			s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, s.stream, s.vBucketDiscovery))
-			s.api = api.NewAPI(s.config, s.client, s.stream, s.serviceDiscovery, s.metricCollectors, s.bus)
-			s.api.Listen()
+		go func() {
+			<-apiShutdown
+			apiInstance.Shutdown()
 		}()
+
+		go apiInstance.Listen()
 	}
 
 	s.stream.Open()
@@ -194,6 +195,8 @@ func (s *dcp) Close() {
 }
 
 func (s *dcp) close() {
+	signal.Stop(s.cancelCh)
+
 	if !s.config.HealthCheck.Disabled {
 		s.healthCheck.Stop()
 	}
@@ -245,19 +248,24 @@ func (s *dcp) GetVersion() *couchbase.Version {
 	return s.version
 }
 
+var (
+	newCouchbaseClient     = couchbase.NewClient
+	newCouchbaseHTTPClient = couchbase.NewHTTPClient
+)
+
 func newDcp(config *config.Dcp, consumer models.Consumer) (Dcp, error) {
 	config.ApplyDefaults()
 	copyOfConfig := config
 	printConfiguration(*copyOfConfig)
 
-	client := couchbase.NewClient(config)
+	client := newCouchbaseClient(config)
 
 	err := client.Connect()
 	if err != nil {
 		return nil, err
 	}
 
-	httpClient := couchbase.NewHTTPClient(config, client)
+	httpClient := newCouchbaseHTTPClient(config, client)
 
 	err = httpClient.Connect()
 	if err != nil {

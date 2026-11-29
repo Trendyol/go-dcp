@@ -29,9 +29,10 @@ type Client interface {
 }
 
 type client struct {
-	myIdentity *models.Identity
-	clientSet  *clientSet.Clientset
-	namespace  string
+	myIdentity       *models.Identity
+	clientSet        clientSet.Interface
+	namespace        string
+	podRetryInterval time.Duration
 }
 
 func (le *client) CoordinationV1() v1.CoordinationV1Interface {
@@ -117,7 +118,11 @@ func (le *client) setIdentity() {
 				logger.Log.Debug("pod ip is empty, waiting...")
 			}
 
-			time.Sleep(time.Second)
+			retryInterval := le.podRetryInterval
+			if retryInterval == 0 {
+				retryInterval = time.Second
+			}
+			time.Sleep(retryInterval)
 		}
 	}
 

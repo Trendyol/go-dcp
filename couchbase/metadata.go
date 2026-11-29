@@ -50,14 +50,14 @@ func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, che
 	return func() error {
 		id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
 		payload, _ := sonic.Marshal(checkpointDocument)
-		err := UpsertXattrs(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+		err := upsertXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 
 		var kvErr *gocbcore.KeyValueError
 		if err != nil && errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
-			err = CreateDocument(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
+			err = createDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
 
 			if err == nil {
-				err = UpsertXattrs(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+				err = upsertXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 			}
 		}
 		return err
@@ -76,14 +76,16 @@ func (s *cbMetadata) Load(
 	wg.Add(len(vbIds))
 
 	var exist atomic.Bool
+	var loadErrMu sync.Mutex
+	var loadErr error
 
 	for _, vbID := range vbIds {
 		go func(vbID uint16) {
-			var err error
+			defer wg.Done()
 
 			id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
 
-			data, err := GetXattrs(context.Background(), s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
+			data, err := getXattrsFn(context.Background(), s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
 
 			var doc *models.CheckpointDocument
 
@@ -106,14 +108,20 @@ func (s *cbMetadata) Load(
 				state.Store(vbID, doc)
 			} else {
 				logger.Log.Error("error while load checkpoint", "vbID", vbID, "error", err)
-				panic(err)
+				loadErrMu.Lock()
+				if loadErr == nil {
+					loadErr = err
+				}
+				loadErrMu.Unlock()
 			}
-
-			wg.Done()
 		}(vbID)
 	}
 
 	wg.Wait()
+
+	if loadErr != nil {
+		panic(loadErr)
+	}
 
 	return state, exist.Load(), nil
 }
@@ -125,7 +133,7 @@ func (s *cbMetadata) Clear(vbIds []uint16) error {
 	for _, vbID := range vbIds {
 		id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
 
-		err := DeleteDocument(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)
+		err := deleteDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)
 		if err != nil {
 			return err
 		}

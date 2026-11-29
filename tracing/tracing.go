@@ -3,6 +3,7 @@ package tracing
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -10,9 +11,13 @@ var tracerCtx = tracerContext{tracer: &NoopTracer{}}
 
 type tracerContext struct {
 	tracer RequestTracer
+	mu     sync.RWMutex
 }
 
 func RegisterRequestTracer(requestTracer RequestTracer) error {
+	tracerCtx.mu.Lock()
+	defer tracerCtx.mu.Unlock()
+
 	if _, ok := tracerCtx.tracer.(*NoopTracer); ok {
 		tracerCtx.tracer = requestTracer
 		return nil
@@ -102,7 +107,9 @@ type TracerComponent struct {
 }
 
 func NewTracerComponent() *TracerComponent {
+	tracerCtx.mu.RLock()
 	requestTracer := tracerCtx.tracer
+	tracerCtx.mu.RUnlock()
 	return &TracerComponent{
 		tracer: requestTracer,
 	}

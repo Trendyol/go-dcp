@@ -9,6 +9,16 @@ import (
 	"github.com/couchbase/gocbcore/v10"
 )
 
+var (
+	createDocumentFn = CreateDocument
+	updateDocumentFn = UpdateDocument
+	deleteDocumentFn = DeleteDocument
+	upsertXattrsFn   = UpsertXattrs
+	getXattrsFn      = GetXattrs
+	getDocumentFn    = Get
+	createPathFn     = CreatePath
+)
+
 func CreateDocument(ctx context.Context,
 	agent *gocbcore.Agent,
 	scopeName string,

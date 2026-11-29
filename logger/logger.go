@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/couchbase/gocbcore/v10"
@@ -22,6 +23,7 @@ const (
 
 type Logger struct {
 	z      zerolog.Logger
+	mu     sync.RWMutex
 	custom bool
 }
 
@@ -31,24 +33,36 @@ func newZerolog(w io.Writer, level zerolog.Level) zerolog.Logger {
 	return zerolog.New(w).Level(level).With().Timestamp().Logger()
 }
 
+func (l *Logger) getZerolog() zerolog.Logger {
+	l.mu.RLock()
+	z := l.z
+	l.mu.RUnlock()
+	return z
+}
+
 func (l *Logger) Trace(msg string, args ...any) {
-	l.write(l.z.Trace(), msg, args)
+	z := l.getZerolog()
+	l.write(z.Trace(), msg, args)
 }
 
 func (l *Logger) Debug(msg string, args ...any) {
-	l.write(l.z.Debug(), msg, args)
+	z := l.getZerolog()
+	l.write(z.Debug(), msg, args)
 }
 
 func (l *Logger) Info(msg string, args ...any) {
-	l.write(l.z.Info(), msg, args)
+	z := l.getZerolog()
+	l.write(z.Info(), msg, args)
 }
 
 func (l *Logger) Warn(msg string, args ...any) {
-	l.write(l.z.Warn(), msg, args)
+	z := l.getZerolog()
+	l.write(z.Warn(), msg, args)
 }
 
 func (l *Logger) Error(msg string, args ...any) {
-	l.write(l.z.Error(), msg, args)
+	z := l.getZerolog()
+	l.write(z.Error(), msg, args)
 }
 
 func (l *Logger) write(event *zerolog.Event, msg string, args []any) {
@@ -59,12 +73,17 @@ func (l *Logger) write(event *zerolog.Event, msg string, args []any) {
 }
 
 func IsCustom() bool {
-	return Log.custom
+	Log.mu.RLock()
+	custom := Log.custom
+	Log.mu.RUnlock()
+	return custom
 }
 
 func Set(l zerolog.Logger) {
+	Log.mu.Lock()
 	Log.z = l
 	Log.custom = true
+	Log.mu.Unlock()
 	gocbcore.SetLogger(&goCbCoreLogger{maxLevel: zeroToCore(l.GetLevel())})
 }
 
@@ -75,8 +94,10 @@ func InitDefaultLogger(logLevel string) {
 		panic(err)
 	}
 
+	Log.mu.Lock()
 	Log.z = newZerolog(os.Stdout, level)
 	Log.custom = false
+	Log.mu.Unlock()
 	gocbcore.SetLogger(&goCbCoreLogger{maxLevel: zeroToCore(level)})
 }
 
@@ -200,6 +221,7 @@ func (l *goCbCoreLogger) Log(level gocbcore.LogLevel, _ int, format string, v ..
 		zLevel = zerolog.TraceLevel
 	}
 
-	Log.z.WithLevel(zLevel).Str("component", "gocbcore").Msg(fmt.Sprintf(format, v...))
+	z := Log.getZerolog()
+	z.WithLevel(zLevel).Str("component", "gocbcore").Msg(fmt.Sprintf(format, v...))
 	return nil
 }

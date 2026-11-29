@@ -33,6 +33,16 @@ func TestDcp_ResolveConnectionBufferSize(t *testing.T) {
 			input: "10mb",
 			want:  10 * 1024 * 1024,
 		},
+		{
+			name:  "When_Client_Gives_B_Value",
+			input: "512B",
+			want:  512,
+		},
+		{
+			name:  "When_Client_Gives_Unknown_Type",
+			input: 12.34,
+			want:  0,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -43,12 +53,25 @@ func TestDcp_ResolveConnectionBufferSize(t *testing.T) {
 	}
 }
 
+func TestResolveUnionIntOrStringValue_PanicsOnInvalidString(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on invalid string size")
+		}
+	}()
+
+	ResolveUnionIntOrStringValue("invalid-size")
+}
+
 func TestConvertToBytes(t *testing.T) {
 	testCases := []struct {
 		input    string
 		expected int
 		err      bool
 	}{
+		{"1B", 1, false},
+		{"100b", 100, false},
+		{"100 B", 100, false},
 		{"1kb", 1024, false},
 		{"5mb", 5 * 1024 * 1024, false},
 		{"5,5mb", 5.5 * 1024 * 1024, false},
@@ -63,6 +86,7 @@ func TestConvertToBytes(t *testing.T) {
 		{"15TB", 0, true},
 		{"invalid", 0, true},
 		{"", 0, true},
+		{"B", 0, true},
 		{"123  KB", 123 * 1024, false},
 		{"1  MB", 1 * 1024 * 1024, false},
 	}

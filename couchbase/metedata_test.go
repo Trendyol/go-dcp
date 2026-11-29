@@ -2,8 +2,37 @@ package couchbase
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/memd"
 )
+
+func restoreDocOps(t *testing.T) {
+	t.Helper()
+	origCreate := createDocumentFn
+	origUpdate := updateDocumentFn
+	origDelete := deleteDocumentFn
+	origUpsertX := upsertXattrsFn
+	origGetX := getXattrsFn
+	origGet := getDocumentFn
+	origCreatePath := createPathFn
+	t.Cleanup(func() {
+		createDocumentFn = origCreate
+		updateDocumentFn = origUpdate
+		deleteDocumentFn = origDelete
+		upsertXattrsFn = origUpsertX
+		getXattrsFn = origGetX
+		getDocumentFn = origGet
+		createPathFn = origCreatePath
+	})
+}
 
 func TestGetCheckpointID(t *testing.T) {
 	expected := []byte("_connector:cbgo:group1:checkpoint:1")
@@ -11,4 +40,128 @@ func TestGetCheckpointID(t *testing.T) {
 	if !bytes.Equal(actual, expected) {
 		t.Errorf("Unexpected result. Expected: %s, Got: %s", expected, actual)
 	}
+}
+
+func TestNewCBMetadata_InvalidTypePanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on non-couchbase metadata type")
+		}
+	}()
+	NewCBMetadata(&mockClient{}, &config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeFile}})
+}
+
+func setupCBMetadataStore(t *testing.T) map[string][]byte {
+	t.Helper()
+	var mu sync.Mutex
+	store := map[string][]byte{}
+	createdDocs := map[string]bool{}
+
+	upsertXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string, value []byte, _ uint32) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if !createdDocs[string(id)] {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
+		}
+		store[string(id)] = append([]byte(nil), value...)
+		return nil
+	}
+	createDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ []byte, _ uint32, _ uint32) error {
+		mu.Lock()
+		defer mu.Unlock()
+		createdDocs[string(id)] = true
+		return nil
+	}
+	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		val, ok := store[string(id)]
+		if !ok {
+			return nil, &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
+		}
+		return val, nil
+	}
+	deleteDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		delete(store, string(id))
+		delete(createdDocs, string(id))
+		return nil
+	}
+	return store
+}
+
+func TestCBMetadata_SaveLoadAndClear(t *testing.T) {
+	restoreDocOps(t)
+	store := setupCBMetadataStore(t)
+
+	cfg := &config.Dcp{
+		Metadata:   config.Metadata{Type: config.MetadataTypeCouchbase},
+		Checkpoint: config.Checkpoint{Timeout: time.Second},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "grp"}},
+	}
+	mc := &mockClient{GetNumVBucketsFunc: func() int { return 4 }}
+	meta := NewCBMetadata(mc, cfg)
+
+	state := map[uint16]*models.CheckpointDocument{
+		0: {
+			BucketUUID: "buuid",
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   12,
+				SeqNo:    34,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 30, EndSeqNo: 40},
+			},
+		},
+		1: models.NewEmptyCheckpointDocument("buuid"),
+	}
+	if err := meta.Save(state, map[uint16]bool{0: true, 1: false}, "buuid"); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	store[string(getCheckpointID(2, "grp"))] = []byte("{corrupted")
+
+	loaded, exist, err := meta.Load([]uint16{0, 1, 2}, "buuid")
+	if err != nil || !exist {
+		t.Fatalf("Load failed: exist=%v err=%v", exist, err)
+	}
+	if doc0, ok := loaded.Load(0); !ok || doc0.Checkpoint.SeqNo != 34 {
+		t.Fatalf("unexpected doc0: %+v", doc0)
+	}
+	if doc1, ok := loaded.Load(1); !ok || doc1.Checkpoint.SeqNo != 0 {
+		t.Fatalf("expected empty doc for missing vb 1, got %+v", doc1)
+	}
+	if doc2, ok := loaded.Load(2); !ok || doc2.Checkpoint.SeqNo != 0 {
+		t.Fatalf("expected empty doc for corrupted vb 2, got %+v", doc2)
+	}
+
+	if err := meta.Clear([]uint16{0, 2}); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+}
+
+func TestCBMetadata_Errors(t *testing.T) {
+	restoreDocOps(t)
+	cfg := &config.Dcp{
+		Metadata:   config.Metadata{Type: config.MetadataTypeCouchbase},
+		Checkpoint: config.Checkpoint{Timeout: time.Second},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "grp"}},
+	}
+	meta := NewCBMetadata(&mockClient{GetNumVBucketsFunc: func() int { return 2 }}, cfg)
+
+	deleteDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) error {
+		return errors.New("delete failed")
+	}
+	if err := meta.Clear([]uint16{0}); err == nil {
+		t.Fatal("expected Clear error")
+	}
+
+	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string) ([]byte, error) {
+		return nil, errors.New("unexpected kv error")
+	}
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on fatal Load error")
+		}
+	}()
+	_, _, _ = meta.Load([]uint16{0}, "buuid")
 }

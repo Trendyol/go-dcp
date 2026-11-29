@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"net"
 	"net/rpc"
-
-	"github.com/Trendyol/go-dcp/models"
+	"sync"
 
 	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/models"
 )
 
 type Server interface {
@@ -19,6 +19,7 @@ type server struct {
 	listener net.Listener
 	handler  *Handler
 	port     int
+	mu       sync.Mutex
 }
 
 type Handler struct {
@@ -75,7 +76,9 @@ func (s *server) Listen() {
 		panic(err)
 	}
 
+	s.mu.Lock()
 	s.listener = listener
+	s.mu.Unlock()
 	logger.Log.Info("rpc server started", "port", s.port)
 
 	go func() {
@@ -95,7 +98,16 @@ func (s *server) Listen() {
 }
 
 func (s *server) Shutdown() {
-	err := s.listener.Close()
+	s.mu.Lock()
+	listener := s.listener
+	s.listener = nil
+	s.mu.Unlock()
+
+	if listener == nil {
+		return
+	}
+
+	err := listener.Close()
 	if err != nil {
 		logger.Log.Error("error while closing rpc server", "error", err)
 	}

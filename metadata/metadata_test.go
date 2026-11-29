@@ -1,0 +1,171 @@
+package metadata
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/models"
+)
+
+func TestFileMetadata(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "checkpoint.json")
+
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type: config.MetadataTypeFile,
+			Config: map[string]string{
+				config.FileMetadataFileNameConfig: filePath,
+			},
+		},
+	}
+
+	m := NewFSMetadata(cfg, 4)
+
+	state, exist, err := m.Load([]uint16{0, 1}, "bucket-uuid")
+	if err != nil {
+		t.Fatalf("Load non-existent failed: %v", err)
+	}
+	if exist {
+		t.Fatal("expected exist=false when file does not exist")
+	}
+	if state.Count() != 2 {
+		t.Fatalf("expected 2 entries, got %d", state.Count())
+	}
+
+	saveState := map[uint16]*models.CheckpointDocument{
+		0: {
+			BucketUUID: "bucket-uuid",
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   100,
+				SeqNo:    42,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 40, EndSeqNo: 50},
+			},
+		},
+	}
+	if err := m.Save(saveState, map[uint16]bool{0: true}, "bucket-uuid"); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	loaded, exist, err := m.Load([]uint16{0}, "bucket-uuid")
+	if err != nil {
+		t.Fatalf("Load existing failed: %v", err)
+	}
+	if !exist {
+		t.Fatal("expected exist=true when file exists")
+	}
+	doc, ok := loaded.Load(0)
+	if !ok || doc.Checkpoint.SeqNo != 42 || doc.Checkpoint.VbUUID != 100 {
+		t.Fatalf("unexpected loaded doc: %+v", doc)
+	}
+
+	if err := m.Clear([]uint16{0}); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+	if _, statErr := os.Stat(filePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected file to be removed, statErr=%v", statErr)
+	}
+}
+
+func TestFileMetadata_LoadReadErrorAndPanic(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type: config.MetadataTypeFile,
+			Config: map[string]string{
+				config.FileMetadataFileNameConfig: dir,
+			},
+		},
+	}
+	m := NewFSMetadata(cfg, 2)
+	if _, _, err := m.Load([]uint16{0}, "uuid"); err == nil {
+		t.Fatal("expected error reading directory as file")
+	}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic for non-file metadata type")
+		}
+	}()
+	NewFSMetadata(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, 2)
+}
+
+func TestNoopMetadata(t *testing.T) {
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{Type: config.MetadataTypeNoop},
+	}
+	m := NewNoopMetadata(cfg, 4)
+
+	if err := m.Save(nil, nil, "uuid"); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	state, exist, err := m.Load([]uint16{1, 2, 3}, "uuid-1")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if exist {
+		t.Fatal("expected exist=false for noop metadata")
+	}
+	if state.Count() != 3 {
+		t.Fatalf("expected 3 entries, got %d", state.Count())
+	}
+	if doc, ok := state.Load(2); !ok || doc.BucketUUID != "uuid-1" {
+		t.Fatalf("unexpected doc for vb 2: %+v", doc)
+	}
+	if err := m.Clear([]uint16{1}); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic for non-noop metadata type")
+		}
+	}()
+	NewNoopMetadata(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeFile}}, 2)
+}
+
+func TestReadMetadata(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "ro.json")
+
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type: config.MetadataTypeFile,
+			Config: map[string]string{
+				config.FileMetadataFileNameConfig: filePath,
+			},
+		},
+	}
+	inner := NewFSMetadata(cfg, 2)
+	if err := inner.Save(map[uint16]*models.CheckpointDocument{
+		0: {
+			BucketUUID: "u",
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   1,
+				SeqNo:    9,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+			},
+		},
+	}, map[uint16]bool{0: true}, "u"); err != nil {
+		t.Fatal(err)
+	}
+
+	ro := NewReadMetadata(inner)
+
+	if err := ro.Save(map[uint16]*models.CheckpointDocument{}, map[uint16]bool{}, "u"); err != nil {
+		t.Fatalf("readMetadata Save failed: %v", err)
+	}
+	if err := ro.Clear([]uint16{0}); err != nil {
+		t.Fatalf("readMetadata Clear failed: %v", err)
+	}
+
+	loaded, exist, err := ro.Load([]uint16{0}, "u")
+	if err != nil || !exist {
+		t.Fatalf("expected underlying file intact: exist=%v err=%v", exist, err)
+	}
+	if doc, ok := loaded.Load(0); !ok || doc.Checkpoint.SeqNo != 9 {
+		t.Fatalf("unexpected doc: %+v", doc)
+	}
+}

@@ -3,6 +3,8 @@ package couchbase
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,44 +20,30 @@ func init() {
 }
 
 func TestHealthCheck_Start_Stop(t *testing.T) {
-	// Arrange
 	cfg := &config.HealthCheck{
-		Interval: 100 * time.Millisecond,
+		Interval: 20 * time.Millisecond,
 	}
 
 	pingCh := make(chan struct{}, 3)
-
 	mc := &mockClient{}
 	mc.PingFunc = func() (*models.PingResult, error) {
-		mc.PingCallCount++
-
-		// Non-blocking send to avoid deadlocks if channel is full
+		mc.PingCallCount.Add(1)
 		select {
 		case pingCh <- struct{}{}:
 		default:
 		}
-
 		return &models.PingResult{}, nil
 	}
 
 	sut := NewHealthCheck(cfg, mc)
-
-	// Act
 	sut.Start()
 
 	expectedPings := 3
-
-	// Assert
-
-	// Use a timeout to prevent the test from hanging indefinitely
 	timeout := time.After(2 * time.Second)
-
 	for i := 0; i < expectedPings; i++ {
 		select {
 		case <-pingCh:
-			// Ping was called, continue to wait for the next one
 		case <-timeout:
-			// Timeout occurred before receiving all expected Ping calls
 			sut.Stop()
 			t.Fatalf("Timed out waiting for %d Ping calls, only received %d", expectedPings, i)
 		}
@@ -63,105 +51,85 @@ func TestHealthCheck_Start_Stop(t *testing.T) {
 
 	sut.Stop()
 
-	// Assert
-	if mc.PingCallCount < expectedPings {
-		t.Fatalf("Ping should have been called at least %d times, but it was called %d times", expectedPings, mc.PingCallCount)
+	if int(mc.PingCallCount.Load()) < expectedPings {
+		t.Fatalf("Ping called %d times, want >= %d", mc.PingCallCount.Load(), expectedPings)
 	}
 }
 
 func TestHealthCheck_PingFailure(t *testing.T) {
-	// Arrange
 	cfg := &config.HealthCheck{
-		Interval: 100 * time.Millisecond,
+		Interval: 20 * time.Millisecond,
 	}
 
 	mc := &mockClient{}
-
 	pingCh := make(chan struct{}, 3)
 
-	// Define the behavior for Ping: fail the first two times, then succeed.
 	mc.PingFunc = func() (*models.PingResult, error) {
-		mc.PingCallCount++
-
+		count := mc.PingCallCount.Add(1)
 		select {
 		case pingCh <- struct{}{}:
 		default:
 		}
-
-		if mc.PingCallCount <= 2 {
+		if count <= 2 {
 			return nil, errors.New("ping failed")
 		}
 		return &models.PingResult{}, nil
 	}
 
-	sut := NewHealthCheck(cfg, mc)
-
-	// Act
+	sut := NewHealthCheck(cfg, mc).(*healthCheck)
+	sut.retryInterval = 10 * time.Millisecond
 	sut.Start()
 
 	expectedPings := 3
-
-	// Use a timeout to prevent the test from hanging indefinitely
-	timeout := time.After(10 * time.Second)
-
-	// Wait for the expected number of Ping calls
+	timeout := time.After(5 * time.Second)
 	for i := 0; i < expectedPings; i++ {
 		select {
 		case <-pingCh:
-			// Ping was called, continue to wait for the next one
 		case <-timeout:
-			// Timeout occurred before receiving all expected Ping calls
 			sut.Stop()
 			t.Fatalf("Timed out waiting for %d Ping calls, only received %d", expectedPings, i)
 		}
 	}
 
-	// Stop the health check after receiving the expected number of Ping calls
 	sut.Stop()
 
-	// Assert
-	if mc.PingCallCount < expectedPings {
-		t.Fatalf("Ping should have been called at least %d times, but it was called %d times", expectedPings, mc.PingCallCount)
+	if int(mc.PingCallCount.Load()) < expectedPings {
+		t.Fatalf("Ping called %d times, want >= %d", mc.PingCallCount.Load(), expectedPings)
 	}
 }
 
 func TestHealthCheck_PanicFailure(t *testing.T) {
-	// Arrange
 	cfg := &config.HealthCheck{
-		Interval: 100 * time.Millisecond,
+		Interval: 10 * time.Millisecond,
 	}
 
 	mc := &mockClient{}
-
 	pingCh := make(chan struct{}, 5)
 
 	mc.PingFunc = func() (*models.PingResult, error) {
-		mc.PingCallCount++
+		mc.PingCallCount.Add(1)
 		pingCh <- struct{}{}
 		return nil, errors.New("ping failed")
 	}
 
 	sut := healthCheck{
-		config: cfg,
-		client: mc,
+		config:        cfg,
+		client:        mc,
+		retryInterval: 10 * time.Millisecond,
 	}
 
-	// Act
+	panicked := make(chan bool, 1)
 	sut.wg.Add(1)
 	go func() {
 		defer func() {
-			if r := recover(); r == nil {
-				t.Error("test should be panic!")
-			}
+			panicked <- recover() != nil
 		}()
 
 		sut.run(context.Background())
 	}()
 
-	// Assert
 	expectedPings := 5
-	timeout := time.After(10 * time.Second)
-
+	timeout := time.After(5 * time.Second)
 	for i := 0; i < expectedPings; i++ {
 		select {
 		case <-pingCh:
@@ -170,14 +138,60 @@ func TestHealthCheck_PanicFailure(t *testing.T) {
 		}
 	}
 
-	if mc.PingCallCount < expectedPings {
-		t.Fatalf("Ping should have been called at least %d times, but it was called %d times", expectedPings, mc.PingCallCount)
+	sut.wg.Wait()
+	if !<-panicked {
+		t.Fatal("expected health check to panic after max retries")
+	}
+	if int(mc.PingCallCount.Load()) < expectedPings {
+		t.Fatalf("Ping called %d times, want >= %d", mc.PingCallCount.Load(), expectedPings)
 	}
 }
 
+func TestHealthCheck_CanceledDuringRetryAndConcurrentStartStop(t *testing.T) {
+	cfg := &config.HealthCheck{Interval: 10 * time.Millisecond}
+	firstPing := make(chan struct{}, 1)
+	mc := &mockClient{
+		PingFunc: func() (*models.PingResult, error) {
+			select {
+			case firstPing <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("fail")
+		},
+	}
+
+	sut := NewHealthCheck(cfg, mc).(*healthCheck)
+	sut.retryInterval = time.Second
+	sut.Start()
+
+	select {
+	case <-firstPing:
+	case <-time.After(time.Second):
+		sut.Stop()
+		t.Fatal("timed out waiting for first ping")
+	}
+
+	// Stop cancels ctx while performHealthCheck is waiting on retryInterval.
+	sut.Stop()
+
+	// Concurrent Start/Stop race check.
+	hc2 := NewHealthCheck(&config.HealthCheck{Interval: 5 * time.Millisecond}, &mockClient{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); hc2.Start() }()
+	go func() { defer wg.Done(); hc2.Stop() }()
+	wg.Wait()
+	hc2.Stop()
+}
+
 type mockClient struct {
-	PingFunc      func() (*models.PingResult, error)
-	PingCallCount int
+	PingFunc             func() (*models.PingResult, error)
+	GetNumVBucketsFunc   func() int
+	GetFailOverLogsFunc  func(vbID uint16) ([]gocbcore.FailoverEntry, error)
+	GetMetaAgentFunc     func() *gocbcore.Agent
+	GetAgentFunc         func() *gocbcore.Agent
+	GetDcpConfigSnapFunc func() (*gocbcore.ConfigSnapshot, error)
+	PingCallCount        atomic.Int32
 }
 
 var _ Client = (*mockClient)(nil)
@@ -187,16 +201,22 @@ func (m *mockClient) Ping() (*models.PingResult, error) {
 		return m.PingFunc()
 	}
 
-	m.PingCallCount++
+	m.PingCallCount.Add(1)
 	return &models.PingResult{}, nil
 }
 
 func (m *mockClient) GetAgent() *gocbcore.Agent {
-	panic("implement me")
+	if m.GetAgentFunc != nil {
+		return m.GetAgentFunc()
+	}
+	return nil
 }
 
 func (m *mockClient) GetMetaAgent() *gocbcore.Agent {
-	panic("implement me")
+	if m.GetMetaAgentFunc != nil {
+		return m.GetMetaAgentFunc()
+	}
+	return nil
 }
 
 func (m *mockClient) Connect() error {
@@ -220,11 +240,17 @@ func (m *mockClient) GetVBucketSeqNos(awareCollection bool) (*wrapper.Concurrent
 }
 
 func (m *mockClient) GetNumVBuckets() int {
-	panic("implement me")
+	if m.GetNumVBucketsFunc != nil {
+		return m.GetNumVBucketsFunc()
+	}
+	return 1
 }
 
 func (m *mockClient) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) {
-	panic("implement me")
+	if m.GetFailOverLogsFunc != nil {
+		return m.GetFailOverLogsFunc(vbID)
+	}
+	return nil, nil
 }
 
 func (m *mockClient) OpenStream(vbID uint16, collectionIDs map[uint32]string, offset *models.Offset, observer Observer) error {
@@ -244,7 +270,10 @@ func (m *mockClient) GetAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) 
 }
 
 func (m *mockClient) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
-	panic("implement me")
+	if m.GetDcpConfigSnapFunc != nil {
+		return m.GetDcpConfigSnapFunc()
+	}
+	return nil, nil
 }
 
 func (m *mockClient) GetAgentQueues() []*models.AgentQueue {

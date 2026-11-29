@@ -3,22 +3,17 @@ package stream
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/Trendyol/go-dcp/stream/offset"
-	"github.com/couchbase/gocbcore/v10"
-
-	"github.com/Trendyol/go-dcp/wrapper"
-
 	"github.com/Trendyol/go-dcp/config"
-
-	"github.com/Trendyol/go-dcp/metadata"
-
 	"github.com/Trendyol/go-dcp/couchbase"
-
-	"github.com/Trendyol/go-dcp/models"
-
 	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/metadata"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/stream/offset"
+	"github.com/Trendyol/go-dcp/wrapper"
+	"github.com/couchbase/gocbcore/v10"
 )
 
 const (
@@ -47,23 +42,26 @@ type checkpoint struct {
 	config                *config.Dcp
 	saveLock              *sync.Mutex
 	loadLock              *sync.Mutex
-	metric                *CheckpointMetric
 	offsetLatestSeqNoInit *offset.OffsetLatestSeqNoInit
+	stopCh                chan struct{}
 	bucketUUID            string
 	vbIds                 []uint16
-	running               bool
+	scheduleMu            sync.Mutex
+	wg                    sync.WaitGroup
+	offsetWrite           atomic.Int64
+	offsetWriteLatency    atomic.Int64
 }
 
 func (s *checkpoint) Save() {
+	s.saveLock.Lock()
+	defer s.saveLock.Unlock()
+
 	offsets, dirtyOffsets, anyDirtyOffset := s.stream.GetOffsets()
 
 	if !anyDirtyOffset {
 		logger.Log.Trace("no need to save checkpoint")
 		return
 	}
-
-	s.saveLock.Lock()
-	defer s.saveLock.Unlock()
 
 	checkpointDump := map[uint16]*models.CheckpointDocument{}
 
@@ -96,13 +94,13 @@ func (s *checkpoint) Save() {
 		return true
 	})
 
-	s.metric.OffsetWrite = dirtyOffsetCount
+	s.offsetWrite.Store(int64(dirtyOffsetCount))
 
 	start := time.Now()
 
 	err := s.metadata.Save(checkpointDump, dirtyOffsetsDump, s.bucketUUID)
 
-	s.metric.OffsetWriteLatency = time.Since(start).Milliseconds()
+	s.offsetWriteLatency.Store(time.Since(start).Milliseconds())
 
 	if err == nil {
 		logger.Log.Trace("saved checkpoint")
@@ -141,6 +139,8 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 		logger.Log.Debug("no checkpoint found, auto reset checkpoint", "autoReset", s.config.Checkpoint.AutoReset)
 	}
 
+	var loadErr error
+
 	dump.Range(func(vbID uint16, doc *models.CheckpointDocument) bool {
 		currentSeqNo, _ := seqNoMap.Load(vbID)
 		isEmptyCheckpoint := doc.Checkpoint.VbUUID == 0 && doc.Checkpoint.SeqNo == 0
@@ -162,7 +162,8 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 			failOverLogs, err := s.client.GetFailOverLogs(vbID)
 			if err != nil {
 				logger.Log.Error("error while get failOver logs when initialize latest", "error", err)
-				panic(err)
+				loadErr = err
+				return false
 			}
 
 			latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
@@ -189,7 +190,8 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 				"latestSeqNo", currentSeqNo,
 				"error", err,
 			)
-			panic(err)
+			loadErr = err
+			return false
 		}
 
 		latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
@@ -207,6 +209,10 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 		return true
 	})
 
+	if loadErr != nil {
+		panic(loadErr)
+	}
+
 	return offsets, dirtyOffsets, anyDirtyOffset
 }
 
@@ -220,11 +226,28 @@ func (s *checkpoint) StartSchedule() {
 		return
 	}
 
+	s.scheduleMu.Lock()
+	if s.stopCh != nil {
+		s.scheduleMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	s.stopCh = stopCh
+	s.wg.Add(1)
+	s.scheduleMu.Unlock()
+
 	go func() {
-		s.running = true
-		for s.running {
-			time.Sleep(s.config.Checkpoint.Interval)
-			s.Save()
+		defer s.wg.Done()
+		ticker := time.NewTicker(s.config.Checkpoint.Interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				s.Save()
+			}
 		}
 	}()
 
@@ -236,13 +259,24 @@ func (s *checkpoint) StopSchedule() {
 		return
 	}
 
-	s.running = false
+	s.scheduleMu.Lock()
+	stopCh := s.stopCh
+	s.stopCh = nil
+	s.scheduleMu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+		s.wg.Wait()
+	}
 
 	logger.Log.Debug("stopped checkpoint schedule")
 }
 
 func (s *checkpoint) GetMetric() *CheckpointMetric {
-	return s.metric
+	return &CheckpointMetric{
+		OffsetWrite:        int(s.offsetWrite.Load()),
+		OffsetWriteLatency: s.offsetWriteLatency.Load(),
+	}
 }
 
 func getBucketUUID(client couchbase.Client) string {
@@ -250,6 +284,9 @@ func getBucketUUID(client couchbase.Client) string {
 	if err != nil {
 		logger.Log.Error("error while get config snapshot", "error", err)
 		panic(err)
+	}
+	if snapshot == nil {
+		return ""
 	}
 
 	return snapshot.BucketUUID()
@@ -272,7 +309,6 @@ func NewCheckpoint(
 		config:                config,
 		saveLock:              &sync.Mutex{},
 		loadLock:              &sync.Mutex{},
-		metric:                &CheckpointMetric{},
 		offsetLatestSeqNoInit: offsetLatestSeqNoInit,
 	}
 }

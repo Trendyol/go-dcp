@@ -1,7 +1,9 @@
 package helpers
 
 import (
+	"errors"
 	"testing"
+	"time"
 )
 
 const key = "test"
@@ -150,4 +152,52 @@ func TestChunkSliceWithSize(t *testing.T) {
 	if len(chunks) != 0 {
 		t.Errorf("ChunkSliceWithSize failed")
 	}
+}
+
+func TestRetry(t *testing.T) {
+	t.Run("succeeds on first attempt", func(t *testing.T) {
+		attempts := 0
+		err := Retry(func() error {
+			attempts++
+			return nil
+		}, 3, time.Millisecond)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("expected 1 attempt, got %d", attempts)
+		}
+	})
+
+	t.Run("succeeds after retries", func(t *testing.T) {
+		attempts := 0
+		err := Retry(func() error {
+			attempts++
+			if attempts < 3 {
+				return errors.New("temporary failure")
+			}
+			return nil
+		}, 4, time.Millisecond)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts)
+		}
+	})
+
+	t.Run("returns last error when attempts exhausted", func(t *testing.T) {
+		wantErr := errors.New("persistent failure")
+		attempts := 0
+		err := Retry(func() error {
+			attempts++
+			return wantErr
+		}, 3, time.Millisecond)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts)
+		}
+	})
 }

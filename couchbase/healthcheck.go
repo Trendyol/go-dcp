@@ -15,34 +15,48 @@ type HealthCheck interface {
 }
 
 type healthCheck struct {
-	config     *config.HealthCheck
-	client     Client
-	cancelFunc context.CancelFunc
-	wg         sync.WaitGroup
-	startOnce  sync.Once
-	stopOnce   sync.Once
+	config        *config.HealthCheck
+	client        Client
+	cancelFunc    context.CancelFunc
+	retryInterval time.Duration
+	mu            sync.Mutex
+	wg            sync.WaitGroup
+	startOnce     sync.Once
+	stopOnce      sync.Once
+	stopped       bool
 }
 
 func NewHealthCheck(config *config.HealthCheck, client Client) HealthCheck {
 	return &healthCheck{
-		config: config,
-		client: client,
+		config:        config,
+		client:        client,
+		retryInterval: time.Second,
 	}
 }
 
 func (h *healthCheck) Start() {
 	h.startOnce.Do(func() {
+		h.mu.Lock()
+		if h.stopped {
+			h.mu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		h.cancelFunc = cancel
 		h.wg.Add(1)
+		h.mu.Unlock()
 		go h.run(ctx)
 	})
 }
 
 func (h *healthCheck) Stop() {
 	h.stopOnce.Do(func() {
-		if h.cancelFunc != nil {
-			h.cancelFunc()
+		h.mu.Lock()
+		h.stopped = true
+		cancel := h.cancelFunc
+		h.mu.Unlock()
+		if cancel != nil {
+			cancel()
 		}
 		h.wg.Wait()
 	})
@@ -67,7 +81,10 @@ func (h *healthCheck) run(ctx context.Context) {
 
 func (h *healthCheck) performHealthCheck(ctx context.Context) {
 	const maxRetries = 5
-	retryInterval := time.Second
+	retryInterval := h.retryInterval
+	if retryInterval <= 0 {
+		retryInterval = time.Second
+	}
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		_, err := h.client.Ping()

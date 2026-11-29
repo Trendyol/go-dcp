@@ -22,12 +22,41 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version: '1.24'
 
       - name: Unit Test
-        run: go test -v ./...
+        run: go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
         env:
           INPUT_PUBLISH: false
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate Coverage Report
+        run: |
+          go tool cover -func=coverage.out | tee coverage.txt
+          go tool cover -html=coverage.out -o coverage.html
+          {
+            echo "## Unit Test Coverage Report"
+            echo ""
+            echo "**Total Coverage:** \`$(tail -n 1 coverage.txt | awk '{print $NF}')\`"
+            echo ""
+            echo "<details>"
+            echo "<summary>Function Coverage Details</summary>"
+            echo ""
+            echo '```'
+            cat coverage.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Coverage Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage.out
+            coverage.txt
+            coverage.html
+          if-no-files-found: ignore

@@ -1,12 +1,15 @@
 package metric
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 type Registerer struct {
 	wrap prometheus.Registerer
 	cs   map[prometheus.Collector]struct{}
+	mu   sync.Mutex
 }
 
 func WrapWithRegisterer(reg prometheus.Registerer) *Registerer {
@@ -17,6 +20,9 @@ func WrapWithRegisterer(reg prometheus.Registerer) *Registerer {
 }
 
 func (u *Registerer) Register(c prometheus.Collector) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
 	if u.wrap == nil {
 		return nil
 	}
@@ -29,18 +35,28 @@ func (u *Registerer) Register(c prometheus.Collector) error {
 	return nil
 }
 
-func (u *Registerer) Unregister(c prometheus.Collector) bool {
-	if u.wrap != nil && u.wrap.Unregister(c) {
+func (u *Registerer) unregisterLocked(c prometheus.Collector) bool {
+	if u.wrap != nil {
+		unregistered := u.wrap.Unregister(c)
 		delete(u.cs, c)
-		return true
+		return unregistered
 	}
 	return false
 }
 
+func (u *Registerer) Unregister(c prometheus.Collector) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.unregisterLocked(c)
+}
+
 func (u *Registerer) UnregisterAll() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
 	success := true
 	for c := range u.cs {
-		if !u.Unregister(c) {
+		if !u.unregisterLocked(c) {
 			success = false
 		}
 	}

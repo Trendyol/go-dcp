@@ -1,15 +1,21 @@
 package stream
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/Trendyol/go-dcp/wrapper"
+	"github.com/asaskevich/EventBus"
 	"github.com/couchbase/gocbcore/v10"
 )
 
@@ -251,4 +257,322 @@ func TestStream_MetricDuringLifecycleReplacement(t *testing.T) {
 		s.lifecycle = newStreamLifecycle()
 	}
 	wg.Wait()
+}
+
+type fullStreamMockClient struct {
+	couchbase.Client
+	mu          sync.Mutex
+	numVBuckets int
+	openErr     error
+	openCalls   atomic.Int32
+	closeErr    error
+	closeCalls  atomic.Int32
+	observers   map[uint16]couchbase.Observer
+	seqNos      *wrapper.ConcurrentSwissMap[uint16, uint64]
+	onOpen      func(vbID uint16, obs couchbase.Observer) error
+}
+
+func (c *fullStreamMockClient) GetNumVBuckets() int { return c.numVBuckets }
+
+func (c *fullStreamMockClient) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
+	return nil, nil
+}
+
+func (c *fullStreamMockClient) GetVBucketSeqNos(bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	return c.seqNos, nil
+}
+
+func (c *fullStreamMockClient) OpenStream(
+	vbID uint16, _ map[uint32]string, _ *models.Offset, obs couchbase.Observer,
+) error {
+	c.openCalls.Add(1)
+	c.mu.Lock()
+	if c.observers == nil {
+		c.observers = map[uint16]couchbase.Observer{}
+	}
+	c.observers[vbID] = obs
+	onOpen := c.onOpen
+	openErr := c.openErr
+	c.mu.Unlock()
+	if onOpen != nil {
+		return onOpen(vbID, obs)
+	}
+	return openErr
+}
+
+func (c *fullStreamMockClient) CloseStream(vbID uint16) error {
+	c.closeCalls.Add(1)
+	c.mu.Lock()
+	obs := c.observers[vbID]
+	err := c.closeErr
+	c.mu.Unlock()
+	if obs != nil {
+		obs.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+	}
+	return err
+}
+
+type recordingConsumer struct {
+	mu      sync.Mutex
+	events  []interface{}
+	tracked map[uint16]uint64
+	ack     bool
+}
+
+func (r *recordingConsumer) ConsumeEvent(ctx *models.ListenerContext) {
+	r.mu.Lock()
+	r.events = append(r.events, ctx.Event)
+	ack := r.ack
+	r.mu.Unlock()
+	if ack {
+		ctx.Ack()
+	}
+}
+
+func (r *recordingConsumer) TrackOffset(vbID uint16, off *models.Offset) {
+	r.mu.Lock()
+	if r.tracked == nil {
+		r.tracked = map[uint16]uint64{}
+	}
+	r.tracked[vbID] = off.SeqNo
+	r.mu.Unlock()
+}
+
+func newFullTestStream(ver *couchbase.Version, bucketInfo *couchbase.BucketInfo) (*stream, *fullStreamMockClient, *recordingConsumer) {
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{Type: config.MetadataTypeNoop},
+		Checkpoint: config.Checkpoint{
+			Type:      "manual",
+			AutoReset: "earliest",
+		},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+	}
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+	cfg.Dcp.Group.Membership.RebalanceDelay = 15 * time.Millisecond
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqNos.Store(0, 10)
+	seqNos.Store(1, 10)
+
+	mc := &fullStreamMockClient{numVBuckets: 2, seqNos: seqNos}
+	consumer := &recordingConsumer{ack: true}
+	vbd := NewVBucketDiscovery(mc, cfg, 2, EventBus.New())
+	meta := metadata.NewNoopMetadata(cfg, 2)
+
+	st := NewStream(
+		mc, meta, cfg, ver, bucketInfo, vbd, consumer,
+		map[uint32]string{}, make(chan struct{}), models.DefaultEventHandler, tracing.NewTracerComponent(),
+	).(*stream)
+	return st, mc, consumer
+}
+
+func feedControlEvents(st *stream) {
+	mkOff := func(seq uint64) *models.Offset {
+		return &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, SeqNo: seq}
+	}
+	st.listen(models.ListenerArgs{Event: models.DcpSeqNoAdvanced{
+		DcpSeqNoAdvanced: &gocbcore.DcpSeqNoAdvanced{VbID: 0}, Offset: mkOff(8),
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{VbID: 0}, Offset: mkOff(9),
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpCollectionDeletion{
+		DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{VbID: 0}, Offset: mkOff(10),
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpCollectionFlush{
+		DcpCollectionFlush: &gocbcore.DcpCollectionFlush{VbID: 0}, Offset: mkOff(11),
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{VbID: 0}, Offset: mkOff(12),
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpScopeDeletion{
+		DcpScopeDeletion: &gocbcore.DcpScopeDeletion{VbID: 0}, Offset: mkOff(13),
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpCollectionModification{
+		DcpCollectionModification: &gocbcore.DcpCollectionModification{VbID: 0}, Offset: mkOff(14),
+	}})
+	st.listen(models.ListenerArgs{Event: "unknown-event"})
+}
+
+func TestStream_OpenListenSaveAndClose(t *testing.T) {
+	st, mc, consumer := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{BucketType: "ephemeral"})
+	st.config.RollbackMitigation.Disabled = false
+
+	st.Open()
+	if !st.IsOpen() || !st.config.RollbackMitigation.Disabled {
+		t.Fatal("expected stream to be open and rollback mitigation disabled for ephemeral bucket")
+	}
+	if st.GetObservers().Count() != 2 || st.GetCheckpointMetric() == nil {
+		t.Fatal("unexpected observers or checkpoint metric")
+	}
+
+	off := &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 20},
+		VbUUID:         1,
+		SeqNo:          5,
+	}
+	now := time.Now()
+
+	st.listen(models.ListenerArgs{Event: models.DcpMutation{
+		DcpMutation: &gocbcore.DcpMutation{VbID: 0, Key: []byte(helpers.Prefix + "meta")},
+		Offset:      &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, SeqNo: 2},
+		EventTime:   now,
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpMutation{
+		DcpMutation: &gocbcore.DcpMutation{VbID: 0, Key: []byte("doc-1")},
+		Offset:      off,
+		EventTime:   now,
+	}})
+	st.setOffset(0, &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, SeqNo: 1}, true)
+	st.setOffset(99, off, true)
+
+	st.listen(models.ListenerArgs{Event: models.DcpDeletion{
+		DcpDeletion: &gocbcore.DcpDeletion{VbID: 0, Key: []byte("doc-2")},
+		Offset:      &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, SeqNo: 6},
+		EventTime:   now,
+	}})
+	st.listen(models.ListenerArgs{Event: models.DcpExpiration{
+		DcpExpiration: &gocbcore.DcpExpiration{VbID: 0, Key: []byte("doc-3")},
+		Offset:        &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, SeqNo: 7},
+		EventTime:     now,
+	}})
+	feedControlEvents(st)
+
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, SeqNo: 14})
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 99, SeqNo: 14})
+
+	_, _, anyDirty := st.GetOffsets()
+	if !anyDirty {
+		t.Fatal("expected anyDirty to be true after Ack")
+	}
+	st.Save()
+	_, _, anyDirty = st.GetOffsets()
+	if anyDirty || len(consumer.events) != 3 {
+		t.Fatalf("unexpected post-save state: anyDirty=%v events=%d", anyDirty, len(consumer.events))
+	}
+
+	mc.closeErr = errors.New("close err")
+	st.Close(true)
+	if st.IsOpen() {
+		t.Fatal("expected stream closed")
+	}
+}
+
+func TestStream_LegacyVersionCloseAndFullRebalance(t *testing.T) {
+	// Version < 5.5.0 enables streamEndNotSupportedData sequential close path.
+	st, mc, _ := newFullTestStream(&couchbase.Version{Major: 5, Minor: 0}, &couchbase.BucketInfo{})
+	st.Open()
+	mc.closeErr = errors.New("legacy close err")
+
+	// Trigger rebalance and reset pending timer before it fires.
+	st.config.Dcp.Group.Membership.RebalanceDelay = 40 * time.Millisecond
+	st.Rebalance()
+	st.Rebalance() // stops and resets pending rebalanceTimer
+
+	// Wait for rebalance to complete and reopen stream.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, _ := st.GetMetric()
+		if m.Rebalance >= 1 && st.IsOpen() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	m, _ := st.GetMetric()
+	if m.Rebalance < 1 || !st.IsOpen() {
+		t.Fatalf("rebalance did not finish: metric=%+v open=%v", m, st.IsOpen())
+	}
+
+	// Dynamic membership rebalance path (0 delay).
+	st.config.Dcp.Group.Membership.Type = membership.DynamicMembershipType
+	st.Rebalance()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, _ = st.GetMetric()
+		if m.Rebalance >= 2 && st.IsOpen() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if m.Rebalance < 2 {
+		t.Fatalf("dynamic rebalance did not finish: %+v", m)
+	}
+
+	st.Close(true)
+}
+
+func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
+	st, mc, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.reopenRetryDelay = time.Millisecond
+	st.Open()
+	defer st.Close(true)
+
+	// Missing vbID returns error from openStream.
+	if err := st.openStream(999); err == nil {
+		t.Fatal("expected error opening missing vbID")
+	}
+
+	// Succeeds on 2nd attempt.
+	var attempts atomic.Int32
+	mc.onOpen = func(uint16, couchbase.Observer) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("transient")
+		}
+		return nil
+	}
+	st.reopenStream(0)
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 reopen attempts, got %d", attempts.Load())
+	}
+
+	// Exhausting all 5 retries panics.
+	mc.onOpen = func(uint16, couchbase.Observer) error {
+		return errors.New("permanent")
+	}
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic after 5 failed reopen attempts")
+		}
+	}()
+	st.reopenStream(0)
+}
+
+func TestStream_ConcurrentOperations(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.Open()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range uint64(30) {
+			st.listen(models.ListenerArgs{Event: models.DcpMutation{
+				DcpMutation: &gocbcore.DcpMutation{VbID: 0, Key: []byte("k")},
+				Offset:      &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, SeqNo: i + 1},
+				EventTime:   time.Now(),
+			}})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range uint64(30) {
+			st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, SeqNo: gocbcore.SeqNo(i)})
+			_, _, _ = st.GetOffsets()
+			_ = st.GetObservers()
+			_, _ = st.GetMetric()
+			_ = st.IsOpen()
+			_ = st.GetCheckpointMetric()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			st.Save()
+			st.UnmarkDirtyOffsets()
+		}
+	}()
+	wg.Wait()
+	st.Close(true)
 }

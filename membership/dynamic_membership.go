@@ -1,6 +1,8 @@
 package membership
 
 import (
+	"sync"
+
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/asaskevich/EventBus"
@@ -8,16 +10,27 @@ import (
 
 type dynamicMembership struct {
 	info     *Model
-	infoChan chan *Model
+	infoChan chan struct{}
 	bus      EventBus.Bus
+	mu       sync.RWMutex
+	once     sync.Once
 }
 
 func (d *dynamicMembership) GetInfo() *Model {
-	if d.info != nil {
-		return d.info
+	d.mu.RLock()
+	info := d.info
+	d.mu.RUnlock()
+	if info != nil {
+		return info
 	}
+
 	logger.Log.Info("dynamic membership waiting first request")
-	return <-d.infoChan
+	<-d.infoChan
+
+	d.mu.RLock()
+	info = d.info
+	d.mu.RUnlock()
+	return info
 }
 
 func (d *dynamicMembership) Close() {
@@ -28,18 +41,17 @@ func (d *dynamicMembership) Close() {
 }
 
 func (d *dynamicMembership) membershipChangedListener(m *Model) {
-	shouldSendMessage := d.info == nil
+	d.mu.Lock()
 	d.info = m
-	if shouldSendMessage {
-		go func() {
-			d.infoChan <- m
-		}()
-	}
+	d.mu.Unlock()
+	d.once.Do(func() {
+		close(d.infoChan)
+	})
 }
 
 func NewDynamicMembership(bus EventBus.Bus) Membership {
 	dm := &dynamicMembership{
-		infoChan: make(chan *Model),
+		infoChan: make(chan struct{}),
 		bus:      bus,
 	}
 

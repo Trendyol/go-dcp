@@ -38,7 +38,9 @@ jobs:
         run: go build -v ./...
 
       - name: Test
-        run: go test -v ./...
+        run: |
+          go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
+          go tool cover -func=coverage.out
 
   security-gates:
     uses: Trendyol/security-actions/.github/workflows/security-gates.yml@master

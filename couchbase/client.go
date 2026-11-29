@@ -241,7 +241,7 @@ func (s *client) connect(bucketName string,
 }
 
 func resolveHostsAsHTTP(hosts []string) []string {
-	var httpHosts []string
+	httpHosts := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		parsedConnStr, err := connstr.Parse(host)
 		if err != nil {
@@ -357,7 +357,7 @@ func (s *client) Close() {
 		_ = s.metaAgent.Close()
 	}
 
-	if s.metaAgent != s.agent {
+	if s.agent != nil && s.metaAgent != s.agent {
 		_ = s.agent.Close()
 	}
 
@@ -476,7 +476,9 @@ func (s *client) GetAgentQueues() []*models.AgentQueue {
 }
 
 func (s *client) DcpClose() {
-	_ = s.dcpAgent.Close()
+	if s.dcpAgent != nil {
+		_ = s.dcpAgent.Close()
+	}
 	logger.Log.Info("dcp connection closed", "hosts", s.config.Hosts)
 }
 

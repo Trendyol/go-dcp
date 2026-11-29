@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -21,7 +22,8 @@ type lilCbMembership struct {
 	client              Client
 	bus                 EventBus.Bus
 	membershipConfig    *config.CouchbaseMembership
-	infoChan            chan *membership.Model
+	infoChan            chan struct{}
+	stopCh              chan struct{}
 	config              *config.Dcp
 	info                *membership.Model
 	scopeName           string
@@ -29,20 +31,30 @@ type lilCbMembership struct {
 	lastActiveInstances []Instance
 	instanceAll         []byte
 	id                  []byte
-	heartbeatRunning    bool
-	monitorRunning      bool
+	infoMu              sync.RWMutex
+	wg                  sync.WaitGroup
+	infoOnce            sync.Once
+	stopOnce            sync.Once
 }
 
 const (
 	_heartbeatPath = "heartbeatTime"
 )
 
+func (h *lilCbMembership) getInfo() *membership.Model {
+	h.infoMu.RLock()
+	info := h.info
+	h.infoMu.RUnlock()
+	return info
+}
+
 func (h *lilCbMembership) GetInfo() *membership.Model {
-	if h.info != nil {
-		return h.info
+	if info := h.getInfo(); info != nil {
+		return info
 	}
 
-	return <-h.infoChan
+	<-h.infoChan
+	return h.getInfo()
 }
 
 func (h *lilCbMembership) register() {
@@ -69,7 +81,7 @@ func (h *lilCbMembership) createIndex(ctx context.Context, clusterJoinTime int64
 	}
 	payload, _ := sonic.Marshal(instance)
 
-	return CreatePath(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, h.id, payload, memd.SubdocDocFlagMkDoc)
+	return createPathFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, h.id, payload, memd.SubdocDocFlagMkDoc) //nolint:lll
 }
 
 func (h *lilCbMembership) Close() {
@@ -78,27 +90,35 @@ func (h *lilCbMembership) Close() {
 		logger.Log.Error("error while unsubscribe", "error", err)
 	}
 
-	h.monitorRunning = false
-	h.heartbeatRunning = false
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+	})
+	h.wg.Wait()
 }
 
 func (h *lilCbMembership) membershipChangedListener(model *membership.Model) {
-	shouldSendMessage := h.info == nil
+	h.infoMu.Lock()
 	h.info = model
-	if shouldSendMessage {
-		go func() {
-			h.infoChan <- model
-		}()
-	}
+	h.infoMu.Unlock()
+	h.infoOnce.Do(func() {
+		close(h.infoChan)
+	})
 }
 
 func (h *lilCbMembership) startHeartbeat() {
-	h.heartbeatRunning = true
-
+	h.wg.Add(1)
 	go func() {
-		for h.heartbeatRunning {
-			time.Sleep(h.membershipConfig.HeartbeatInterval)
-			h.heartbeat()
+		defer h.wg.Done()
+		ticker := time.NewTicker(h.membershipConfig.HeartbeatInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-h.stopCh:
+				return
+			case <-ticker.C:
+				h.heartbeat()
+			}
 		}
 	}()
 }
@@ -111,9 +131,12 @@ func (h *lilCbMembership) heartbeat() {
 
 	payload, _ := sonic.Marshal(now)
 
-	heartbeatPath := append(append(h.id, '.'), []byte(_heartbeatPath)...)
+	heartbeatPath := make([]byte, 0, len(h.id)+1+len(_heartbeatPath))
+	heartbeatPath = append(heartbeatPath, h.id...)
+	heartbeatPath = append(heartbeatPath, '.')
+	heartbeatPath = append(heartbeatPath, _heartbeatPath...)
 
-	err := CreatePath(
+	err := createPathFn(
 		ctx, h.client.GetMetaAgent(),
 		h.scopeName, h.collectionName, h.instanceAll, heartbeatPath, payload, memd.SubdocDocFlagMkDoc,
 	)
@@ -124,15 +147,28 @@ func (h *lilCbMembership) heartbeat() {
 }
 
 func (h *lilCbMembership) startMonitor() {
-	h.monitorRunning = true
-
+	h.wg.Add(1)
 	go func() {
+		defer h.wg.Done()
 		logger.Log.Info("lil couchbase membership will start", "delay", h.config.Dcp.Group.Membership.RebalanceDelay)
-		time.Sleep(h.config.Dcp.Group.Membership.RebalanceDelay)
+		delayTimer := time.NewTimer(h.config.Dcp.Group.Membership.RebalanceDelay)
+		select {
+		case <-h.stopCh:
+			delayTimer.Stop()
+			return
+		case <-delayTimer.C:
+		}
 
-		for h.monitorRunning {
+		ticker := time.NewTicker(h.membershipConfig.MonitorInterval)
+		defer ticker.Stop()
+
+		for {
 			h.monitor()
-			time.Sleep(h.membershipConfig.MonitorInterval)
+			select {
+			case <-h.stopCh:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 }
@@ -142,7 +178,7 @@ func (h *lilCbMembership) monitor() {
 	ctx, cancel := context.WithTimeout(context.Background(), h.membershipConfig.Timeout)
 	defer cancel()
 
-	data, err := Get(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll)
+	data, err := getDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll)
 	if err != nil {
 		logger.Log.Error("error while monitor try to get index", "error", err)
 		return
@@ -212,7 +248,7 @@ func (h *lilCbMembership) updateIndex(ctx context.Context, instances []Instance,
 
 	payload, _ := sonic.Marshal(all)
 
-	err := UpdateDocument(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, payload, 0, &cas)
+	err := updateDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, payload, 0, &cas)
 	if err != nil {
 		return err
 	}
@@ -239,7 +275,7 @@ func (h *lilCbMembership) rebalance(instances []Instance) {
 			TotalMembers: len(instances),
 		}
 
-		if newInfo.IsChanged(h.info) {
+		if newInfo.IsChanged(h.getInfo()) {
 			logger.Log.Debug("new info arrived for member", "memberNumber", newInfo.MemberNumber, "totalMembers", newInfo.TotalMembers)
 
 			h.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
@@ -278,7 +314,8 @@ func NewLilCBMembership(config *config.Dcp, client Client, bus EventBus.Bus) mem
 	couchbaseMetadataConfig := config.GetCouchbaseMetadata()
 
 	lcbm := &lilCbMembership{
-		infoChan:         make(chan *membership.Model),
+		infoChan:         make(chan struct{}),
+		stopCh:           make(chan struct{}),
 		client:           client,
 		id:               []byte(uuid.New().String()),
 		instanceAll:      []byte(helpers.Prefix + config.Dcp.Group.Name + ":" + _type + ":lil"),

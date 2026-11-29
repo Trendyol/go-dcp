@@ -37,8 +37,20 @@ func convertSizeUnitToByte(str string) (int, error) {
 		return 0, fmt.Errorf("invalid input: %s", str)
 	}
 
-	// Extract the numeric part of the input
+	// Determine the unit (B, KB, MB, GB)
+	unit := str[len(str)-2:]
 	sizeStr := str[:len(str)-2]
+
+	upperUnit := strings.ToUpper(unit)
+	if upperUnit != "KB" && upperUnit != "MB" && upperUnit != "GB" && strings.HasSuffix(upperUnit, "B") {
+		prev := unit[0]
+		if (prev >= '0' && prev <= '9') || prev == ' ' {
+			unit = "B"
+			sizeStr = str[:len(str)-1]
+		}
+	}
+
+	// Extract the numeric part of the input
 	sizeStr = strings.TrimSpace(sizeStr)
 	sizeStr = strings.ReplaceAll(sizeStr, ",", ".")
 
@@ -47,8 +59,6 @@ func convertSizeUnitToByte(str string) (int, error) {
 		return 0, fmt.Errorf("cannot extract numeric part for the input %s, err = %w", str, err)
 	}
 
-	// Determine the unit (B, KB, MB, GB)
-	unit := str[len(str)-2:]
 	switch strings.ToUpper(unit) {
 	case "B":
 		return int(size), nil

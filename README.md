@@ -165,7 +165,7 @@ The client exposes an HTTP API (enabled by default on `:8080`) with operational 
 
 | Endpoint                | Description                                                                                                                | Debug Mode | Condition / Body                                             |
 |-------------------------|----------------------------------------------------------------------------------------------------------------------------|:----------:|--------------------------------------------------------------|
-| `GET /status`           | Pings Couchbase; returns `200 OK` (`OK`) when healthy or `503 Service Unavailable` (`unhealthy`) when ping fails.          |            | Registered when `healthCheck.disabled` is `false`            |
+| `GET /status`           | Pings Couchbase and (in infinite mode, when open) verifies active DCP streams match assigned vBuckets; returns `200 OK` (`OK`) when healthy or `503 Service Unavailable` when ping fails or streams are inactive. |            | Registered when `healthCheck.disabled` is `false`            |
 | `GET /rebalance`        | Triggers a vBucket rebalance operation on the active stream.                                                               |            |                                                              |
 | `GET /states/offset`    | Returns the current in-memory offsets for each assigned vBucket.                                                           |     x      |                                                              |
 | `GET /states/followers` | Returns the list of follower clients when leader-election service discovery (`kubernetesHa`) is enabled.                   |     x      |                                                              |

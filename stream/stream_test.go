@@ -790,3 +790,57 @@ func TestStream_ConcurrentOperations(t *testing.T) {
 	wg.Wait()
 	st.Close(true)
 }
+
+func TestStream_ActiveStreamStatus_NeverTornAcrossRebalance(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.config.Dcp.Group.Membership.Type = "dynamic"
+
+	if open, active, expected := st.ActiveStreamStatus(); open || active != 0 || expected != 0 {
+		t.Fatalf("before Open: got (%v, %d, %d), want (false, 0, 0)", open, active, expected)
+	}
+
+	st.Open()
+	if open, active, expected := st.ActiveStreamStatus(); !open || active != 2 || expected != 2 {
+		t.Fatalf("after Open: got (%v, %d, %d), want (true, 2, 2)", open, active, expected)
+	}
+
+	stopPoll := make(chan struct{})
+	errCh := make(chan string, 1)
+	var pollWg sync.WaitGroup
+	pollWg.Add(1)
+	go func() {
+		defer pollWg.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				if open, active, expected := st.ActiveStreamStatus(); open && active < expected {
+					select {
+					case errCh <- "observed torn ActiveStreamStatus during rebalance":
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+
+	for range 5 {
+		st.Rebalance()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	close(stopPoll)
+	pollWg.Wait()
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
+	}
+
+	st.Close(true)
+	if open, active, expected := st.ActiveStreamStatus(); open || active != 0 || expected != 0 {
+		t.Fatalf("after Close: got (%v, %d, %d), want (false, 0, 0)", open, active, expected)
+	}
+}

@@ -101,21 +101,49 @@ func (s *api) UnregisterMetricCollectors() {
 	s.registerer.UnregisterAll()
 }
 
+type streamStatusProvider interface {
+	ActiveStreamStatus() (open bool, active int32, expected int32)
+}
+
+func (s *api) activeStreamStatus() (bool, int32, int32) {
+	if s.stream == nil {
+		return false, 0, 0
+	}
+	if provider, ok := s.stream.(streamStatusProvider); ok {
+		return provider.ActiveStreamStatus()
+	}
+	if !s.stream.IsOpen() {
+		return false, 0, 0
+	}
+	offsets, _, _ := s.stream.GetOffsets()
+	if offsets == nil {
+		return false, 0, 0
+	}
+	expected := int32(offsets.Count())
+	_, active := s.stream.GetMetric()
+	if !s.stream.IsOpen() {
+		return false, 0, 0
+	}
+	return true, active, expected
+}
+
 func (s *api) status(c *fiber.Ctx) error {
 	if _, err := s.client.Ping(); err != nil {
 		logger.Log.Warn("status health check failed", "error", err)
 		return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
 	}
 
-	if s.stream.IsOpen() {
-		offsets, _, _ := s.stream.GetOffsets()
-		expected := int32(offsets.Count())
-		if _, activeStreams := s.stream.GetMetric(); activeStreams < expected {
-			return fiber.NewError(
-				fiber.StatusServiceUnavailable,
-				fmt.Sprintf("only %d/%d dcp streams are active", activeStreams, expected),
-			)
-		}
+	// In finite mode, vBucket streams naturally finish one by one as they reach
+	// their endSeqNo, so activeStreams < expected is normal progress, not unhealthy.
+	if s.config != nil && s.config.IsDcpModeFinite() {
+		return c.SendString("OK")
+	}
+
+	if open, activeStreams, expected := s.activeStreamStatus(); open && activeStreams < expected {
+		return fiber.NewError(
+			fiber.StatusServiceUnavailable,
+			fmt.Sprintf("only %d/%d dcp streams are active", activeStreams, expected),
+		)
 	}
 
 	return c.SendString("OK")

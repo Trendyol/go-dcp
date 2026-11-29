@@ -20,8 +20,8 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
 ## Endpoints
 
 1.  **`GET /status`** *(registered when `healthCheck.disabled` is `false` — the default)*
-    *   Pings Couchbase via `client.Ping()`.
-    *   Returns `200 OK` with body `OK` when healthy, or `503 Service Unavailable` with body `unhealthy` if the ping fails. Ideal for Kubernetes liveness/readiness probes.
+    *   Pings Couchbase via `client.Ping()` and, in `infinite` mode while the stream is open, atomically verifies active DCP streams match assigned vBuckets (skipped while closed during rebalances and in `finite` mode where streams finish naturally).
+    *   Returns `200 OK` with body `OK` when healthy, or `503 Service Unavailable` if the ping fails (`unhealthy`) or fewer than the assigned vBucket streams are active. Ideal for Kubernetes liveness/readiness probes.
 
 2.  **`GET /rebalance`**
     *   Triggers `stream.Rebalance()` on the active stream.

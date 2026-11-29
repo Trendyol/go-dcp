@@ -560,6 +560,18 @@ func (s *stream) IsOpen() bool {
 	return open
 }
 
+// ActiveStreamStatus returns an atomic snapshot of stream openness, active DCP
+// stream count, and assigned vBucket count under stateMu so health checks cannot
+// observe a torn or ABA rebalance state.
+func (s *stream) ActiveStreamStatus() (bool, int32, int32) {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if !s.open || s.offsets == nil {
+		return false, 0, 0
+	}
+	return true, s.activeStreams.Load(), int32(s.offsets.Count())
+}
+
 func (s *stream) rebalanceDelay() time.Duration {
 	if s.config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
 		return 0

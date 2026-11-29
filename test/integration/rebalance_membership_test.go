@@ -76,17 +76,9 @@ func TestIntegration_DynamicMembershipScaleOutAndIn_NoDataLoss(t *testing.T) {
 
 	writeDocsWithOptions(t, writer, "_default", "_default", "dyn", 300, 300, `{"wave":2}`, 0)
 	waitForCondition(t, 45*time.Second, "wave 2 consumed across 2 members", func() bool {
-		return len(unionMissing([]*eventTracker{tr1, tr2}, "dyn", 0, 600)) == 0
+		return len(unionMissing([]*eventTracker{tr1, tr2}, "dyn", 0, 600)) == 0 &&
+			len(tr2.snapshotMutationKeys()) > 0
 	})
-
-	// Confirm member 2 actually received events from its assigned vBucket range.
-	if len(tr2.snapshotMutationKeys()) == 0 {
-		dcp2.Close()
-		dcp1.Close()
-		<-done2
-		<-done1
-		t.Fatal("expected member 2 to consume events after scale-out")
-	}
 
 	// Scale back down to 1 member while writing Wave 3 (600..899).
 	dcp2.Close()

@@ -71,24 +71,34 @@ func TestIntegration_CollectionsDeletionsExpirations_NoDataLoss(t *testing.T) {
 	connector, done := startDcpAsync(t, cfg, tr.listener)
 	waitDcpReady(t, connector, 30*time.Second)
 
-	// Write 200 docs to subscribed col-a and 100 docs to unsubscribed col-b.
+	// Phase 1: write 200 docs to subscribed col-a and 100 docs to unsubscribed col-b.
+	// Wait for all col-a mutations to arrive BEFORE deleting any keys, because Couchbase's
+	// in-memory checkpoint manager deduplicates SET+DELETE on the same key if DELETE occurs
+	// before DCP streams the mutation.
 	colAKeys := writeDocsWithOptions(t, writer, scopeName, colA, "cola", 0, 200, `{"col":"a"}`, 0)
 	writeDocsWithOptions(t, writer, scopeName, colB, "colb", 0, 100, `{"col":"b"}`, 0)
 
-	// Delete 50 docs from col-a.
+	waitForCondition(t, 45*time.Second, "all 200 col-a mutations received", func() bool {
+		return tr.hasAllMutationsWithPrefix("cola", 0, 200)
+	})
+
+	// Phase 2: delete 50 docs from col-a and verify all 50 arrive as DcpDeletion.
 	delKeys := colAKeys[:50]
 	deleteDocs(t, writer, scopeName, colA, delKeys)
 
-	// Write 20 short-TTL docs to col-a and trigger lazy expiration by reading them after TTL.
-	ttlKeys := writeDocsWithOptions(t, writer, scopeName, colA, "ttl", 0, 20, `{"ttl":true}`, 2)
-
-	waitForCondition(t, 45*time.Second, "col-a mutations, ttl mutations, and deletions received", func() bool {
-		return tr.hasAllMutationsWithPrefix("cola", 0, 200) &&
-			tr.hasAllMutationsWithPrefix("ttl", 0, 20) &&
-			tr.hasAllDeletions(delKeys)
+	waitForCondition(t, 45*time.Second, "all 50 col-a deletions received", func() bool {
+		return tr.hasAllDeletions(delKeys)
 	})
 
-	// Trigger lazy expiration via Get once Couchbase's server clock passes the 2s TTL.
+	// Phase 3: write 20 short-TTL docs (4s TTL so mutations stream before expiry even on busy CI)
+	// and trigger lazy expiration via Get once Couchbase's server clock passes the TTL.
+	ttlKeys := writeDocsWithOptions(t, writer, scopeName, colA, "ttl", 0, 20, `{"ttl":true}`, 4)
+
+	waitForCondition(t, 45*time.Second, "all 20 col-a ttl mutations received", func() bool {
+		return tr.hasAllMutationsWithPrefix("ttl", 0, 20)
+	})
+
+	// Trigger lazy expiration via Get once Couchbase's server clock passes the 4s TTL.
 	var lastGetErr error
 	expDeadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(expDeadline) {

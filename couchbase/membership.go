@@ -4,31 +4,33 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/bytedance/sonic"
-
-	"github.com/asaskevich/EventBus"
-
 	"github.com/Trendyol/go-dcp/config"
-
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/membership"
-
-	"github.com/google/uuid"
-
+	"github.com/asaskevich/EventBus"
+	"github.com/bytedance/sonic"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/memd"
+	"github.com/google/uuid"
 )
+
+const maxMembershipCasRetries = 10
 
 type cbMembership struct {
 	client              Client
 	bus                 EventBus.Bus
 	membershipConfig    *config.CouchbaseMembership
-	infoChan            chan *membership.Model
+	infoChan            chan struct{}
+	stopCh              chan struct{}
+	ctx                 context.Context
+	cancel              context.CancelFunc
 	config              *config.Dcp
 	info                *membership.Model
 	scopeName           string
@@ -36,9 +38,11 @@ type cbMembership struct {
 	lastActiveInstances []Instance
 	instanceAll         []byte
 	id                  []byte
-	clusterJoinTime     int64
-	heartbeatRunning    bool
-	monitorRunning      bool
+	clusterJoinTime     atomic.Int64
+	infoMu              sync.RWMutex
+	wg                  sync.WaitGroup
+	infoOnce            sync.Once
+	stopOnce            sync.Once
 }
 
 type Instance struct {
@@ -52,27 +56,45 @@ const (
 	_type = "instance"
 )
 
-func (h *cbMembership) GetInfo() *membership.Model {
-	if h.info != nil {
-		return h.info
-	}
-
-	return <-h.infoChan
+func (h *cbMembership) getInfo() *membership.Model {
+	h.infoMu.RLock()
+	info := h.info
+	h.infoMu.RUnlock()
+	return info
 }
 
-func (h *cbMembership) register() {
-	ctx, cancel := context.WithTimeout(context.Background(), h.membershipConfig.Timeout)
+func (h *cbMembership) GetInfo() *membership.Model {
+	if info := h.getInfo(); info != nil {
+		return info
+	}
+
+	select {
+	case <-h.infoChan:
+		return h.getInfo()
+	case <-h.stopCh:
+		return h.getInfo()
+	}
+}
+
+func (h *cbMembership) baseCtx() context.Context {
+	if h.ctx != nil {
+		return h.ctx
+	}
+	return context.Background()
+}
+
+func (h *cbMembership) registerSelf() error {
+	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 
 	now := time.Now().UnixNano()
 
-	err := h.createIndex(ctx, now)
-	if err != nil {
-		logger.Log.Error("error while create index, err: %v", err)
-		panic(err)
+	if err := h.createIndex(ctx, now); err != nil {
+		logger.Log.Error("error while create index", "error", err)
+		return err
 	}
 
-	h.clusterJoinTime = now
+	h.clusterJoinTime.Store(now)
 
 	instance := Instance{
 		Type:            _type,
@@ -80,13 +102,16 @@ func (h *cbMembership) register() {
 		ClusterJoinTime: now,
 	}
 
-	payload, _ := sonic.Marshal(instance)
+	payload, err := sonic.Marshal(instance)
+	if err != nil {
+		return err
+	}
 
-	err = UpdateDocument(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.id, payload, h.membershipConfig.ExpirySeconds, nil)
+	err = updateDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.id, payload, h.membershipConfig.ExpirySeconds, nil) //nolint:lll
 
 	var kvErr *gocbcore.KeyValueError
 	if err != nil && errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
-		err = CreateDocument(
+		err = createDocumentFn(
 			ctx,
 			h.client.GetMetaAgent(),
 			h.scopeName,
@@ -96,27 +121,40 @@ func (h *cbMembership) register() {
 			helpers.JSONFlags,
 			h.membershipConfig.ExpirySeconds,
 		)
-
-		if err == nil {
-			err = UpdateDocument(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.id, payload, h.membershipConfig.ExpirySeconds, nil)
-		}
 	}
 
 	if err != nil {
-		logger.Log.Error("error while register, err: %v", err)
+		logger.Log.Error("error while register", "error", err)
+		return err
+	}
+	return nil
+}
+
+func (h *cbMembership) register() {
+	if err := h.registerSelf(); err != nil {
 		panic(err)
 	}
 }
 
 func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) error {
-	payload, _ := sonic.Marshal(clusterJoinTime)
+	payload, err := sonic.Marshal(clusterJoinTime)
+	if err != nil {
+		return err
+	}
 
 	var path bytes.Buffer
 	path.WriteByte('`')
 	path.Write(h.id)
 	path.WriteByte('`')
 
-	return CreatePath(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, path.Bytes(), payload, memd.SubdocDocFlagMkDoc) //nolint:lll
+	return createPathFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, path.Bytes(), payload, memd.SubdocDocFlagMkDoc) //nolint:lll
+}
+
+func instanceIDString(inst Instance) string {
+	if inst.ID == nil {
+		return ""
+	}
+	return *inst.ID
 }
 
 func (h *cbMembership) isClusterChanged(currentActiveInstances []Instance) bool {
@@ -125,7 +163,7 @@ func (h *cbMembership) isClusterChanged(currentActiveInstances []Instance) bool 
 	}
 
 	for i := range h.lastActiveInstances {
-		if *h.lastActiveInstances[i].ID != *currentActiveInstances[i].ID {
+		if instanceIDString(h.lastActiveInstances[i]) != instanceIDString(currentActiveInstances[i]) {
 			return true
 		}
 	}
@@ -134,20 +172,32 @@ func (h *cbMembership) isClusterChanged(currentActiveInstances []Instance) bool 
 }
 
 func (h *cbMembership) heartbeat() {
-	ctx, cancel := context.WithTimeout(context.Background(), h.membershipConfig.Timeout)
+	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 
 	instance := &Instance{
 		Type:            _type,
 		HeartbeatTime:   time.Now().UnixNano(),
-		ClusterJoinTime: h.clusterJoinTime,
+		ClusterJoinTime: h.clusterJoinTime.Load(),
 	}
 
-	payload, _ := sonic.Marshal(instance)
-
-	err := UpdateDocument(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.id, payload, h.membershipConfig.ExpirySeconds, nil)
+	payload, err := sonic.Marshal(instance)
 	if err != nil {
-		logger.Log.Error("error while heartbeat: %v", err)
+		logger.Log.Error("error while marshal heartbeat", "error", err)
+		return
+	}
+
+	err = updateDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.id, payload, h.membershipConfig.ExpirySeconds, nil) //nolint:lll
+	var kvErr *gocbcore.KeyValueError
+	if err != nil && errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
+		// Document expired during transient outage; recreate and re-index self.
+		if regErr := h.registerSelf(); regErr != nil {
+			logger.Log.Error("error while re-registering expired membership doc", "error", regErr)
+		}
+		return
+	}
+	if err != nil {
+		logger.Log.Error("error while heartbeat", "error", err)
 		return
 	}
 }
@@ -156,165 +206,249 @@ func (h *cbMembership) isAlive(heartbeatTime int64) bool {
 	upperWaitLimit := h.membershipConfig.HeartbeatInterval.Nanoseconds() + h.membershipConfig.HeartbeatToleranceDuration.Nanoseconds()
 	passedTimeSinceLastHeartbeat := time.Now().UnixNano() - heartbeatTime
 	logger.Log.Debug(
-		"passed seconds since last heartbeat: %v, upper wait limit second: %v",
-		passedTimeSinceLastHeartbeat/1000000000, upperWaitLimit/1000000000,
+		"heartbeat age",
+		"passedSeconds", passedTimeSinceLastHeartbeat/1000000000,
+		"upperWaitLimitSeconds", upperWaitLimit/1000000000,
 	)
 	return passedTimeSinceLastHeartbeat < upperWaitLimit
 }
 
-//nolint:funlen
+func casRetryBackoff(attempt int) time.Duration {
+	base := time.Duration(attempt) * 15 * time.Millisecond
+	jitter := time.Duration(rand.IntN(25)) * time.Millisecond
+	return base + jitter
+}
+
 func (h *cbMembership) monitor() {
-	ctx, cancel := context.WithTimeout(context.Background(), h.membershipConfig.Timeout)
-	defer cancel()
+	for attempt := 0; attempt < maxMembershipCasRetries; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(casRetryBackoff(attempt))
+			select {
+			case <-h.stopCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
 
-	data, err := Get(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll)
-	if err != nil {
-		logger.Log.Error("error while monitor try to get index: %v", err)
-		return
+		if !h.monitorOnce() {
+			return
+		}
 	}
+	logger.Log.Warn("exceeded max cas retry attempts in couchbase membership monitor", "attempts", maxMembershipCasRetries)
+}
 
-	all := map[string]int64{}
-
-	err = sonic.Unmarshal(data.Value, &all)
-	if err != nil {
-		logger.Log.Error("error while monitor try to unmarshal index: %v", err)
-		return
-	}
-
-	ids := make([]string, 0, len(all))
-
-	for k := range all {
-		ids = append(ids, k)
-	}
-	sort.SliceStable(ids, func(i, j int) bool {
-		return all[ids[i]] < all[ids[j]]
-	})
-
+func (h *cbMembership) fetchActiveInstances(ctx context.Context, ids []string) ([]Instance, bool) {
 	instances := make([]*Instance, len(ids))
+	var fetchFailed bool
+	var failMu sync.Mutex
 
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
 		go func(i int, id string) {
 			defer wg.Done()
-			doc, err := Get(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, []byte(id))
+			doc, err := getDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, []byte(id))
 			var kvErr *gocbcore.KeyValueError
 			if err != nil {
 				if errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
-					logger.Log.Debug("instance no longer available, id: %v", id)
+					logger.Log.Debug("instance no longer available", "id", id)
 					return
-				} else {
-					logger.Log.Error("error while monitor try to get instance, err: %v", err)
-					panic(err)
 				}
+				logger.Log.Error("error while monitor try to get instance", "id", id, "error", err)
+				failMu.Lock()
+				fetchFailed = true
+				failMu.Unlock()
+				return
 			}
 
-			copyID := id
-			instance := &Instance{ID: &copyID}
-			err = sonic.Unmarshal(doc.Value, instance)
-			if err != nil {
-				logger.Log.Error("error while monitor try to unmarshal instance %v, err: %v", string(doc.Value), err)
-				panic(err)
+			instance := &Instance{}
+			if err = sonic.Unmarshal(doc.Value, instance); err != nil {
+				logger.Log.Error("error while monitor try to unmarshal instance", "id", id, "error", err)
+				return
 			}
+			copyID := id
+			instance.ID = &copyID
 
 			if h.isAlive(instance.HeartbeatTime) {
 				instances[i] = instance
 			} else {
-				logger.Log.Info("instance %v is not alive", instance.ID)
+				logger.Log.Info("instance is not alive", "id", id)
 			}
 		}(i, id)
 	}
 	wg.Wait()
 
-	var filteredInstances []Instance
+	if fetchFailed {
+		return nil, false
+	}
+
+	filteredInstances := make([]Instance, 0, len(instances))
 	for _, instance := range instances {
 		if instance != nil {
 			filteredInstances = append(filteredInstances, *instance)
 		}
 	}
+	return filteredInstances, true
+}
+
+func (h *cbMembership) monitorOnce() bool {
+	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
+	defer cancel()
+
+	data, err := getDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll)
+	if err != nil {
+		logger.Log.Error("error while monitor try to get index", "error", err)
+		return false
+	}
+
+	all := map[string]int64{}
+	if err = sonic.Unmarshal(data.Value, &all); err != nil {
+		logger.Log.Error("error while monitor try to unmarshal index", "error", err)
+		return false
+	}
+
+	ids := make([]string, 0, len(all))
+	for k := range all {
+		ids = append(ids, k)
+	}
+	sort.SliceStable(ids, func(i, j int) bool {
+		if all[ids[i]] == all[ids[j]] {
+			return ids[i] < ids[j]
+		}
+		return all[ids[i]] < all[ids[j]]
+	})
+
+	filteredInstances, ok := h.fetchActiveInstances(ctx, ids)
+	if !ok {
+		return false
+	}
+
+	if len(filteredInstances) == 0 {
+		h.rebalance(filteredInstances)
+		return false
+	}
 
 	if h.isClusterChanged(filteredInstances) {
-		err = h.updateIndex(ctx, filteredInstances, data.Cas)
-		if err == nil {
-			h.rebalance(filteredInstances)
-		} else {
-			if errors.Is(err, gocbcore.ErrCasMismatch) {
-				logger.Log.Debug("cannot update instances: cas mismatch")
-				h.monitor()
-			} else {
-				logger.Log.Error("error while update instances: %v", err)
+		// Only write back instanceAll when dead/missing entries actually need pruning;
+		// avoids needless CAS contention across all pods when every entry in all is alive.
+		if len(filteredInstances) != len(all) {
+			err = h.updateIndex(ctx, filteredInstances, data.Cas)
+			if err != nil {
+				if errors.Is(err, gocbcore.ErrCasMismatch) {
+					logger.Log.Debug("cannot update instances: cas mismatch")
+					return true
+				}
+				logger.Log.Error("error while update instances", "error", err)
+				return false
 			}
 		}
+		h.rebalance(filteredInstances)
 	}
+	return false
 }
 
 func (h *cbMembership) updateIndex(ctx context.Context, instances []Instance, cas gocbcore.Cas) error {
 	all := map[string]int64{}
 
 	for _, instance := range instances {
-		all[*instance.ID] = instance.ClusterJoinTime
+		if id := instanceIDString(instance); id != "" {
+			all[id] = instance.ClusterJoinTime
+		}
 	}
 
-	payload, _ := sonic.Marshal(all)
-
-	err := UpdateDocument(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, payload, 0, &cas)
+	payload, err := sonic.Marshal(all)
 	if err != nil {
 		return err
 	}
-	return nil
+
+	return updateDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, payload, 0, &cas)
 }
 
 func (h *cbMembership) rebalance(instances []Instance) {
 	selfOrder := 0
+	selfID := string(h.id)
 
 	for index, instance := range instances {
-		if *instance.ID == string(h.id) {
+		if instanceIDString(instance) == selfID {
 			selfOrder = index + 1
 			break
 		}
 	}
 
 	if selfOrder == 0 {
-		err := errors.New("cant find self in cluster")
-		logger.Log.Error("error while rebalance, self = %v, err: %v", string(h.id), err)
-		panic(err)
-	} else {
-		newInfo := &membership.Model{
-			MemberNumber: selfOrder,
-			TotalMembers: len(instances),
+		logger.Log.Warn("cant find self in cluster, attempting re-registration", "self", selfID)
+		if err := h.registerSelf(); err != nil {
+			logger.Log.Error("error while re-registering self after eviction", "self", selfID, "error", err)
 		}
-
-		if newInfo.IsChanged(h.info) {
-			logger.Log.Debug("new info arrived for member: %v/%v", newInfo.MemberNumber, newInfo.TotalMembers)
-
-			h.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
-		}
-
-		h.lastActiveInstances = instances
+		return
 	}
+
+	newInfo := &membership.Model{
+		MemberNumber: selfOrder,
+		TotalMembers: len(instances),
+	}
+
+	if newInfo.IsChanged(h.getInfo()) {
+		logger.Log.Debug("new info arrived for member", "memberNumber", newInfo.MemberNumber, "totalMembers", newInfo.TotalMembers)
+
+		h.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
+	}
+
+	h.lastActiveInstances = instances
 }
 
 func (h *cbMembership) startHeartbeat() {
-	h.heartbeatRunning = true
+	interval := h.membershipConfig.HeartbeatInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
 
+	h.wg.Add(1)
 	go func() {
-		for h.heartbeatRunning {
-			time.Sleep(h.membershipConfig.HeartbeatInterval)
-			h.heartbeat()
+		defer h.wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-h.stopCh:
+				return
+			case <-ticker.C:
+				h.heartbeat()
+			}
 		}
 	}()
 }
 
 func (h *cbMembership) startMonitor() {
-	h.monitorRunning = true
+	interval := h.membershipConfig.MonitorInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
 
+	h.wg.Add(1)
 	go func() {
-		logger.Log.Info("couchbase membership will start after %v", h.config.Dcp.Group.Membership.RebalanceDelay)
-		time.Sleep(h.config.Dcp.Group.Membership.RebalanceDelay)
+		defer h.wg.Done()
+		logger.Log.Info("couchbase membership will start", "delay", h.config.Dcp.Group.Membership.RebalanceDelay)
+		delayTimer := time.NewTimer(h.config.Dcp.Group.Membership.RebalanceDelay)
+		select {
+		case <-h.stopCh:
+			delayTimer.Stop()
+			return
+		case <-delayTimer.C:
+		}
 
-		for h.monitorRunning {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
 			h.monitor()
-			time.Sleep(h.membershipConfig.MonitorInterval)
+			select {
+			case <-h.stopCh:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 }
@@ -322,28 +456,36 @@ func (h *cbMembership) startMonitor() {
 func (h *cbMembership) Close() {
 	err := h.bus.Unsubscribe(helpers.MembershipChangedBusEventName, h.membershipChangedListener)
 	if err != nil {
-		logger.Log.Error("error while unsubscribe: %v", err)
+		logger.Log.Error("error while unsubscribe", "error", err)
 	}
 
-	h.monitorRunning = false
-	h.heartbeatRunning = false
+	h.stopOnce.Do(func() {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		close(h.stopCh)
+	})
+	h.wg.Wait()
 }
 
 func (h *cbMembership) membershipChangedListener(model *membership.Model) {
-	shouldSendMessage := h.info == nil
+	h.infoMu.Lock()
 	h.info = model
-	if shouldSendMessage {
-		go func() {
-			h.infoChan <- model
-		}()
-	}
+	h.infoMu.Unlock()
+	h.infoOnce.Do(func() {
+		close(h.infoChan)
+	})
 }
 
 func NewCBMembership(config *config.Dcp, client Client, bus EventBus.Bus) membership.Membership {
 	couchbaseMetadataConfig := config.GetCouchbaseMetadata()
+	ctx, cancel := context.WithCancel(context.Background())
 
 	cbm := &cbMembership{
-		infoChan:         make(chan *membership.Model),
+		infoChan:         make(chan struct{}),
+		stopCh:           make(chan struct{}),
+		ctx:              ctx,
+		cancel:           cancel,
 		client:           client,
 		id:               []byte(helpers.Prefix + config.Dcp.Group.Name + ":" + _type + ":" + uuid.New().String()),
 		instanceAll:      []byte(helpers.Prefix + config.Dcp.Group.Name + ":" + _type + ":all"),
@@ -356,14 +498,14 @@ func NewCBMembership(config *config.Dcp, client Client, bus EventBus.Bus) member
 
 	cbm.register()
 
-	cbm.startHeartbeat()
-	cbm.startMonitor()
-
-	err := bus.SubscribeAsync(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener, true)
+	err := bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
 	if err != nil {
-		logger.Log.Error("error while subscribe membership changed event, err: %v", err)
+		logger.Log.Error("error while subscribe membership changed event", "error", err)
 		panic(err)
 	}
+
+	cbm.startHeartbeat()
+	cbm.startMonitor()
 
 	return cbm
 }

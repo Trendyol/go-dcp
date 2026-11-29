@@ -15,12 +15,67 @@ spec:
         app: dcp
     spec:
       serviceAccountName: dcp-sa # need for kubernetes leader election type
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
-        - image: docker.io/trendyoltech/dcp:latest # change this to your image
-          imagePullPolicy: Never
+        - image: docker.io/trendyoltech/dcp:latest # pin to an immutable release tag or digest in production
+          imagePullPolicy: IfNotPresent
           name: dcp
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - containerPort: 8081 # need for kubernetes leader election type
               name: rpc
             - containerPort: 8080
               name: http
+          volumeMounts:
+            - name: dcp-config
+              mountPath: /app/config.yml
+              subPath: config.yml
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: dcp-config
+          configMap:
+            name: dcp-config

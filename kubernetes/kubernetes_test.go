@@ -1,0 +1,448 @@
+package kubernetes
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/asaskevich/EventBus"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	v1 "k8s.io/client-go/kubernetes/typed/coordination/v1"
+)
+
+func TestGetNamespace(t *testing.T) {
+	t.Run("from env", func(t *testing.T) {
+		t.Setenv("POD_NAMESPACE", "custom-ns")
+		if got := getNamespace(); got != "custom-ns" {
+			t.Fatalf("getNamespace() = %q, want custom-ns", got)
+		}
+	})
+
+	t.Run("default fallback", func(t *testing.T) {
+		t.Setenv("POD_NAMESPACE", "")
+		if got := getNamespace(); got != DefaultNamespace {
+			t.Fatalf("getNamespace() = %q, want %q", got, DefaultNamespace)
+		}
+	})
+}
+
+func TestClient_SetIdentityAndLabels(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("POD_IP env sets identity without API call", func(t *testing.T) {
+		t.Setenv("POD_IP", "10.1.2.3")
+		cs := fake.NewSimpleClientset(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: hostname, Namespace: "ns1"},
+		})
+		c := &client{clientSet: cs, namespace: "ns1"}
+		c.setIdentity()
+
+		id := c.GetIdentity()
+		if id.IP != "10.1.2.3" || id.Name != hostname || c.CoordinationV1() == nil {
+			t.Fatalf("unexpected identity or client: %+v", id)
+		}
+
+		c.AddLabel("role", "leader")
+		c.RemoveLabel("role")
+
+		missing := &client{
+			clientSet:  fake.NewSimpleClientset(),
+			namespace:  "ns1",
+			myIdentity: &models.Identity{Name: "missing-pod"},
+		}
+		missing.AddLabel("role", "leader")
+		missing.RemoveLabel("role")
+	})
+
+	t.Run("fetches pod IP from k8s API", func(t *testing.T) {
+		t.Setenv("POD_IP", "")
+		cs := fake.NewSimpleClientset(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: hostname, Namespace: "ns1"},
+			Status:     corev1.PodStatus{PodIP: "10.9.9.9"},
+		})
+		c := &client{clientSet: cs, namespace: "ns1", podRetryInterval: time.Millisecond}
+		c.setIdentity()
+		if got := c.GetIdentity().IP; got != "10.9.9.9" {
+			t.Fatalf("IP = %q, want 10.9.9.9", got)
+		}
+	})
+}
+
+func TestClient_SetIdentityPanics(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("panics when pod IP stays empty after retries", func(t *testing.T) {
+		t.Setenv("POD_IP", "")
+		cs := fake.NewSimpleClientset(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: hostname, Namespace: "ns1"},
+		})
+		c := &client{clientSet: cs, namespace: "ns1", podRetryInterval: time.Millisecond}
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic after empty pod IP retries")
+			}
+		}()
+		c.setIdentity()
+	})
+
+	t.Run("panics when pod lookup fails", func(t *testing.T) {
+		t.Setenv("POD_IP", "")
+		c := &client{clientSet: fake.NewSimpleClientset(), namespace: "ns1", podRetryInterval: time.Millisecond}
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on missing pod")
+			}
+		}()
+		c.setIdentity()
+	})
+}
+
+func TestHaMembership(t *testing.T) {
+	bus := EventBus.New()
+	ham := NewHaMembership(&config.Dcp{}, bus)
+
+	gotCh := make(chan *membership.Model, 1)
+	go func() {
+		gotCh <- ham.GetInfo()
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+
+	select {
+	case m := <-gotCh:
+		if m.MemberNumber != 1 || m.TotalMembers != 2 {
+			t.Fatalf("unexpected model: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HaMembership GetInfo")
+	}
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 30 {
+				if ham.GetInfo() == nil {
+					t.Error("expected non-nil info")
+				}
+			}
+		}()
+	}
+	for i := range 10 {
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: i + 1})
+	}
+	bus.WaitAsync()
+	wg.Wait()
+
+	ham.Close()
+	ham.Close() // exercises unsubscribe error log
+}
+
+func TestStatefulSetMembership(t *testing.T) {
+	orig := hostnameFunc
+	t.Cleanup(func() { hostnameFunc = orig })
+
+	hostnameFunc = func() (string, error) { return "my-dcp-app-2", nil }
+	cfg := &config.Dcp{}
+	cfg.Dcp.Group.Membership.TotalMembers = 4
+
+	sm := NewStatefulSetMembership(cfg)
+	info := sm.GetInfo()
+	if info.MemberNumber != 3 || info.TotalMembers != 4 {
+		t.Fatalf("unexpected statefulset info: %+v", info)
+	}
+	sm.Close()
+
+	panicCases := []struct {
+		name     string
+		fn       func() (string, error)
+		totalMem int
+	}{
+		{"hostname error", func() (string, error) { return "", errors.New("boom") }, 4},
+		{"no hyphen", func() (string, error) { return "invalidhost", nil }, 4},
+		{"non numeric ordinal", func() (string, error) { return "app-abc", nil }, 4},
+		{"memberNumber exceeds totalMembers", func() (string, error) { return "app-5", nil }, 3},
+	}
+
+	for _, tc := range panicCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hostnameFunc = tc.fn
+			c := &config.Dcp{}
+			c.Dcp.Group.Membership.TotalMembers = tc.totalMem
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("expected panic for %s", tc.name)
+				}
+			}()
+			NewStatefulSetMembership(c)
+		})
+	}
+}
+
+type fakeK8sClient struct {
+	cs     *fake.Clientset
+	id     *models.Identity
+	mu     sync.Mutex
+	labels map[string]string
+}
+
+func (f *fakeK8sClient) CoordinationV1() v1.CoordinationV1Interface { return f.cs.CoordinationV1() }
+func (f *fakeK8sClient) GetIdentity() *models.Identity              { return f.id }
+
+func (f *fakeK8sClient) AddLabel(key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.labels[key] = value
+}
+
+func (f *fakeK8sClient) RemoveLabel(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.labels, key)
+}
+
+type fakeLeaderHandler struct {
+	becameLeader   chan struct{}
+	resignedLeader chan struct{}
+	becameFollower chan *models.Identity
+	followerCount  atomic.Int32
+}
+
+func (h *fakeLeaderHandler) OnBecomeLeader() {
+	select {
+	case h.becameLeader <- struct{}{}:
+	default:
+	}
+}
+
+func (h *fakeLeaderHandler) OnResignLeader() {
+	select {
+	case h.resignedLeader <- struct{}{}:
+	default:
+	}
+}
+
+func (h *fakeLeaderHandler) OnBecomeFollower(id *models.Identity) {
+	h.followerCount.Add(1)
+	select {
+	case h.becameFollower <- id:
+	default:
+	}
+}
+
+func TestLeaderElector_RunAndMembershipLabel(t *testing.T) {
+	myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	fc := &fakeK8sClient{
+		cs:     fake.NewSimpleClientset(),
+		id:     myID,
+		labels: map[string]string{},
+	}
+	handler := &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				config.KubernetesLeaderElectorLeaseDurationConfig:      "300ms",
+				config.KubernetesLeaderElectorRenewDeadlineConfig:      "200ms",
+				config.KubernetesLeaderElectorRetryPeriodConfig:        "50ms",
+			},
+		},
+	}
+
+	bus := EventBus.New()
+	le := NewLeaderElector(fc, cfg, myID, handler, bus)
+
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+	bus.WaitAsync()
+
+	fc.mu.Lock()
+	memberLabel := fc.labels["member"]
+	fc.mu.Unlock()
+	if memberLabel != "1_2" {
+		t.Fatalf("member label = %q, want 1_2", memberLabel)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	le.Run(ctx)
+
+	select {
+	case <-handler.becameLeader:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting to become leader")
+	}
+
+	cancel()
+
+	select {
+	case <-handler.resignedLeader:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting to resign leader")
+	}
+
+	le.Close()
+	le.Close() // exercises unsubscribe error log
+}
+
+func TestLeaderElector_BecomesFollowerWhenLeaseHeldByOther(t *testing.T) {
+	myID := &models.Identity{IP: "10.0.0.2", Name: "pod-1", ClusterJoinTime: 2}
+	otherID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	holder := otherID.String()
+	now := metav1.NewMicroTime(time.Now())
+	leaseSec := int32(60)
+
+	existingLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-lease", Namespace: "default"},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       &holder,
+			LeaseDurationSeconds: &leaseSec,
+			AcquireTime:          &now,
+			RenewTime:            &now,
+		},
+	}
+
+	fc := &fakeK8sClient{
+		cs:     fake.NewSimpleClientset(existingLease),
+		id:     myID,
+		labels: map[string]string{},
+	}
+	handler := &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				config.KubernetesLeaderElectorLeaseDurationConfig:      "500ms",
+				config.KubernetesLeaderElectorRenewDeadlineConfig:      "300ms",
+				config.KubernetesLeaderElectorRetryPeriodConfig:        "50ms",
+			},
+		},
+	}
+
+	le := NewLeaderElector(fc, cfg, myID, handler, EventBus.New())
+	ctx, cancel := context.WithCancel(context.Background())
+	le.Run(ctx)
+
+	select {
+	case leader := <-handler.becameFollower:
+		if !leader.Equal(otherID) {
+			cancel()
+			t.Fatalf("expected follower of %+v, got %+v", otherID, leader)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for OnBecomeFollower")
+	}
+
+	fc.mu.Lock()
+	role := fc.labels["role"]
+	fc.mu.Unlock()
+	if role != "follower" {
+		cancel()
+		t.Fatalf("role label = %q, want follower", role)
+	}
+
+	cancel()
+	le.Close()
+}
+
+func TestKubernetes_LabelPatchEscapingAndEmptyLeaseRelease(t *testing.T) {
+	// Verify JSON Merge Patch safely encodes quotes/braces without injection.
+	patchBytes, err := buildLabelPatch(`role`, `leader","injected":"evil`)
+	if err != nil {
+		t.Fatalf("buildLabelPatch failed: %v", err)
+	}
+	if string(patchBytes) != `{"metadata":{"labels":{"role":"leader\",\"injected\":\"evil"}}}` {
+		t.Fatalf("unexpected patch JSON: %s", string(patchBytes))
+	}
+
+	// Empty Lease holderIdentity (ReleaseOnCancel) must NOT panic followers.
+	emptyHolder := ""
+	now := metav1.NewMicroTime(time.Now())
+	leaseSec := int32(60)
+	releasedLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "rel-lease", Namespace: "default"},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       &emptyHolder,
+			LeaseDurationSeconds: &leaseSec,
+			AcquireTime:          &now,
+			RenewTime:            &now,
+		},
+	}
+
+	myID := &models.Identity{IP: "10.0.0.5", Name: "pod-5", ClusterJoinTime: 5}
+	fc := &fakeK8sClient{cs: fake.NewSimpleClientset(releasedLease), id: myID, labels: map[string]string{}}
+	handler := &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "rel-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				config.KubernetesLeaderElectorLeaseDurationConfig:      "300ms",
+				config.KubernetesLeaderElectorRenewDeadlineConfig:      "200ms",
+				config.KubernetesLeaderElectorRetryPeriodConfig:        "50ms",
+			},
+		},
+	}
+	le := NewLeaderElector(fc, cfg, myID, handler, EventBus.New())
+	le.Run(context.Background())
+
+	select {
+	case <-handler.becameLeader:
+	case <-time.After(3 * time.Second):
+		le.Close()
+		t.Fatal("timed out acquiring released lease")
+	}
+
+	// Close must cancel Run and release leadership cleanly without external ctx cancel.
+	le.Close()
+	select {
+	case <-handler.resignedLeader:
+	case <-time.After(time.Second):
+		t.Fatal("leader elector Close did not resign leadership")
+	}
+
+	// HaMembership.GetInfo unblocks on Close.
+	ham := NewHaMembership(&config.Dcp{}, EventBus.New())
+	ch := make(chan *membership.Model, 1)
+	go func() { ch <- ham.GetInfo() }()
+	time.Sleep(15 * time.Millisecond)
+	ham.Close()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("HaMembership.GetInfo deadlocked on Close")
+	}
+}

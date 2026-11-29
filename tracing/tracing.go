@@ -2,7 +2,9 @@ package tracing
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -10,15 +12,23 @@ var tracerCtx = tracerContext{tracer: &NoopTracer{}}
 
 type tracerContext struct {
 	tracer RequestTracer
+	mu     sync.RWMutex
 }
 
 func RegisterRequestTracer(requestTracer RequestTracer) error {
+	if requestTracer == nil {
+		return errors.New("request tracer cannot be nil")
+	}
+
+	tracerCtx.mu.Lock()
+	defer tracerCtx.mu.Unlock()
+
 	if _, ok := tracerCtx.tracer.(*NoopTracer); ok {
 		tracerCtx.tracer = requestTracer
 		return nil
 	}
 
-	return fmt.Errorf("RequestTracer already registered %s", requestTracer)
+	return fmt.Errorf("RequestTracer already registered %T", tracerCtx.tracer)
 }
 
 type RequestTracer interface {
@@ -76,12 +86,15 @@ type Trace struct {
 }
 
 func (t *Trace) Finish() {
-	if t.rs != nil {
+	if t != nil && t.rs != nil {
 		t.rs.End()
 	}
 }
 
 func (t *Trace) RootContext() RequestSpanContext {
+	if t == nil {
+		return RequestSpanContext{}
+	}
 	if t.rs != nil {
 		return t.rs.Context()
 	}
@@ -102,10 +115,22 @@ type TracerComponent struct {
 }
 
 func NewTracerComponent() *TracerComponent {
+	tracerCtx.mu.RLock()
 	requestTracer := tracerCtx.tracer
+	tracerCtx.mu.RUnlock()
+	if requestTracer == nil {
+		requestTracer = &NoopTracer{}
+	}
 	return &TracerComponent{
 		tracer: requestTracer,
 	}
+}
+
+func (tc *TracerComponent) getTracer() RequestTracer {
+	if tc == nil || tc.tracer == nil {
+		return &NoopTracer{}
+	}
+	return tc.tracer
 }
 
 func (tc *TracerComponent) StartOpTelemeteryHandler(
@@ -128,12 +153,16 @@ func (tc *TracerComponent) createOpTrace(
 	parentContext RequestSpanContext,
 	observerLabels *ObserverLabels,
 ) *opTracer {
-	opSpan := tc.tracer.RequestSpan(parentContext, operationName)
-	opSpan.SetAttribute("op.attributes", parentContext.Value)
-
-	// Append labels
-	opSpan.SetAttribute("vb_id", observerLabels.vbID)
-	opSpan.SetAttribute("collection_ids", observerLabels.collectionIDs)
+	opSpan := tc.getTracer().RequestSpan(parentContext, operationName)
+	if opSpan != nil {
+		if parentContext.Value != nil {
+			opSpan.SetAttribute("op.attributes", parentContext.Value)
+		}
+		if observerLabels != nil {
+			opSpan.SetAttribute("vb_id", observerLabels.vbID)
+			opSpan.SetAttribute("collection_ids", observerLabels.collectionIDs)
+		}
+	}
 
 	return &opTracer{
 		parentContext: parentContext,
@@ -162,16 +191,19 @@ func (tc *listenerTracerComponent) InitializeListenerTrace(
 	operationName string,
 	attributes map[string]interface{},
 ) *listenerTracer {
-	listenerSpan := tc.tracerComponent.tracer.RequestSpan(tc.opContext, operationName)
+	listenerSpan := tc.tracerComponent.getTracer().RequestSpan(tc.opContext, operationName)
 
-	// Append labels
-	for key, value := range attributes {
-		listenerSpan.SetAttribute(key, value)
+	parentCtx := tc.opContext
+	if listenerSpan != nil {
+		for key, value := range attributes {
+			listenerSpan.SetAttribute(key, value)
+		}
+		parentCtx = listenerSpan.Context()
 	}
 
 	return &listenerTracer{
 		listenerTracerComponent: tc,
-		parentContext:           listenerSpan.Context(),
+		parentContext:           parentCtx,
 		span:                    listenerSpan,
 	}
 }
@@ -181,16 +213,23 @@ func (tc *listenerTracerComponent) CreateListenerTrace(
 	operationName string,
 	attributes map[string]interface{},
 ) *listenerTracer {
-	listenerSpan := tc.tracerComponent.tracer.RequestSpan(trace.parentContext, operationName)
+	parentCtx := tc.opContext
+	if trace != nil {
+		parentCtx = trace.parentContext
+	}
+	listenerSpan := tc.tracerComponent.getTracer().RequestSpan(parentCtx, operationName)
 
-	// Append labels
-	for key, value := range attributes {
-		listenerSpan.SetAttribute(key, value)
+	nextParentCtx := parentCtx
+	if listenerSpan != nil {
+		for key, value := range attributes {
+			listenerSpan.SetAttribute(key, value)
+		}
+		nextParentCtx = listenerSpan.Context()
 	}
 
 	return &listenerTracer{
 		listenerTracerComponent: tc,
-		parentContext:           listenerSpan.Context(),
+		parentContext:           nextParentCtx,
 		span:                    listenerSpan,
 	}
 }
@@ -201,12 +240,15 @@ type opTracer struct {
 }
 
 func (tracer *opTracer) Finish() {
-	if tracer.opSpan != nil {
+	if tracer != nil && tracer.opSpan != nil {
 		tracer.opSpan.End()
 	}
 }
 
 func (tracer *opTracer) RootContext() RequestSpanContext {
+	if tracer == nil {
+		return RequestSpanContext{}
+	}
 	if tracer.opSpan != nil {
 		return tracer.opSpan.Context()
 	}
@@ -227,16 +269,22 @@ type listenerTracer struct {
 }
 
 func (tracer *listenerTracer) CreateChildTrace(operationName string, attributes map[string]interface{}) *listenerTracer {
+	if tracer == nil || tracer.listenerTracerComponent == nil {
+		return &listenerTracer{}
+	}
 	return tracer.listenerTracerComponent.CreateListenerTrace(tracer, operationName, attributes)
 }
 
 func (tracer *listenerTracer) Finish() {
-	if tracer.span != nil {
+	if tracer != nil && tracer.span != nil {
 		tracer.span.End()
 	}
 }
 
 func (tracer *listenerTracer) ParentContext() RequestSpanContext {
+	if tracer == nil {
+		return RequestSpanContext{}
+	}
 	if tracer.span != nil {
 		return tracer.span.Context()
 	}
@@ -262,7 +310,9 @@ func (oth *opTelemetryHandler) StartTime() time.Time {
 
 func (oth *opTelemetryHandler) Finish() {
 	oth.tracer.Finish()
-	oth.metricsCompleteFn(oth.service, oth.operation, oth.start)
+	if oth.metricsCompleteFn != nil {
+		oth.metricsCompleteFn(oth.service, oth.operation, oth.start)
+	}
 }
 
 func (tc *TracerComponent) ResponseValueRecord(service, operation string, start time.Time) {

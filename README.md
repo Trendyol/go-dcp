@@ -1,19 +1,23 @@
-# Go Dcp [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp)](https://goreportcard.com/report/github.com/Trendyol/go-dcp) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp)
+# Go Dcp [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp)
 
-This repository contains go implementation of a Couchbase Database Change Protocol (DCP) client. You can find more information
-by looking at our [docs](docs/index.md).
+This repository contains a Go implementation of a Couchbase Database Change Protocol (DCP) client. You can find a chapter-by-chapter architecture guide in our [docs](docs/index.md).
 
 ### Contents
 
 * [Why?](#why)
+* [Example](#example)
 * [Usage](#usage)
 * [Configuration](#configuration)
+* [Environment Variables](#environment-variables)
+* [Monitoring](#monitoring)
+* [Compatibility](#compatibility)
+* [Breaking Changes](#breaking-changes)
 * [Examples](#examples)
+* [Testing](#testing)
 
 ### Why?
 
-+ Our main goal is to build a dcp client for faster and stateful systems. We're already using this repository in below
-  implementations:
++ Our main goal is to build a DCP client for fast, stateful systems. We already use this repository in the connectors below:
     + [Elastic Connector](https://github.com/Trendyol/go-dcp-elasticsearch)
     + [Kafka Connector](https://github.com/Trendyol/go-dcp-kafka)
     + [Couchbase Connector](https://github.com/Trendyol/go-dcp-couchbase)
@@ -37,18 +41,26 @@ func listener(ctx *models.ListenerContext) {
   switch event := ctx.Event.(type) {
   case models.DcpMutation:
     logger.Log.Info(
-      "mutated(vb=%v,eventTime=%v) | id: %v, value: %v | isCreated: %v",
-      event.VbID, event.EventTime, string(event.Key), string(event.Value), event.IsCreated(),
+      "document mutated",
+      "vbID", event.VbID,
+      "eventTime", event.EventTime,
+      "id", string(event.Key),
+      "value", string(event.Value),
+      "created", event.IsCreated(),
     )
   case models.DcpDeletion:
     logger.Log.Info(
-      "deleted(vb=%v,eventTime=%v) | id: %v",
-      event.VbID, event.EventTime, string(event.Key),
+      "document deleted",
+      "vbID", event.VbID,
+      "eventTime", event.EventTime,
+      "id", string(event.Key),
     )
   case models.DcpExpiration:
     logger.Log.Info(
-      "expired(vb=%v,eventTime=%v) | id: %v",
-      event.VbID, event.EventTime, string(event.Key),
+      "document expired",
+      "vbID", event.VbID,
+      "eventTime", event.EventTime,
+      "id", string(event.Key),
     )
   }
 
@@ -69,115 +81,127 @@ func main() {
 
 ### Usage
 
+```sh
+go get github.com/Trendyol/go-dcp
 ```
-$ go get github.com/Trendyol/go-dcp
 
-```
+You can construct a client with:
+- `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` with a `models.Listener` callback.
+- `dcp.NewDcpWithLogger(cfg, listener, zerologLogger)` — installs a custom `zerolog.Logger` before creating the client.
+- `dcp.NewExtendedDcp(cfg, consumer)` — uses a full `models.Consumer` (`ConsumeEvent` + `TrackOffset`).
 
 ### Configuration
 
-| Variable                                 |       Type        | Required |  Default   | Description                                                                                                                                                                                                                             |
-|------------------------------------------|:-----------------:|:--------:|:----------:|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `hosts`                                  |     []string      |   yes    |     -      | Couchbase host like `localhost:8091`.                                                                                                                                                                                                   |
-| `username`                               |      string       |   yes    |     -      | Couchbase username.                                                                                                                                                                                                                     |
-| `password`                               |      string       |   yes    |     -      | Couchbase password.                                                                                                                                                                                                                     |
-| `bucketName`                             |      string       |   yes    |     -      | Couchbase DCP bucket.                                                                                                                                                                                                                   |
-| `dcp.group.name`                         |      string       |   yes    |            | DCP group name for vbuckets.                                                                                                                                                                                                            |
-| `scopeName`                              |      string       |    no    |  _default  | Couchbase scope name.                                                                                                                                                                                                                   |
-| `collectionNames`                        |     []string      |    no    |  _default  | Couchbase collection names.                                                                                                                                                                                                             |
-| `connectionBufferSize`                   |   uint, string    |    no    |    20mb    | Source Bucket tcp connection buffer size (x Node Count). Check this if you get OOM Killed.                                                                                                                                              |
-| `maxQueueSize`                           |        int        |    no    |    2048    | The maximum number of requests that can be queued waiting to be sent to a node. Check this if you get queue overflowed or queue full.                                                                                                   |
-| `connectionTimeout`                      |   time.Duration   |    no    |     1m     | Couchbase connection timeout.                                                                                                                                                                                                           |
-| `secureConnection`                       |       bool        |    no    |   false    | Enable TLS connection of Couchbase.                                                                                                                                                                                                     |
-| `rootCAPath`                             |      string       |    no    |  *not set  | if `secureConnection` set `true` this field is required.                                                                                                                                                                                |
-| `debug`                                  |       bool        |    no    |   false    | For debugging purpose.                                                                                                                                                                                                                  |
-| `dcp.bufferSize`                         |        int        |    no    |    16mb    | DCP internal queue buffer size (x Node Count). Check this if you get OOM Killed.                                                                                                                                                        |
-| `dcp.mode`                               |      string       |    no    |  infinite  | Set DCP mode `finite` If you want to listen to DCP events until now. Set DCP mode `infinite` If you want to listen to DCP events infinitely.                                                                                            |
-| `dcp.connectionBufferSize`               |   uint, string    |    no    |    20mb    | DCP tcp connection buffer size (x Node Count). Check this if you get OOM Killed.                                                                                                                                                        |
-| `dcp.connectionTimeout`                  |   time.Duration   |    no    |     1m     | DCP connection timeout.                                                                                                                                                                                                                 |
-| `dcp.maxQueueSize`                       |        int        |    no    |    2048    | The maximum number of requests that can be queued waiting to be sent to a node. Check this if you get queue overflowed or queue full.                                                                                                   |
-| `dcp.listener.skipUntil`                 |     time.Time     |    no    |            | Set this if you want to skip events until certain time.                                                                                                                                                                                 |
-| `dcp.group.membership.type`              |      string       |    no    |            | DCP membership types. `couchbase`, `kubernetesHa`, `kubernetesStatefulSet`, `static`, `dynamic` or `lilCouchbase`. Check examples for details.                                                                                          |
-| `dcp.group.membership.memberNumber`      |        int        |    no    |     1      | Set this if membership is `static`. Other methods will ignore this field.                                                                                                                                                               |
-| `dcp.group.membership.totalMembers`      |        int        |    no    |     1      | Set this if membership is `static` or `kubernetesStatefulSet`. Other methods will ignore this field.                                                                                                                                    |
-| `dcp.group.membership.rebalanceDelay`    |   time.Duration   |    no    |    30s     | Works for autonomous mode. If membership is `dynamic`, it is ignored and set to `0s`.                                                                                                                                                   |
-| `dcp.group.membership.config`            | map[string]string |    no    |  *not set  | Set key-values of config. `expirySeconds`,`heartbeatInterval`,`heartbeatToleranceDuration`,`monitorInterval`,`timeout` for `couchbase` type                                                                                             |
-| `dcp.config.disableChangeStreams`        |       bool        |    no    |   false    | Set this to true if you did not want to get [older versions of changes](https://docs.couchbase.com/server/current/learn/data/change-history.html) for Couchbase Server 7.2.0+ using Magma storage buckets                               |
-| `dcp.config.priority`                    |      string       |    no    |    low     | DCP stream priority requested from the Couchbase cluster. Allowed values: `low`, `medium`, `high`. Maps to gocbcore's `DcpAgentPriority` (`set_priority` DCP control).                                                                  |
-| `leaderElection.enabled`                 |       bool        |    no    |   false    | Set this true for memberships  `kubernetesHa`.                                                                                                                                                                                          |
-| `leaderElection.type`                    |      string       |    no    | kubernetes | Leader Election types. `kubernetes`                                                                                                                                                                                                     |
-| `leaderElection.config`                  | map[string]string |    no    |  *not set  | Set key-values of config. `leaseLockName`,`leaseLockNamespace`, `leaseDuration`, `renewDeadline`, `retryPeriod` for `kubernetes` type.                                                                                                  |
-| `leaderElection.rpc.port`                |        int        |    no    |    8081    | This field is usable for `kubernetesStatefulSet` membership.                                                                                                                                                                            |
-| `checkpoint.type`                        |      string       |    no    |    auto    | Set checkpoint type `auto` or `manual`.                                                                                                                                                                                                 |
-| `checkpoint.autoReset`                   |      string       |    no    |  earliest  | Set checkpoint start point to `earliest` or `latest`.                                                                                                                                                                                   |
-| `checkpoint.interval`                    |   time.Duration   |    no    |     1m     | Checkpoint checking interval.                                                                                                                                                                                                           |
-| `checkpoint.timeout`                     |   time.Duration   |    no    |     1m     | Checkpoint checking timeout.                                                                                                                                                                                                            |
-| `checkpoint.rollbackToZeroWhenCorrupted` |       bool        |    no    |   false    | Rollback to zero when any corrupted checkpoint exist.                                                                                                                                                                                   |
-| `healthCheck.disabled`                   |       bool        |    no    |   false    | Disable Couchbase connection health check.                                                                                                                                                                                              |
-| `healthCheck.interval`                   |   time.Duration   |    no    |     1m     | Couchbase connection health checking interval duration.                                                                                                                                                                                 |
-| `healthCheck.timeout`                    |   time.Duration   |    no    |     1m     | Couchbase connection health checking timeout duration.                                                                                                                                                                                  |
-| `rollbackMitigation.disabled`            |       bool        |    no    |   false    | Disable reprocessing for roll-backed Vbucket offsets.                                                                                                                                                                                   |
-| `rollbackMitigation.interval`            |   time.Duration   |    no    |     1s     | Persisted sequence numbers polling interval.                                                                                                                                                                                            |
-| `rollbackMitigation.configWatchInterval` |   time.Duration   |    no    |    10s     | Cluster config changes listener interval.                                                                                                                                                                                               |
-| `metadata.type`                          |      string       |    no    | couchbase  | Metadata storing types.  `file`, `couchbase`, `noop`.                                                                                                                                                                                   |
-| `metadata.readOnly`                      |       bool        |    no    |   false    | Set this for debugging state purposes.                                                                                                                                                                                                  |
-| `metadata.config`                        | map[string]string |    no    |  *not set  | Set key-values of config. `hosts`, `username`, `password`, `bucket`,`scope`,`collection`,`maxQueueSize`,`connectionBufferSize` 5mb is default (x Node Count),`connectionTimeout`, `secureConnection`, `rootCAPath` for `couchbase` type |
-| `api.disabled`                           |       bool        |    no    |   false    | Disable metric endpoints                                                                                                                                                                                                                |
-| `api.port`                               |        int        |    no    |    8080    | Set API port                                                                                                                                                                                                                            |
-| `metric.path`                            |      string       |    no    |  /metrics  | Set metric endpoint path.                                                                                                                                                                                                               |
-| `logging.level`                          |      string       |    no    |    info    | Set logging level.                                                                                                                                                                                                                      |
+| Variable                                 |       Type        | Required |  Default   | Description                                                                                                                                                                                                                                   |
+|------------------------------------------|:-----------------:|:--------:|:----------:|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `hosts`                                  |     []string      |   yes    |     -      | Couchbase hosts, e.g. `localhost:8091`.                                                                                                                                                                                                       |
+| `username`                               |      string       |   yes    |     -      | Couchbase username.                                                                                                                                                                                                                           |
+| `password`                               |      string       |   yes    |     -      | Couchbase password.                                                                                                                                                                                                                           |
+| `bucketName`                             |      string       |   yes    |     -      | Couchbase DCP bucket.                                                                                                                                                                                                                         |
+| `dcp.group.name`                         |      string       |   yes    |     -      | DCP consumer group name used for membership coordination and checkpoint keys.                                                                                                                                                                 |
+| `scopeName`                              |      string       |    no    |  _default  | Couchbase scope name.                                                                                                                                                                                                                         |
+| `collectionNames`                        |     []string      |    no    |  _default  | Couchbase collection names.                                                                                                                                                                                                                   |
+| `connectionBufferSize`                   |   uint, string    |    no    |    20mb    | Source bucket TCP connection buffer size (x Node Count). Check this if you get OOM killed.                                                                                                                                                    |
+| `maxQueueSize`                           |        int        |    no    |    2048    | Maximum number of KV requests that can be queued waiting to be sent to a node. Check this if you get queue overflowed or queue full.                                                                                                          |
+| `connectionTimeout`                      |   time.Duration   |    no    |     1m     | Couchbase connection timeout.                                                                                                                                                                                                                 |
+| `maxIdemponentCallAttempts`              |        int        |    no    |     1      | Maximum attempts for idempotent Couchbase management HTTP calls (values `<= 0` default to `1`).                                                                                                                                               |
+| `secureConnection`                       |       bool        |    no    |   false    | Enable TLS connection to Couchbase.                                                                                                                                                                                                           |
+| `rootCAPath`                             |      string       |    no    |  *not set  | Path to root CA PEM file. Required when `secureConnection` is `true`.                                                                                                                                                                         |
+| `debug`                                  |       bool        |    no    |   false    | Enables debug API endpoints (`/states/offset`, `/states/followers`, `/debug/pprof/*`).                                                                                                                                                        |
+| `dcp.bufferSize`                         |   uint, string    |    no    |    16mb    | DCP internal queue buffer size (x Node Count). Accepts integer bytes or size strings like `16mb`. Check this if you get OOM killed.                                                                                                           |
+| `dcp.mode`                               |      string       |    no    |  infinite  | Set `finite` to stream existing events up to the current high sequence numbers and exit automatically; set `infinite` to stream continuously.                                                                                                 |
+| `dcp.connectionBufferSize`               |   uint, string    |    no    |    20mb    | DCP TCP connection buffer size (x Node Count). Check this if you get OOM killed.                                                                                                                                                              |
+| `dcp.connectionTimeout`                  |   time.Duration   |    no    |     1m     | DCP connection timeout.                                                                                                                                                                                                                       |
+| `dcp.maxQueueSize`                       |        int        |    no    |    2048    | Maximum number of DCP requests that can be queued waiting to be sent to a node.                                                                                                                                                               |
+| `dcp.listener.skipUntil`                 |     time.Time     |    no    |  *not set  | Skip events whose timestamp is earlier than this time.                                                                                                                                                                                        |
+| `dcp.group.membership.type`              |      string       |    no    | couchbase  | DCP membership type: `couchbase`, `lilCouchbase`, `kubernetesHa`, `kubernetesStatefulSet`, `static`, or `dynamic`.                                                                                                                            |
+| `dcp.group.membership.memberNumber`      |        int        |    no    |     1      | 1-based member index (`1 <= memberNumber <= totalMembers`). Used when membership is `static`.                                                                                                                                                 |
+| `dcp.group.membership.totalMembers`      |        int        |    no    |     1      | Total members (`1..4096`). Used when membership is `static` or `kubernetesStatefulSet`.                                                                                                                                                       |
+| `dcp.group.membership.rebalanceDelay`    |   time.Duration   |    no    |    30s     | Delay before applying a detected rebalance. Ignored (forced to `0s`) when membership is `dynamic`.                                                                                                                                            |
+| `dcp.group.membership.config`            | map[string]string |    no    |  *not set  | Key-values for `couchbase` and `lilCouchbase` membership: `expirySeconds` (`120`), `heartbeatInterval` (`10s`), `heartbeatToleranceDuration` (`1m`), `monitorInterval` (`30s`), `timeout` (`30s`).                                            |
+| `dcp.config.disableChangeStreams`        |       bool        |    no    |   false    | Set `true` to disable [change history](https://docs.couchbase.com/server/current/learn/data/change-history.html) streams on Couchbase Server 7.2.0+ Magma buckets.                                                                            |
+| `dcp.config.includeXattrs`               |       bool        |    no    |   false    | Set `true` to include Couchbase Extended Attributes (XATTRs) on `DcpMutation` and `DcpDeletion` events (`event.Xattrs`). XATTR framing is automatically stripped so `event.Value` always holds only the clean document body.                  |
+| `dcp.config.disableCompression`          |       bool        |    no    |   false    | Set `true` to disable Snappy wire compression on the DCP connection (enabled by default). Both compressed and uncompressed packets are decoded cleanly across XATTR and non-XATTR modes.                                                      |
+| `dcp.config.priority`                    |      string       |    no    |    low     | DCP stream priority requested from Couchbase: `low`, `medium`, or `high`. Maps to gocbcore `DcpAgentPriority` (`set_priority` DCP control).                                                                                                   |
+| `leaderElection.enabled`                 |       bool        |    no    |   false    | Set `true` for `kubernetesHa` membership.                                                                                                                                                                                                     |
+| `leaderElection.type`                    |      string       |    no    | kubernetes | Leader election implementation (`kubernetes`).                                                                                                                                                                                                |
+| `leaderElection.config`                  | map[string]string |    no    |  *not set  | Key-values for `kubernetes` leader election: `leaseLockName` (required), `leaseLockNamespace` (required), `leaseDuration` (`8s`), `renewDeadline` (`5s`), `retryPeriod` (`1s`). Requires `leaseDuration > renewDeadline > retryPeriod`.       |
+| `leaderElection.rpc.port`                |        int        |    no    |    8081    | RPC port used by leader/follower service discovery in `kubernetesHa` membership.                                                                                                                                                              |
+| `checkpoint.type`                        |      string       |    no    |    auto    | Checkpoint commit mode: `auto` (periodic background saves) or `manual` (via `ctx.Commit()` / `connector.Commit()`).                                                                                                                           |
+| `checkpoint.autoReset`                   |      string       |    no    |  earliest  | Starting position when no checkpoint exists for a vBucket: `earliest` (seqNo 0) or `latest` (current high seqNo).                                                                                                                             |
+| `checkpoint.interval`                    |   time.Duration   |    no    |     1m     | Auto-checkpoint flush interval.                                                                                                                                                                                                               |
+| `checkpoint.timeout`                     |   time.Duration   |    no    |     1m     | Timeout for loading, saving, and clearing checkpoints in Couchbase metadata.                                                                                                                                                                  |
+| `checkpoint.rollbackToZeroWhenCorrupted` |       bool        |    no    |   false    | When `true`, if any assigned vBucket checkpoint is corrupted (unparseable JSON, missing fields, `BucketUUID` mismatch, invalid snapshot range, `seqNo > 0` with `vbUUID == 0`, or `seqNo > latestSeqNo`), rolls all assigned vBuckets back to seqNo `0` and persists clean zero checkpoints. |
+| `healthCheck.disabled`                   |       bool        |    no    |   false    | Disable periodic Couchbase connection health checks and the `GET /status` API endpoint.                                                                                                                                                       |
+| `healthCheck.interval`                   |   time.Duration   |    no    |     1m     | Periodic Couchbase connection health check interval.                                                                                                                                                                                          |
+| `healthCheck.timeout`                    |   time.Duration   |    no    |     1m     | Couchbase connection health check timeout.                                                                                                                                                                                                    |
+| `rollbackMitigation.disabled`            |       bool        |    no    |   false    | Disable proactive persisted-seqNo rollback mitigation. Automatically disabled at runtime for ephemeral buckets.                                                                                                                               |
+| `rollbackMitigation.interval`            |   time.Duration   |    no    |     1s     | Persisted sequence number (`ObserveVb`) polling interval.                                                                                                                                                                                     |
+| `rollbackMitigation.configWatchInterval` |   time.Duration   |    no    |    10s     | Cluster topology config watch interval for rollback mitigation.                                                                                                                                                                               |
+| `metadata.type`                          |      string       |    no    | couchbase  | Metadata storage backend: `couchbase`, `file`, or `noop`.                                                                                                                                                                                     |
+| `metadata.readOnly`                      |       bool        |    no    |   false    | Wraps metadata in a read-only adapter so checkpoints are loaded but never written (useful for debugging).                                                                                                                                     |
+| `metadata.config`                        | map[string]string |    no    |  *not set  | For `couchbase`: `hosts`, `username`, `password`, `bucket`, `scope`, `collection`, `maxQueueSize` (`2048`), `connectionBufferSize` (`5mb` x Node Count), `connectionTimeout` (`1m`), `secureConnection`, `rootCAPath`. For `file`: `fileName`. |
+| `api.disabled`                           |       bool        |    no    |   false    | Disable the HTTP API server (metrics, health, rebalance, membership, and debug endpoints).                                                                                                                                                    |
+| `api.port`                               |        int        |    no    |    8080    | HTTP API listen port (`0..65535`).                                                                                                                                                                                                            |
+| `metric.path`                            |      string       |    no    |  /metrics  | Prometheus metrics endpoint path.                                                                                                                                                                                                             |
+| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`, `error`) using `zerolog`. Ignored if a custom logger is installed via `NewDcpWithLogger` or `logger.Set`.                                                                                    |
 
 ### Environment Variables
 
-These environment variables will **overwrite** the corresponding configs.
+1. **Direct membership overrides** (always overwrite the corresponding config fields):
 
-| Variable                                    | Type |       Corresponding Config        |                         Description                          |
-|---------------------------------------------|:----:|:---------------------------------:|:------------------------------------------------------------:|
-| `GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER` | int  | dcp.group.membership.memberNumber | To be able to prevent making deployment to scale up or down. |
-| `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS` | int  | dcp.group.membership.totalMembers | To be able to prevent making deployment to scale up or down. |
+| Variable                                    | Type |       Corresponding Config        | Description                                                             |
+|---------------------------------------------|:----:|:---------------------------------:|-------------------------------------------------------------------------|
+| `GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER` | int  | dcp.group.membership.memberNumber | Overrides member number without editing config files or redeploying.    |
+| `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS` | int  | dcp.group.membership.totalMembers | Overrides total member count without editing config files or redeploying. |
+
+2. **YAML placeholder expansion:** When loading configuration from a YAML file path, scalar values containing `${ENV_VAR}` are expanded from environment variables before decoding.
+3. **Kubernetes pod identity:** `POD_NAME` (used by `kubernetesStatefulSet` and `kubernetesHa`) and `POD_NAMESPACE` (used by `kubernetesHa`) are read when present, falling back to hostname / in-cluster service account namespace.
 
 ### Monitoring
 
-The client offers an API that handles different endpoints and expose several metrics.
+The client exposes an HTTP API (enabled by default on `:8080`) with operational endpoints and Prometheus metrics.
 
 ### API
 
-| Endpoint                | Description                                                                              | Debug Mode | Body                                            |
-|-------------------------|------------------------------------------------------------------------------------------|------------|-------------------------------------------------|
-| `GET /status`           | Returns a 200 OK status if the client is able to ping the couchbase server successfully. |            |                                                 |
-| `GET /rebalance`        | Triggers a rebalance operation for the vBuckets.                                         |            |                                                 |
-| `GET /states/offset`    | Returns the current offsets for each vBucket.                                            | x          |                                                 |
-| `GET /states/followers` | Returns the list of follower clients if service discovery enabled                        | x          |                                                 |
-| `GET /debug/pprof/*`    | [Fiber Pprof](https://docs.gofiber.io/api/middleware/pprof/)                             | x          |                                                 |
-| `PUT /membership/info`  | Updates membership info and applies rebalance.                                           |            | ```{"memberNumber": 1,"totalMembers": 3 }```    |  
+| Endpoint                | Description                                                                                                                | Debug Mode | Condition / Body                                             |
+|-------------------------|----------------------------------------------------------------------------------------------------------------------------|:----------:|--------------------------------------------------------------|
+| `GET /status`           | Pings Couchbase and (in infinite mode, when open) verifies active DCP streams match assigned vBuckets; returns `200 OK` (`OK`) when healthy or `503 Service Unavailable` when ping fails or streams are inactive. |            | Registered when `healthCheck.disabled` is `false`            |
+| `GET /rebalance`        | Triggers a vBucket rebalance operation on the active stream.                                                               |            |                                                              |
+| `GET /states/offset`    | Returns the current in-memory offsets for each assigned vBucket.                                                           |     x      |                                                              |
+| `GET /states/followers` | Returns the list of follower clients when leader-election service discovery (`kubernetesHa`) is enabled.                   |     x      |                                                              |
+| `GET /debug/pprof/*`    | [Fiber Pprof](https://docs.gofiber.io/api/middleware/pprof/) profiling endpoints.                                          |     x      |                                                              |
+| `PUT /membership/info`  | Updates `memberNumber`/`totalMembers` (`1 <= memberNumber <= totalMembers <= 4096`) and triggers rebalance if changed.     |            | Registered when `dcp.group.membership.type` is `dynamic`; body: `{"memberNumber": 1, "totalMembers": 3}` |
 
-The Client collects relevant metrics and makes them available at /metrics endpoint.
-In case you haven't configured a metric.path, the metrics will be exposed at the /metrics.
+Prometheus metrics are exposed at `metric.path` (default `/metrics`) using an isolated registry per client instance (including Go runtime and process collectors, plus any custom collectors passed to `SetMetricCollectors`).
 
-### Exposed metrics
+### Exposed Metrics
 
-| Metric Name                          | Description                                             | Labels                                   | Value Type |
-|--------------------------------------|---------------------------------------------------------|------------------------------------------|------------|
-| cbgo_mutation_total                  | The total number of mutations on a specific vBucket     | vbId: ID of the vBucket                  | Counter    |
-| cbgo_deletion_total                  | The total number of deletions on a specific vBucket     | vbId: ID of the vBucket                  | Counter    |
-| cbgo_expiration_total                | The total number of expirations on a specific vBucket   | vbId: ID of the vBucket                  | Counter    |
-| cbgo_agent_queue_current             | The current number of agent queue                       | address: Couchbase, is dcp: Is Dcp Agent | Gauge      |
-| cbgo_agent_queue_max                 | The max number of agent queue                           | address: Couchbase, is dcp: Is Dcp Agent | Gauge      |
-| cbgo_seq_no_current                  | The current sequence number on a specific vBucket       | vbId: ID of the vBucket                  | Gauge      |
-| cbgo_start_seq_no_current            | The starting sequence number on a specific vBucket      | vbId: ID of the vBucket                  | Gauge      |
-| cbgo_end_seq_no_current              | The ending sequence number on a specific vBucket        | vbId: ID of the vBucket                  | Gauge      |
-| cbgo_persist_seq_no_current          | The persist sequence number on a specific vBucket       | vbId: ID of the vBucket                  | Gauge      |
-| cbgo_lag_current                     | The current lag on a specific vBucket                   | vbId: ID of the vBucket                  | Gauge      |
-| cbgo_total_lag_current               | The current total lag                                   | N/A                                      | Gauge      |
-| cbgo_process_latency_ms_current      | The latest process latency in milliseconds              | N/A                                      | Gauge      |
-| cbgo_dcp_latency_ms_current          | The latest consumed dcp message latency in milliseconds | N/A                                      | Gauge      |
-| cbgo_rebalance_current               | The number of total rebalance                           | N/A                                      | Counter    |
-| cbgo_active_stream_current           | The number of total active stream                       | N/A                                      | Gauge      |
-| cbgo_total_members_current           | The total number of members in the cluster              | N/A                                      | Gauge      |
-| cbgo_member_number_current           | The number of the current member                        | N/A                                      | Gauge      |
-| cbgo_membership_type_current         | The type of membership of the current member            | Membership type                          | Gauge      |
-| cbgo_offset_write_current            | The latest number of the offset write                   | N/A                                      | Gauge      |
-| cbgo_offset_write_latency_ms_current | The latest offset write latency in milliseconds         | N/A                                      | Gauge      |
+| Metric Name                            | Description                                             | Labels                                        | Value Type |
+|----------------------------------------|---------------------------------------------------------|-----------------------------------------------|------------|
+| `cbgo_mutation_total`                  | Total number of mutations on a specific vBucket         | `vbId`: vBucket ID                            | Counter    |
+| `cbgo_deletion_total`                  | Total number of deletions on a specific vBucket         | `vbId`: vBucket ID                            | Counter    |
+| `cbgo_expiration_total`                | Total number of expirations on a specific vBucket       | `vbId`: vBucket ID                            | Counter    |
+| `cbgo_agent_queue_current`             | Current number of queued items in an agent pipeline     | `address`: node address, `is_dcp`: `true`/`false` | Gauge  |
+| `cbgo_agent_queue_max`                 | Maximum queue capacity of an agent pipeline             | `address`: node address, `is_dcp`: `true`/`false` | Gauge  |
+| `cbgo_seq_no_current`                  | Current acknowledged sequence number on a vBucket       | `vbId`: vBucket ID                            | Gauge      |
+| `cbgo_start_seq_no_current`            | Current snapshot start sequence number on a vBucket     | `vbId`: vBucket ID                            | Gauge      |
+| `cbgo_end_seq_no_current`              | Current snapshot end sequence number on a vBucket       | `vbId`: vBucket ID                            | Gauge      |
+| `cbgo_persist_seq_no_current`          | Minimum persisted sequence number observed on a vBucket | `vbId`: vBucket ID                            | Gauge      |
+| `cbgo_lag_current`                     | Current sequence number lag on a vBucket                | `vbId`: vBucket ID                            | Gauge      |
+| `cbgo_total_lag_current`               | Sum of sequence number lag across assigned vBuckets     | N/A                                           | Gauge      |
+| `cbgo_process_latency_ms_current`      | Latest consumer event processing latency in ms          | N/A                                           | Gauge      |
+| `cbgo_dcp_latency_ms_current`          | Latest consumed DCP message latency in ms               | N/A                                           | Gauge      |
+| `cbgo_rebalance_current`               | Total number of rebalances                              | N/A                                           | Counter    |
+| `cbgo_active_stream_current`           | Current number of active vBucket streams                | N/A                                           | Gauge      |
+| `cbgo_total_members_current`           | Total number of members in the consumer group           | N/A                                           | Gauge      |
+| `cbgo_member_number_current`           | 1-based member number of this instance                  | N/A                                           | Gauge      |
+| `cbgo_membership_type_current`         | Active membership type                                  | `type`: membership type                       | Gauge      |
+| `cbgo_vbucket_count_current`           | Number of vBuckets assigned to this member              | N/A                                           | Gauge      |
+| `cbgo_vbucket_range_start_current`     | First vBucket ID in this member's assigned range        | N/A                                           | Gauge      |
+| `cbgo_vbucket_range_end_current`       | Last vBucket ID in this member's assigned range         | N/A                                           | Gauge      |
+| `cbgo_offset_write_current`            | Number of dirty vBucket offsets written in last commit  | N/A                                           | Gauge      |
+| `cbgo_offset_write_latency_ms_current` | Latency of the last checkpoint write in ms              | N/A                                           | Gauge      |
 
 ### Compatibility
 
@@ -186,10 +210,13 @@ In case you haven't configured a metric.path, the metrics will be exposed at the
 | x<1.1.16       | 6.5.x                            |
 | 1.1.16>=x      | 5.x.x                            |
 
+- On Couchbase Server `6.5.0+`, `go-dcp` automatically enables `UseExpiryOpcode` and `memd.DcpOpenFlagIncludeDeleteTimes` so expired documents arrive as `models.DcpExpiration` (and deletions carry delete timestamps). Older servers emit expirations as `models.DcpDeletion`.
+- On Couchbase Server `7.2.0+` with Magma buckets, DCP change streams are enabled by default unless `dcp.config.disableChangeStreams: true`.
+
 ## Breaking Changes
 
 | Date taking effect | Version | Change                                                                                 | How to check        |
-|--------------------|---------|----------------------------------------------------------------------------------------|---------------------| 
+|--------------------|---------|----------------------------------------------------------------------------------------|---------------------|
 | December 14, 2023  | v1.1.19 | dcp.config.[DisableExpiryOpcode,DisableStreamEndByClient, EnableChangeStreams] removed | Review your configs |
 
 ### Examples
@@ -202,6 +229,24 @@ In case you haven't configured a metric.path, the metrics will be exposed at the
 - [dynamic membership config](example/config_dynamic.yml)
 - [lilCouchbase membership config](example/config_lil_couchbase.yml)
 
+### Testing
+
+- **Unit tests (with race detector):**
+  ```sh
+  make test
+  ```
+- **Live 3-node Couchbase integration tests** (stop/resume, finite mode, dynamic/couchbase/lilCouchbase membership, rebalance, rollback, hard & graceful failover, collections/deletions/expirations, ephemeral buckets, async batching):
+  ```sh
+  make create-cluster version=7.6.5
+  cd test/integration && CB_REQUIRE_CLUSTER=true go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
+  make delete-cluster
+  ```
+  Override cluster targets with `CB_HOSTS`, `CB_USERNAME`, and `CB_PASSWORD`. When `CB_REQUIRE_CLUSTER` is unset and no cluster is reachable, integration tests skip cleanly.
+- **Downstream compatibility test (`go-dcp-redis`):**
+  ```sh
+  cd test/compatibility/go-dcp-redis && go test -race -v ./...
+  ```
+
 ## Grafana Metric Dashboard
 
 [Grafana & Prometheus Example](example/grafana)
@@ -209,10 +254,3 @@ In case you haven't configured a metric.path, the metrics will be exposed at the
 ## Distributed Tracing
 
 [otel-go-dcp](https://github.com/Trendyol/otel-go-dcp)
-
-## Before Contribution
-
-```
-# Make sure to use .githooks as hooks path of your git
-git config core.hooksPath .githooks
-```

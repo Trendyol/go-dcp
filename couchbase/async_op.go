@@ -17,7 +17,10 @@ type asyncOp struct {
 }
 
 func (m *asyncOp) Resolve() {
-	m.signal <- struct{}{}
+	select {
+	case m.signal <- struct{}{}:
+	default:
+	}
 }
 
 func (m *asyncOp) Wait(op gocbcore.PendingOp, err error) error {
@@ -27,11 +30,13 @@ func (m *asyncOp) Wait(op gocbcore.PendingOp, err error) error {
 
 	select {
 	case <-m.ctx.Done():
-		op.Cancel()
+		if op != nil {
+			op.Cancel()
+		}
+		return m.ctx.Err()
 	case <-m.signal:
+		return nil
 	}
-
-	return m.ctx.Err()
 }
 
 func NewAsyncOp(ctx context.Context) AsyncOp {

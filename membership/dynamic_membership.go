@@ -1,6 +1,8 @@
 package membership
 
 import (
+	"sync"
+
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/asaskevich/EventBus"
@@ -8,44 +10,64 @@ import (
 
 type dynamicMembership struct {
 	info     *Model
-	infoChan chan *Model
+	infoChan chan struct{}
+	stopCh   chan struct{}
 	bus      EventBus.Bus
+	mu       sync.RWMutex
+	once     sync.Once
+	stopOnce sync.Once
+}
+
+func (d *dynamicMembership) getInfo() *Model {
+	d.mu.RLock()
+	info := d.info
+	d.mu.RUnlock()
+	return info
 }
 
 func (d *dynamicMembership) GetInfo() *Model {
-	if d.info != nil {
-		return d.info
+	if info := d.getInfo(); info != nil {
+		return info
 	}
+
 	logger.Log.Info("dynamic membership waiting first request")
-	return <-d.infoChan
+	select {
+	case <-d.infoChan:
+		return d.getInfo()
+	case <-d.stopCh:
+		return d.getInfo()
+	}
 }
 
 func (d *dynamicMembership) Close() {
 	err := d.bus.Unsubscribe(helpers.MembershipChangedBusEventName, d.membershipChangedListener)
 	if err != nil {
-		logger.Log.Error("error while unsubscribe: %v", err)
+		logger.Log.Error("error while unsubscribe", "error", err)
 	}
+	d.stopOnce.Do(func() {
+		close(d.stopCh)
+	})
 }
 
 func (d *dynamicMembership) membershipChangedListener(m *Model) {
-	shouldSendMessage := d.info == nil
+	d.mu.Lock()
 	d.info = m
-	if shouldSendMessage {
-		go func() {
-			d.infoChan <- m
-		}()
-	}
+	d.mu.Unlock()
+	d.once.Do(func() {
+		close(d.infoChan)
+	})
 }
 
 func NewDynamicMembership(bus EventBus.Bus) Membership {
 	dm := &dynamicMembership{
-		infoChan: make(chan *Model),
+		infoChan: make(chan struct{}),
+		stopCh:   make(chan struct{}),
 		bus:      bus,
 	}
 
-	err := bus.SubscribeAsync(helpers.MembershipChangedBusEventName, dm.membershipChangedListener, true)
+	err := bus.Subscribe(helpers.MembershipChangedBusEventName, dm.membershipChangedListener)
 	if err != nil {
-		logger.Log.Error("error while subscribe membership changed event, err: %v", err)
+		logger.Log.Error("error while subscribe membership changed event", "error", err)
 		panic(err)
 	}
 

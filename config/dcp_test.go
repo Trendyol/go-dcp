@@ -1,10 +1,14 @@
 package config
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/couchbase/gocbcore/v10"
+	"github.com/rs/zerolog"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -379,5 +383,293 @@ func TestDcpMode(t *testing.T) {
 		if expectedValue != actualValue {
 			t.Errorf("isDcpModeFinite check result. got %v want %v", actualValue, expectedValue)
 		}
+	})
+}
+
+func assertPanics(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic, got none")
+		}
+	}()
+	fn()
+}
+
+func TestConfigTypePredicatesAndPriority(t *testing.T) {
+	c := &Dcp{
+		Metadata: Metadata{Type: MetadataTypeCouchbase},
+		Dcp: ExternalDcp{
+			Group: DCPGroup{Membership: DCPGroupMembership{Type: MembershipTypeCouchbase}},
+		},
+	}
+	if !c.IsCouchbaseMetadata() || c.IsFileMetadata() || c.IsNoopMetadata() || !c.IsCouchbaseMembership() {
+		t.Fatal("unexpected predicate values for couchbase metadata/membership")
+	}
+
+	c.Metadata.Type = MetadataTypeFile
+	if !c.IsFileMetadata() || c.IsCouchbaseMetadata() {
+		t.Fatal("expected IsFileMetadata true")
+	}
+
+	c.Metadata.Type = MetadataTypeNoop
+	if !c.IsNoopMetadata() || c.IsFileMetadata() {
+		t.Fatal("expected IsNoopMetadata true")
+	}
+
+	c.Dcp.Group.Membership.Type = MembershipTypeLilCouchbase
+	if !c.IsCouchbaseMembership() {
+		t.Fatal("expected IsCouchbaseMembership true for lilCouchbase")
+	}
+
+	c.Dcp.Group.Membership.Type = "static"
+	if c.IsCouchbaseMembership() {
+		t.Fatal("expected IsCouchbaseMembership false for static")
+	}
+
+	priorityCases := []struct {
+		in   string
+		want gocbcore.DcpAgentPriority
+	}{
+		{"", gocbcore.DcpAgentPriorityLow},
+		{"low", gocbcore.DcpAgentPriorityLow},
+		{" MEDIUM ", gocbcore.DcpAgentPriorityMed},
+		{"High", gocbcore.DcpAgentPriorityHigh},
+		{"invalid", gocbcore.DcpAgentPriorityLow},
+	}
+	for _, tc := range priorityCases {
+		c.Dcp.Config.Priority = tc.in
+		if got := c.GetDcpAgentPriority(); got != tc.want {
+			t.Errorf("GetDcpAgentPriority(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestGetFileMetadata_Panics(t *testing.T) {
+	assertPanics(t, func() {
+		(&Dcp{}).GetFileMetadata()
+	})
+	assertPanics(t, func() {
+		(&Dcp{Metadata: Metadata{Config: map[string]string{FileMetadataFileNameConfig: ""}}}).GetFileMetadata()
+	})
+}
+
+func TestGetCouchbaseMembership_CustomAndPanics(t *testing.T) {
+	cfg := &Dcp{
+		Dcp: ExternalDcp{
+			Group: DCPGroup{
+				Membership: DCPGroupMembership{
+					Config: map[string]string{
+						CouchbaseMembershipHeartbeatToleranceConfig: "45s",
+					},
+				},
+			},
+		},
+	}
+	got := cfg.GetCouchbaseMembership()
+	if got.HeartbeatToleranceDuration != 45*time.Second || got.ExpirySeconds != 120 {
+		t.Fatalf("unexpected membership config: %+v", got)
+	}
+
+	invalidKeys := []string{
+		CouchbaseMembershipExpirySecondsConfig,
+		CouchbaseMembershipHeartbeatIntervalConfig,
+		CouchbaseMembershipHeartbeatToleranceConfig,
+		CouchbaseMembershipMonitorIntervalConfig,
+		CouchbaseMembershipTimeoutConfig,
+	}
+	for _, k := range invalidKeys {
+		t.Run("panic_"+k, func(t *testing.T) {
+			bad := &Dcp{
+				Dcp: ExternalDcp{
+					Group: DCPGroup{
+						Membership: DCPGroupMembership{Config: map[string]string{k: "not-valid"}},
+					},
+				},
+			}
+			assertPanics(t, func() { bad.GetCouchbaseMembership() })
+		})
+	}
+}
+
+func TestGetKubernetesLeaderElector(t *testing.T) {
+	cfg := &Dcp{
+		LeaderElection: LeaderElection{
+			Config: map[string]string{
+				KubernetesLeaderElectorLeaseLockNameConfig:      "my-lease",
+				KubernetesLeaderElectorLeaseLockNamespaceConfig: "my-ns",
+				KubernetesLeaderElectorLeaseDurationConfig:      "15s",
+				KubernetesLeaderElectorRenewDeadlineConfig:      "10s",
+				KubernetesLeaderElectorRetryPeriodConfig:        "2s",
+			},
+		},
+	}
+	le := cfg.GetKubernetesLeaderElector()
+	if le.LeaseLockName != "my-lease" || le.LeaseLockNamespace != "my-ns" ||
+		le.LeaseDuration != 15*time.Second || le.RenewDeadline != 10*time.Second ||
+		le.RetryPeriod != 2*time.Second {
+		t.Fatalf("unexpected leader elector config: %+v", le)
+	}
+
+	assertPanics(t, func() { (&Dcp{}).GetKubernetesLeaderElector() })
+	assertPanics(t, func() {
+		(&Dcp{LeaderElection: LeaderElection{Config: map[string]string{
+			KubernetesLeaderElectorLeaseLockNameConfig: "only-name",
+		}}}).GetKubernetesLeaderElector()
+	})
+
+	for _, badKey := range []string{
+		KubernetesLeaderElectorLeaseDurationConfig,
+		KubernetesLeaderElectorRenewDeadlineConfig,
+		KubernetesLeaderElectorRetryPeriodConfig,
+	} {
+		t.Run("panic_"+badKey, func(t *testing.T) {
+			bad := &Dcp{LeaderElection: LeaderElection{Config: map[string]string{
+				KubernetesLeaderElectorLeaseLockNameConfig:      "lease",
+				KubernetesLeaderElectorLeaseLockNamespaceConfig: "ns",
+				badKey: "bad",
+			}}}
+			assertPanics(t, func() { bad.GetKubernetesLeaderElector() })
+		})
+	}
+}
+
+func TestGetCouchbaseMetadata_AllOverridesAndPanics(t *testing.T) {
+	cfg := &Dcp{
+		Metadata: Metadata{
+			Config: map[string]string{
+				CouchbaseMetadataHostsConfig:                "h1:8091,h2:8091",
+				CouchbaseMetadataUsernameConfig:             "u",
+				CouchbaseMetadataPasswordConfig:             "p",
+				CouchbaseMetadataBucketConfig:               "b",
+				CouchbaseMetadataScopeConfig:                "s",
+				CouchbaseMetadataCollectionConfig:           "c",
+				CouchbaseMetadataMaxQueueSizeConfig:         "4096",
+				CouchbaseMetadataConnectionBufferSizeConfig: "10mb",
+				CouchbaseMetadataConnectionTimeoutConfig:    "20s",
+				CouchbaseMetadataSecureConnectionConfig:     "true",
+				CouchbaseMetadataRootCAPathConfig:           "/tmp/ca.pem",
+			},
+		},
+	}
+	m := cfg.GetCouchbaseMetadata()
+	if len(m.Hosts) != 2 || m.Username != "u" || m.Password != "p" || m.Bucket != "b" ||
+		m.Scope != "s" || m.Collection != "c" || m.MaxQueueSize != 4096 ||
+		m.ConnectionBufferSize != 10*1024*1024 || m.ConnectionTimeout != 20*time.Second ||
+		!m.SecureConnection || m.RootCAPath != "/tmp/ca.pem" {
+		t.Fatalf("unexpected couchbase metadata: %+v", m)
+	}
+
+	assertPanics(t, func() {
+		(&Dcp{Metadata: Metadata{Config: map[string]string{
+			CouchbaseMetadataConnectionTimeoutConfig: "bad",
+		}}}).GetCouchbaseMetadata()
+	})
+	assertPanics(t, func() {
+		(&Dcp{Metadata: Metadata{Config: map[string]string{
+			CouchbaseMetadataSecureConnectionConfig: "not-bool",
+		}}}).GetCouchbaseMetadata()
+	})
+}
+
+func TestApplyDefaultGroupMembership_EnvOverridesAndPanics(t *testing.T) {
+	t.Run("valid env overrides", func(t *testing.T) {
+		t.Setenv("GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS", "5")
+		t.Setenv("GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER", "3")
+
+		c := &Dcp{}
+		c.applyDefaultGroupMembership()
+		if c.Dcp.Group.Membership.TotalMembers != 5 || c.Dcp.Group.Membership.MemberNumber != 3 {
+			t.Fatalf("unexpected env membership: %+v", c.Dcp.Group.Membership)
+		}
+	})
+
+	t.Run("invalid totalMembers panics", func(t *testing.T) {
+		t.Setenv("GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS", "abc")
+		assertPanics(t, func() { (&Dcp{}).applyDefaultGroupMembership() })
+	})
+
+	t.Run("invalid memberNumber panics", func(t *testing.T) {
+		t.Setenv("GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER", "xyz")
+		assertPanics(t, func() { (&Dcp{}).applyDefaultGroupMembership() })
+	})
+}
+
+func TestApplyLogging_CustomLoggerSkipped(t *testing.T) {
+	t.Cleanup(func() {
+		logger.InitDefaultLogger(logger.INFO)
+	})
+
+	var buf bytes.Buffer
+	logger.Set(zerolog.New(&buf))
+
+	c := &Dcp{}
+	c.applyLogging()
+	if !logger.IsCustom() {
+		t.Fatal("expected custom logger to remain untouched")
+	}
+}
+
+func TestConfig_ValidateAndHardening(t *testing.T) {
+	valid := &Dcp{}
+	valid.ApplyDefaults()
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("default config failed validation: %v", err)
+	}
+
+	badConfigs := []*Dcp{
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 0, MemberNumber: 1}}}},
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 2, MemberNumber: 3}}}},
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 2, MemberNumber: 0}}}},
+		{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}}, API: API{Port: 70000}},
+		{
+			Dcp:            ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}},
+			LeaderElection: LeaderElection{RPC: RPC{Port: -1}},
+		},
+	}
+	for i, cfg := range badConfigs {
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("case %d: expected validation error", i)
+		}
+	}
+
+	// Negative intervals reset to positive defaults, empty collectionNames gets _default.
+	neg := &Dcp{
+		CollectionNames:    []string{},
+		ConnectionTimeout:  -time.Second,
+		HealthCheck:        HealthCheck{Interval: -time.Second, Timeout: -time.Second},
+		Checkpoint:         Checkpoint{Interval: -time.Second, Timeout: -time.Second},
+		RollbackMitigation: RollbackMitigation{Interval: -time.Second, ConfigWatchInterval: -time.Second},
+	}
+	neg.ApplyDefaults()
+	if neg.HealthCheck.Interval <= 0 || neg.Checkpoint.Interval <= 0 || neg.RollbackMitigation.Interval <= 0 ||
+		len(neg.CollectionNames) != 1 || neg.CollectionNames[0] != DefaultCollectionName {
+		t.Fatalf("negative/empty defaults not normalized: %+v", neg)
+	}
+
+	// Metadata hosts trims whitespace and ignores empty entries.
+	metaCfg := (&Dcp{
+		Hosts: []string{"fallback:8091"},
+		Metadata: Metadata{Config: map[string]string{
+			CouchbaseMetadataHostsConfig: " h1:8091 , , h2:8091 ",
+		}},
+	}).GetCouchbaseMetadata()
+	if len(metaCfg.Hosts) != 2 || metaCfg.Hosts[0] != "h1:8091" || metaCfg.Hosts[1] != "h2:8091" {
+		t.Fatalf("hosts not trimmed cleanly: %v", metaCfg.Hosts)
+	}
+
+	// Non-positive membership duration & invalid leader election ordering panic.
+	assertPanics(t, func() {
+		(&Dcp{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{
+			Config: map[string]string{CouchbaseMembershipHeartbeatIntervalConfig: "0s"},
+		}}}}).GetCouchbaseMembership()
+	})
+	assertPanics(t, func() {
+		(&Dcp{LeaderElection: LeaderElection{Config: map[string]string{
+			KubernetesLeaderElectorLeaseLockNameConfig:      "lease",
+			KubernetesLeaderElectorLeaseLockNamespaceConfig: "ns",
+			KubernetesLeaderElectorLeaseDurationConfig:      "5s",
+			KubernetesLeaderElectorRenewDeadlineConfig:      "5s",
+		}}}).GetKubernetesLeaderElector()
 	})
 }

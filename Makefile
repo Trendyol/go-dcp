@@ -17,7 +17,12 @@ lint:
 	golangci-lint run -c .golangci.yml --timeout=5m -v
 
 test:
-	go test ./... .
+	go test -race ./...
+
+coverage:
+	go test -race -covermode=atomic -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out
+	go tool cover -html=coverage.out -o coverage.html
 
 race:
 	CB_VERSION=7.6.5 go test ./... -race .
@@ -27,9 +32,10 @@ tidy:
 	cd example && go mod tidy && cd ..
 	cd example/grafana && go mod tidy && cd ../..
 	cd test/integration && go mod tidy && cd ../..
+	cd test/compatibility/go-dcp-redis && go mod tidy && cd ../../..
 
 create-cluster:
-	bash scripts/create_cluster.sh --version $(version)
+	bash scripts/create_cluster.sh --version $(version) $(if $(hosts_path),--hosts-path $(hosts_path),)
 
 delete-cluster:
 	bash scripts/delete_cluster.sh

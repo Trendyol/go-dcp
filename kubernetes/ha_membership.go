@@ -1,6 +1,8 @@
 package kubernetes
 
 import (
+	"sync"
+
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
@@ -10,44 +12,63 @@ import (
 
 type haMembership struct {
 	info     *membership.Model
-	infoChan chan *membership.Model
+	infoChan chan struct{}
+	stopCh   chan struct{}
 	bus      EventBus.Bus
+	mu       sync.RWMutex
+	once     sync.Once
+	stopOnce sync.Once
+}
+
+func (h *haMembership) getInfo() *membership.Model {
+	h.mu.RLock()
+	info := h.info
+	h.mu.RUnlock()
+	return info
 }
 
 func (h *haMembership) GetInfo() *membership.Model {
-	if h.info != nil {
-		return h.info
+	if info := h.getInfo(); info != nil {
+		return info
 	}
 
-	return <-h.infoChan
+	select {
+	case <-h.infoChan:
+		return h.getInfo()
+	case <-h.stopCh:
+		return h.getInfo()
+	}
 }
 
 func (h *haMembership) Close() {
 	err := h.bus.Unsubscribe(helpers.MembershipChangedBusEventName, h.membershipChangedListener)
 	if err != nil {
-		logger.Log.Error("error while unsubscribe: %v", err)
+		logger.Log.Error("error while unsubscribe", "error", err)
 	}
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+	})
 }
 
 func (h *haMembership) membershipChangedListener(model *membership.Model) {
-	shouldSendMessage := h.info == nil
+	h.mu.Lock()
 	h.info = model
-	if shouldSendMessage {
-		go func() {
-			h.infoChan <- model
-		}()
-	}
+	h.mu.Unlock()
+	h.once.Do(func() {
+		close(h.infoChan)
+	})
 }
 
 func NewHaMembership(_ *config.Dcp, bus EventBus.Bus) membership.Membership {
 	ham := &haMembership{
-		infoChan: make(chan *membership.Model),
+		infoChan: make(chan struct{}),
+		stopCh:   make(chan struct{}),
 		bus:      bus,
 	}
 
-	err := bus.SubscribeAsync(helpers.MembershipChangedBusEventName, ham.membershipChangedListener, true)
+	err := bus.Subscribe(helpers.MembershipChangedBusEventName, ham.membershipChangedListener)
 	if err != nil {
-		logger.Log.Error("error while subscribe membership changed event, err: %v", err)
+		logger.Log.Error("error while subscribe membership changed event", "error", err)
 		panic(err)
 	}
 

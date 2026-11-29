@@ -23,8 +23,9 @@ func (v *VbIDRange) In(vbID uint16) bool {
 }
 
 type PersistSeqNo struct {
-	VbID  uint16
-	SeqNo gocbcore.SeqNo
+	VbUUID gocbcore.VbUUID
+	SeqNo  gocbcore.SeqNo
+	VbID   uint16
 }
 
 type SnapshotMarker struct {
@@ -36,6 +37,7 @@ type InternalDcpMutation struct {
 	EventTime time.Time
 	*gocbcore.DcpMutation
 	Offset         *Offset
+	Xattrs         map[string][]byte
 	CollectionName string
 }
 
@@ -43,11 +45,20 @@ func (i *InternalDcpMutation) IsCreated() bool {
 	return i.RevNo == 1
 }
 
+func (i *InternalDcpMutation) HasXattrs() bool {
+	return len(i.Xattrs) > 0
+}
+
 type InternalDcpDeletion struct {
 	EventTime time.Time
 	*gocbcore.DcpDeletion
 	Offset         *Offset
+	Xattrs         map[string][]byte
 	CollectionName string
+}
+
+func (i *InternalDcpDeletion) HasXattrs() bool {
+	return len(i.Xattrs) > 0
 }
 
 type InternalDcpExpiration struct {
@@ -143,6 +154,7 @@ type CheckpointDocumentCheckpoint struct {
 type CheckpointDocument struct {
 	Checkpoint *CheckpointDocumentCheckpoint `json:"checkpoint"`
 	BucketUUID string                        `json:"bucketUuid"`
+	Corrupted  bool                          `json:"-"`
 }
 
 func NewEmptyCheckpointDocument(bucketUUID string) *CheckpointDocument {

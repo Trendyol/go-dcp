@@ -4,20 +4,15 @@ import (
 	"context"
 	"errors"
 	"sync"
-
-	"github.com/asaskevich/EventBus"
+	"sync/atomic"
 
 	"github.com/Trendyol/go-dcp/config"
-
-	"github.com/Trendyol/go-dcp/leaderelector"
-
-	"github.com/Trendyol/go-dcp/models"
-
 	"github.com/Trendyol/go-dcp/kubernetes"
-
+	"github.com/Trendyol/go-dcp/leaderelector"
 	"github.com/Trendyol/go-dcp/logger"
-
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/servicediscovery"
+	"github.com/asaskevich/EventBus"
 )
 
 const (
@@ -37,39 +32,82 @@ type leaderElection struct {
 	config           *config.Dcp
 	newLeaderLock    *sync.Mutex
 	elector          leaderelector.LeaderElector
+	cancel           context.CancelFunc
+	generation       atomic.Uint64
+	stopped          atomic.Bool
 }
 
 func (l *leaderElection) OnBecomeLeader() {
+	if l.stopped.Load() {
+		return
+	}
+	l.generation.Add(1)
+	l.newLeaderLock.Lock()
+	defer l.newLeaderLock.Unlock()
+	if l.stopped.Load() {
+		return
+	}
+
 	l.serviceDiscovery.BeLeader()
 	l.serviceDiscovery.RemoveLeader()
 }
 
 func (l *leaderElection) OnResignLeader() {
-	l.serviceDiscovery.DontBeLeader()
-	l.serviceDiscovery.RemoveAll()
-}
-
-func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
+	l.generation.Add(1)
 	l.newLeaderLock.Lock()
 	defer l.newLeaderLock.Unlock()
 
 	l.serviceDiscovery.DontBeLeader()
 	l.serviceDiscovery.RemoveAll()
+}
+
+func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
+	if leaderIdentity == nil || l.stopped.Load() {
+		return
+	}
+
+	gen := l.generation.Add(1)
+
+	l.newLeaderLock.Lock()
+	if l.stopped.Load() || l.generation.Load() != gen {
+		l.newLeaderLock.Unlock()
+		return
+	}
+	l.serviceDiscovery.DontBeLeader()
+	l.serviceDiscovery.RemoveAll()
 	l.serviceDiscovery.RemoveLeader()
+	l.newLeaderLock.Unlock()
 
 	leaderClient, err := servicediscovery.NewClient(l.config.LeaderElection.RPC.Port, l.myIdentity, leaderIdentity)
 	if err != nil {
+		logger.Log.Error("error while connecting to leader rpc", "leader", leaderIdentity.Name, "error", err)
+		return
+	}
+
+	if l.stopped.Load() || l.generation.Load() != gen {
+		_ = leaderClient.Close()
 		return
 	}
 
 	leaderService := servicediscovery.NewService(leaderClient, leaderIdentity.Name, leaderIdentity.ClusterJoinTime)
 
+	l.newLeaderLock.Lock()
+	if l.stopped.Load() || l.generation.Load() != gen {
+		l.newLeaderLock.Unlock()
+		_ = leaderClient.Close()
+		return
+	}
 	l.serviceDiscovery.AssignLeader(leaderService)
+	l.newLeaderLock.Unlock()
 
 	err = leaderClient.Register()
 	if err != nil {
-		logger.Log.Error("error while registering leader client, err: %v", err)
-		panic(err)
+		logger.Log.Error("error while registering leader client", "leader", leaderIdentity.Name, "error", err)
+		l.newLeaderLock.Lock()
+		if l.generation.Load() == gen {
+			l.serviceDiscovery.RemoveLeader()
+		}
+		l.newLeaderLock.Unlock()
 	}
 }
 
@@ -81,7 +119,7 @@ func (l *leaderElection) Start() {
 		l.myIdentity = kubernetesClient.GetIdentity()
 	} else {
 		err := errors.New("leader election type is not supported")
-		logger.Log.Error("error while leader election: %s, err: %v", l.config.LeaderElection.Type, err)
+		logger.Log.Error("error while leader election", "type", l.config.LeaderElection.Type, "error", err)
 		panic(err)
 	}
 
@@ -92,12 +130,23 @@ func (l *leaderElection) Start() {
 		l.elector = kubernetes.NewLeaderElector(kubernetesClient, l.config, l.myIdentity, l, l.bus)
 	}
 
-	l.elector.Run(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	l.cancel = cancel
+	l.elector.Run(ctx)
 }
 
 func (l *leaderElection) Stop() {
-	l.elector.Close()
-	l.rpcServer.Shutdown()
+	l.stopped.Store(true)
+	l.generation.Add(1)
+	if l.cancel != nil {
+		l.cancel()
+	}
+	if l.elector != nil {
+		l.elector.Close()
+	}
+	if l.rpcServer != nil {
+		l.rpcServer.Shutdown()
+	}
 }
 
 func NewLeaderElection(

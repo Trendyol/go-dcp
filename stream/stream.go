@@ -7,26 +7,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Trendyol/go-dcp/stream/offset"
-
-	"github.com/Trendyol/go-dcp/tracing"
-
-	"github.com/Trendyol/go-dcp/membership"
-
-	"github.com/couchbase/gocbcore/v10"
-
-	"github.com/Trendyol/go-dcp/wrapper"
-
 	"github.com/Trendyol/go-dcp/config"
-
-	"github.com/Trendyol/go-dcp/metadata"
-
 	"github.com/Trendyol/go-dcp/couchbase"
-	"github.com/Trendyol/go-dcp/models"
-
-	"github.com/Trendyol/go-dcp/logger"
-
 	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/metadata"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/stream/offset"
+	"github.com/Trendyol/go-dcp/tracing"
+	"github.com/Trendyol/go-dcp/wrapper"
+	"github.com/couchbase/gocbcore/v10"
 )
 
 type Stream interface {
@@ -42,70 +33,228 @@ type Stream interface {
 	IsOpen() bool
 }
 
+type savedOffset struct {
+	vbUUID gocbcore.VbUUID
+	seqNo  uint64
+}
+
+type savedOffsetUnmarker interface {
+	unmarkSavedOffsets(saved map[uint16]savedOffset)
+}
+
+type persistSeqNoUUIDSetter interface {
+	SetPersistSeqNoWithUUID(vbUUID gocbcore.VbUUID, seqNo gocbcore.SeqNo)
+}
+
 type Metric struct {
 	ProcessLatency int64
 	DcpLatency     int64
 	Rebalance      int
 }
 
+type pendingAckState struct {
+	mu       sync.Mutex
+	unacked  map[uint16]int
+	deferred map[uint16]*deferredOffset
+}
+
+type deferredOffset struct {
+	offset *models.Offset
+	dirty  bool
+}
+
+func newPendingAckState() *pendingAckState {
+	return &pendingAckState{
+		unacked:  make(map[uint16]int),
+		deferred: make(map[uint16]*deferredOffset),
+	}
+}
+
+func (p *pendingAckState) addUnacked(vbID uint16) {
+	p.mu.Lock()
+	p.unacked[vbID]++
+	p.mu.Unlock()
+}
+
+func (p *pendingAckState) completeUnacked(vbID uint16) (*models.Offset, bool, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unacked[vbID] > 0 {
+		p.unacked[vbID]--
+	}
+	if p.unacked[vbID] > 0 {
+		return nil, false, false
+	}
+	delete(p.unacked, vbID)
+	def := p.deferred[vbID]
+	if def == nil {
+		return nil, false, false
+	}
+	delete(p.deferred, vbID)
+	return def.offset, def.dirty, true
+}
+
+func (p *pendingAckState) deferIfPending(vbID uint16, off *models.Offset, dirty bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unacked[vbID] <= 0 {
+		return false
+	}
+	prev := p.deferred[vbID]
+	if prev == nil || prev.offset.VbUUID != off.VbUUID || off.SeqNo >= prev.offset.SeqNo {
+		combinedDirty := dirty || (prev != nil && prev.dirty)
+		p.deferred[vbID] = &deferredOffset{offset: off, dirty: combinedDirty}
+	} else if dirty {
+		prev.dirty = true
+	}
+	return true
+}
+
+func (p *pendingAckState) reset() {
+	p.mu.Lock()
+	clear(p.unacked)
+	clear(p.deferred)
+	p.mu.Unlock()
+}
+
 type stream struct {
-	client                       couchbase.Client
-	metadata                     metadata.Metadata
-	checkpoint                   Checkpoint
-	rollbackMitigation           couchbase.RollbackMitigation
-	vBucketDiscovery             VBucketDiscovery
-	eventHandler                 models.EventHandler
-	config                       *config.Dcp
-	metric                       *Metric
-	rebalanceTimer               *time.Timer
-	vbIDRange                    *models.VbIDRange
-	dirtyOffsets                 *wrapper.ConcurrentSwissMap[uint16, bool]
-	stopCh                       chan struct{}
-	consumer                     models.Consumer
-	bucketInfo                   *couchbase.BucketInfo
-	finishStreamWithEndEventCh   chan struct{}
-	finishStreamWithCloseCh      chan struct{}
-	offsets                      *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
-	observers                    *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer]
-	collectionIDs                map[uint32]string
-	streamEndNotSupportedData    *streamEndNotSupportedData
-	tracerComponent              *tracing.TracerComponent
-	rebalanceLock                sync.Mutex
-	activeStreams                atomic.Int32
-	streamFinishedWithCloseCh    bool
-	streamFinishedWithEndEventCh bool
-	anyDirtyOffset               bool
-	balancing                    bool
-	closeWithCancel              bool
-	open                         bool
+	client                     couchbase.Client
+	metadata                   metadata.Metadata
+	checkpoint                 Checkpoint
+	rollbackMitigation         couchbase.RollbackMitigation
+	vBucketDiscovery           VBucketDiscovery
+	eventHandler               models.EventHandler
+	config                     *config.Dcp
+	metric                     *Metric
+	rebalanceTimer             *time.Timer
+	vbIDRange                  *models.VbIDRange
+	dirtyOffsets               *wrapper.ConcurrentSwissMap[uint16, bool]
+	stopCh                     chan struct{}
+	closedCh                   chan struct{}
+	consumer                   models.Consumer
+	bucketInfo                 *couchbase.BucketInfo
+	lifecycle                  *streamLifecycle
+	offsets                    *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
+	observers                  *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer]
+	collectionIDs              map[uint32]string
+	streamEndNotSupportedData  *streamEndNotSupportedData
+	tracerComponent            *tracing.TracerComponent
+	pendingAcks                *pendingAckState
+	reopenRetryDelay           time.Duration
+	opMu                       sync.Mutex
+	rebalanceStateMu           sync.Mutex
+	rebalanceWg                sync.WaitGroup
+	stateMu                    sync.RWMutex
+	metricMu                   sync.RWMutex
+	stopOnce                   sync.Once
+	closedChOnce               sync.Once
+	activeStreams              atomic.Int32
+	closed                     atomic.Bool
+	rollbackMitigationDisabled atomic.Bool
+	anyDirtyOffset             bool
+	balancing                  bool
+	rebalancePending           bool
+	closeWithCancel            bool
+	open                       bool
+}
+
+// Each opening owns its completion. Neither a late callback nor a delayed
+// waiter from an earlier opening may terminate a stream opened by rebalance.
+type streamLifecycle struct {
+	done          chan bool
+	cancelCh      chan struct{}
+	mu            sync.Mutex
+	wg            sync.WaitGroup
+	finishOnce    sync.Once
+	cancelOnce    sync.Once
+	closing       bool
+	activeStreams atomic.Int32
+}
+
+func newStreamLifecycle() *streamLifecycle {
+	return &streamLifecycle{
+		done:     make(chan bool, 1),
+		cancelCh: make(chan struct{}),
+	}
+}
+
+func (l *streamLifecycle) finish(terminal bool) {
+	l.finishOnce.Do(func() { l.done <- terminal })
+}
+
+func (l *streamLifecycle) markClosing() {
+	l.mu.Lock()
+	l.closing = true
+	l.mu.Unlock()
+	l.cancelOnce.Do(func() {
+		if l.cancelCh != nil {
+			close(l.cancelCh)
+		}
+	})
+}
+
+func (l *streamLifecycle) isClosing() bool {
+	l.mu.Lock()
+	c := l.closing
+	l.mu.Unlock()
+	return c
 }
 
 type streamEndNotSupportedData struct {
 	queue  chan struct{}
-	ending bool
+	ending atomic.Bool
 }
 
 func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
-	if s.vbIDRange.In(vbID) {
-		if current, ok := s.offsets.Load(vbID); ok && current.SeqNo > offset.SeqNo {
-			return
-		}
-		s.offsets.Store(vbID, offset)
-		s.consumer.TrackOffset(vbID, offset)
-		if !dirty {
-			return
-		}
+	s.stateMu.RLock()
+	vbIDRange := s.vbIDRange
+	offsets := s.offsets
+	dirtyOffsets := s.dirtyOffsets
+	s.stateMu.RUnlock()
 
-		s.dirtyOffsets.StoreIf(vbID, func(p bool, f bool) (v bool, s bool) {
-			if !f || (f && !p) {
-				return true, true
-			}
-
-			return p, false
-		})
-	} else {
-		logger.Log.Warn("vbID: %v not belong our vbID range", vbID)
+	if vbIDRange == nil || offsets == nil || dirtyOffsets == nil || !vbIDRange.In(vbID) {
+		logger.Log.Warn("vbID does not belong to our range", "vbID", vbID)
+		return
 	}
+
+	updated := false
+	offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
+		if found && current != nil && current.VbUUID == offset.VbUUID && current.SeqNo > offset.SeqNo {
+			return current, false
+		}
+		updated = true
+		return offset, true
+	})
+
+	if !updated {
+		return
+	}
+
+	s.consumer.TrackOffset(vbID, offset)
+	if !dirty {
+		return
+	}
+
+	dirtyOffsets.StoreIf(vbID, func(p bool, f bool) (v bool, s bool) {
+		if !f || (f && !p) {
+			return true, true
+		}
+
+		return p, false
+	})
+
+	s.stateMu.Lock()
+	if s.dirtyOffsets == dirtyOffsets {
+		s.anyDirtyOffset = true
+	}
+	s.stateMu.Unlock()
+}
+
+func (s *stream) setControlOrMetaOffset(vbID uint16, offset *models.Offset, dirty bool) {
+	if s.pendingAcks != nil && s.pendingAcks.deferIfPending(vbID, offset, dirty) {
+		return
+	}
+	s.setOffset(vbID, offset, dirty)
 }
 
 func (s *stream) waitAndForward(
@@ -114,20 +263,45 @@ func (s *stream) waitAndForward(
 	offset *models.Offset,
 	vbID uint16,
 	eventTime time.Time,
+	key []byte,
 ) {
-	if helpers.IsMetadata(payload) {
-		s.setOffset(vbID, offset, false)
+	if helpers.HasMetadataPrefix(key) {
+		s.setControlOrMetaOffset(vbID, offset, false)
 		return
 	}
 
-	s.metric.DcpLatency = time.Since(eventTime).Milliseconds()
+	s.metricMu.Lock()
+	if s.metric != nil {
+		s.metric.DcpLatency = time.Since(eventTime).Milliseconds()
+	}
+	s.metricMu.Unlock()
 
+	s.stateMu.RLock()
+	cp := s.checkpoint
+	s.stateMu.RUnlock()
+
+	var commitFn func()
+	if cp != nil {
+		commitFn = cp.Save
+	}
+
+	if s.pendingAcks != nil {
+		s.pendingAcks.addUnacked(vbID)
+	}
+
+	var ackOnce sync.Once
 	ctx := &models.ListenerContext{
-		Commit: s.checkpoint.Save,
+		Commit: commitFn,
 		Event:  payload,
 		Ack: func() {
-			s.setOffset(vbID, offset, true)
-			s.anyDirtyOffset = true
+			ackOnce.Do(func() {
+				s.setOffset(vbID, offset, true)
+				if s.pendingAcks != nil {
+					if defOff, defDirty, ok := s.pendingAcks.completeUnacked(vbID); ok {
+						s.setOffset(vbID, defOff, defDirty)
+					}
+				}
+			})
 		},
 		ListenerTracerComponent: s.tracerComponent.NewListenerTracerComponent(spanCtx),
 	}
@@ -136,209 +310,476 @@ func (s *stream) waitAndForward(
 
 	s.consumer.ConsumeEvent(ctx)
 
-	s.metric.ProcessLatency = time.Since(start).Milliseconds()
+	s.metricMu.Lock()
+	if s.metric != nil {
+		s.metric.ProcessLatency = time.Since(start).Milliseconds()
+	}
+	s.metricMu.Unlock()
 }
 
 func (s *stream) listen(args models.ListenerArgs) {
 	switch v := args.Event.(type) {
 	case models.DcpMutation:
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime)
+		var key []byte
+		if v.DcpMutation != nil {
+			key = v.Key
+		}
+		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key)
 	case models.DcpDeletion:
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime)
+		var key []byte
+		if v.DcpDeletion != nil {
+			key = v.Key
+		}
+		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key)
 	case models.DcpExpiration:
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime)
+		var key []byte
+		if v.DcpExpiration != nil {
+			key = v.Key
+		}
+		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key)
 	case models.DcpSeqNoAdvanced:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpCollectionCreation:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpCollectionDeletion:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpCollectionFlush:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpScopeCreation:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpScopeDeletion:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpCollectionModification:
-		s.setOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	default:
 	}
 }
 
-func (s *stream) reopenStream(vbID uint16) {
+func (s *stream) reopenStream(vbID uint16, lifecycle *streamLifecycle) {
 	retry := 5
+	delay := s.reopenRetryDelay
+	if delay == 0 {
+		delay = time.Second
+	}
 
 	for {
+		if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) {
+			logger.Log.Debug("re-open stream aborted because stream is closing", "vbID", vbID)
+			return
+		}
+
 		err := s.openStream(vbID)
 		if err == nil {
-			logger.Log.Info("re-open stream, vbID: %d", vbID)
-			break
-		} else {
-			logger.Log.Warn("cannot re-open stream, vbID: %d, err: %v", vbID, err)
+			logger.Log.Info("re-open stream", "vbID", vbID)
+			return
 		}
+
+		logger.Log.Warn("cannot re-open stream", "vbID", vbID, "error", err)
 
 		retry--
 		if retry == 0 {
-			logger.Log.Error("error while re-open stream, vbID: %d, err: give up after few retry", vbID)
+			if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) {
+				return
+			}
+			logger.Log.Error("error while re-open stream", "vbID", vbID, "error", err)
 			panic(err)
 		}
 
-		time.Sleep(time.Second)
+		if lifecycle != nil && lifecycle.cancelCh != nil {
+			timer := time.NewTimer(delay)
+			select {
+			case <-lifecycle.cancelCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		} else {
+			time.Sleep(delay)
+		}
 	}
 }
 
-func (s *stream) listenEnd(endContext models.DcpStreamEndContext) {
-	if s.streamEndNotSupportedData != nil && s.streamEndNotSupportedData.ending {
-		<-s.streamEndNotSupportedData.queue
+func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *streamLifecycle) {
+	if s.streamEndNotSupportedData != nil && s.streamEndNotSupportedData.ending.Load() {
+		select {
+		case <-s.streamEndNotSupportedData.queue:
+		default:
+		}
+	}
+	lifecycle.mu.Lock()
+	if lifecycle.closing {
+		lifecycle.mu.Unlock()
+		return
 	}
 
-	if !s.closeWithCancel && endContext.Err != nil {
+	s.stateMu.RLock()
+	closeWithCancel := s.closeWithCancel
+	s.stateMu.RUnlock()
+
+	if !closeWithCancel && endContext.Err != nil {
 		if !errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) {
-			logger.Log.Warn("end stream vbID: %v got error: %v", endContext.Event.VbID, endContext.Err)
+			logger.Log.Warn("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
 		} else {
-			logger.Log.Debug("end stream vbID: %v got error: %v", endContext.Event.VbID, endContext.Err)
+			logger.Log.Debug("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
 		}
 	}
 
 	if endContext.Err == nil {
-		logger.Log.Debug("end stream vbID: %v", endContext.Event.VbID)
+		logger.Log.Debug("end stream", "vbID", endContext.Event.VbID)
 	}
 
-	if !s.closeWithCancel && !s.balancing && endContext.Err != nil &&
+	if endContext.Err != nil &&
 		!errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) {
-		go s.reopenStream(endContext.Event.VbID)
+		lifecycle.wg.Add(1)
+		lifecycle.mu.Unlock()
+		go func(vbID uint16) {
+			defer lifecycle.wg.Done()
+			s.reopenStream(vbID, lifecycle)
+		}(endContext.Event.VbID)
 	} else {
-		activeStreams := s.activeStreams.Add(-1)
-		if activeStreams == 0 && !s.streamFinishedWithCloseCh {
-			s.finishStreamWithEndEventCh <- struct{}{}
+		activeStreams := lifecycle.activeStreams.Add(-1)
+		s.activeStreams.Store(activeStreams)
+		lifecycle.mu.Unlock()
+		if activeStreams == 0 {
+			lifecycle.finish(true)
 		}
 	}
 }
 
 func (s *stream) Open() {
-	s.streamFinishedWithCloseCh = false
-	s.streamFinishedWithEndEventCh = false
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.openLocked()
+}
+
+//nolint:funlen
+func (s *stream) openLocked() {
+	if s.closed.Load() {
+		return
+	}
+
+	lifecycle := newStreamLifecycle()
+	s.stateMu.Lock()
+	s.lifecycle = lifecycle
+	s.stateMu.Unlock()
 
 	s.eventHandler.BeforeStreamStart()
 
 	vBuckets := s.client.GetNumVBuckets()
 	vbIDs := s.vBucketDiscovery.Get()
-	s.vbIDRange = &models.VbIDRange{
-		Start: vbIDs[0],
-		End:   vbIDs[len(vbIDs)-1],
+	if s.closed.Load() {
+		return
 	}
 
-	s.activeStreams.Swap(int32(len(vbIDs)))
+	var vbIDRange *models.VbIDRange
+	if len(vbIDs) > 0 {
+		vbIDRange = &models.VbIDRange{
+			Start: vbIDs[0],
+			End:   vbIDs[len(vbIDs)-1],
+		}
+	}
+
+	lifecycle.activeStreams.Store(int32(len(vbIDs)))
+	s.activeStreams.Store(int32(len(vbIDs)))
 
 	latestSeqNoInitializer := offset.NewOffsetLatestSeqNoInit(s.config)
 
-	s.checkpoint = NewCheckpoint(s, vbIDs, s.client, s.metadata, s.config, latestSeqNoInitializer)
-	s.offsets, s.dirtyOffsets, s.anyDirtyOffset = s.checkpoint.Load()
+	cp := NewCheckpoint(s, vbIDs, s.client, s.metadata, s.config, latestSeqNoInitializer)
+	offsets, dirtyOffsets, anyDirtyOffset := cp.Load()
 
-	s.observers = wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
-	s.offsets.Range(func(vbID uint16, offset *models.Offset) bool {
-		s.observers.Store(
+	// Determine rollback mitigation disable state BEFORE constructing observers so
+	// ephemeral buckets never block inside observer.waitRollbackMitigation.
+	rollbackDisabled := s.isRollbackMitigationDisabled()
+	if !rollbackDisabled && s.bucketInfo != nil && s.bucketInfo.IsEphemeral() {
+		logger.Log.Info("rollback mitigation is disabled for ephemeral bucket")
+		s.rollbackMitigationDisabled.Store(true)
+		rollbackDisabled = true
+	}
+
+	observerCfg := *s.config
+	observerCfg.RollbackMitigation.Disabled = rollbackDisabled
+
+	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
+	offsets.Range(func(vbID uint16, off *models.Offset) bool {
+		observers.Store(
 			vbID,
-			couchbase.NewObserver(s.config,
-				vbID, offset.LatestSeqNo, s.listen, s.listenEnd, s.collectionIDs, s.tracerComponent,
+			couchbase.NewObserver(&observerCfg,
+				vbID, off.LatestSeqNo, s.listen,
+				func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) },
+				s.collectionIDs, s.tracerComponent,
 			),
 		)
 
 		return true
 	})
 
-	if !s.config.RollbackMitigation.Disabled {
-		if s.bucketInfo.IsEphemeral() {
-			logger.Log.Info("rollback mitigation is disabled for ephemeral bucket")
-			s.config.RollbackMitigation.Disabled = true
-		} else {
-			s.rollbackMitigation = couchbase.NewRollbackMitigation(s.client, s.config, vbIDs, s.dispatchPersistSeqNo)
-			s.rollbackMitigation.Start()
-		}
+	if s.pendingAcks != nil {
+		s.pendingAcks.reset()
 	}
 
-	s.openAllStreams(vbIDs)
+	s.stateMu.Lock()
+	s.vbIDRange = vbIDRange
+	s.checkpoint = cp
+	s.offsets = offsets
+	s.dirtyOffsets = dirtyOffsets
+	s.anyDirtyOffset = anyDirtyOffset
+	s.observers = observers
+	s.stateMu.Unlock()
+
+	if !rollbackDisabled && len(vbIDs) > 0 {
+		rm := couchbase.NewRollbackMitigation(s.client, s.config, vbIDs, s.dispatchPersistSeqNo)
+		s.stateMu.Lock()
+		s.rollbackMitigation = rm
+		s.stateMu.Unlock()
+		rm.Start()
+	}
+
+	if len(vbIDs) > 0 {
+		s.openAllStreams(vbIDs)
+	}
 
 	logger.Log.Info("stream started")
 	s.eventHandler.AfterStreamStart()
 
-	s.checkpoint.StartSchedule()
+	cp.StartSchedule()
 
-	go s.wait()
+	go s.wait(lifecycle)
+	s.stateMu.Lock()
 	s.open = true
+	s.stateMu.Unlock()
+}
+
+func (s *stream) isRollbackMitigationDisabled() bool {
+	return s.config.RollbackMitigation.Disabled || s.rollbackMitigationDisabled.Load()
 }
 
 func (s *stream) IsOpen() bool {
-	return s.open
+	s.stateMu.RLock()
+	open := s.open
+	s.stateMu.RUnlock()
+	return open
 }
 
-func (s *stream) Rebalance() {
-	if s.balancing && s.rebalanceTimer != nil {
-		// Is rebalance timer triggered already
-		if s.rebalanceTimer.Stop() {
-			s.rebalanceTimer.Reset(s.config.Dcp.Group.Membership.RebalanceDelay)
-			logger.Log.Info("latest rebalance time is resetted")
-		} else {
-			s.rebalanceTimer = time.AfterFunc(s.config.Dcp.Group.Membership.RebalanceDelay, s.Rebalance)
-			logger.Log.Info("latest rebalance time is reassigned")
-		}
-		return
+// ActiveStreamStatus returns an atomic snapshot of stream openness, active DCP
+// stream count, and assigned vBucket count under stateMu so health checks cannot
+// observe a torn or ABA rebalance state.
+func (s *stream) ActiveStreamStatus() (bool, int32, int32) {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if !s.open || s.offsets == nil {
+		return false, 0, 0
 	}
-	logger.Log.Info("rebalance starting")
-	s.rebalanceLock.Lock()
+	return true, s.activeStreams.Load(), int32(s.offsets.Count())
+}
 
-	s.eventHandler.BeforeRebalanceStart()
+func (s *stream) rebalanceDelay() time.Duration {
+	if s.config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
+		return 0
+	}
+	return s.config.Dcp.Group.Membership.RebalanceDelay
+}
+
+func (s *stream) tryReschedulePendingRebalance() bool {
+	s.rebalanceStateMu.Lock()
+	defer s.rebalanceStateMu.Unlock()
+
+	if s.closed.Load() {
+		return true
+	}
 
 	if !s.balancing {
 		s.balancing = true
-		s.Close(false)
+		s.rebalanceWg.Add(1)
+		return false
 	}
 
+	delay := s.rebalanceDelay()
+	if s.rebalanceTimer != nil && s.rebalanceTimer.Stop() {
+		s.rebalanceTimer.Reset(delay)
+		logger.Log.Info("latest rebalance time is resetted")
+	} else {
+		// Timer already fired or rebalance is currently opening; coalesce into one follow-up pass.
+		s.rebalancePending = true
+		logger.Log.Info("rebalance already in progress, coalescing follow-up rebalance")
+	}
+	return true
+}
+
+func (s *stream) Rebalance() {
+	if s.closed.Load() {
+		return
+	}
+
+	if s.tryReschedulePendingRebalance() {
+		return
+	}
+
+	logger.Log.Info("rebalance starting")
+
+	s.stateMu.RLock()
+	lifecycle := s.lifecycle
+	s.stateMu.RUnlock()
+	if lifecycle != nil {
+		lifecycle.markClosing()
+	}
+
+	s.eventHandler.BeforeRebalanceStart()
+	s.opMu.Lock()
+	s.closeLocked(false)
+	s.opMu.Unlock()
 	s.eventHandler.AfterRebalanceStart()
 
-	if s.config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
-		s.rebalanceTimer = time.AfterFunc(0, s.rebalance)
+	s.rebalanceStateMu.Lock()
+	if s.closed.Load() {
+		s.balancing = false
+		s.rebalancePending = false
+		s.rebalanceTimer = nil
+		s.rebalanceStateMu.Unlock()
+		s.rebalanceWg.Done()
+		return
+	}
+
+	delay := s.rebalanceDelay()
+	// Any Rebalance() that arrived during closeLocked(false) is already covered by this timer.
+	s.rebalancePending = false
+	s.rebalanceTimer = time.AfterFunc(delay, s.rebalance)
+	if delay == 0 {
 		logger.Log.Info("rebalance delay is disabled on dynamic membership")
 	} else {
-		s.rebalanceTimer = time.AfterFunc(s.config.Dcp.Group.Membership.RebalanceDelay, s.rebalance)
-		logger.Log.Info("rebalance will start after %v", s.config.Dcp.Group.Membership.RebalanceDelay)
+		logger.Log.Info("rebalance will start", "delay", delay)
 	}
+	s.rebalanceStateMu.Unlock()
+}
+
+func (s *stream) waitDelayOrClosed(delay time.Duration) bool {
+	if delay <= 0 {
+		return !s.closed.Load()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-s.closedCh:
+		return false
+	case <-timer.C:
+		return !s.closed.Load()
+	}
+}
+
+func (s *stream) clearRebalanceState() {
+	s.rebalanceStateMu.Lock()
+	s.balancing = false
+	s.rebalancePending = false
+	s.rebalanceTimer = nil
+	s.rebalanceStateMu.Unlock()
+}
+
+func (s *stream) closeForFollowUpRebalance() {
+	s.stateMu.RLock()
+	lifecycle := s.lifecycle
+	s.stateMu.RUnlock()
+	if lifecycle != nil {
+		lifecycle.markClosing()
+	}
+
+	s.eventHandler.BeforeRebalanceStart()
+	s.opMu.Lock()
+	s.closeLocked(false)
+	s.opMu.Unlock()
+	s.eventHandler.AfterRebalanceStart()
 }
 
 func (s *stream) rebalance() {
-	logger.Log.Info("reassigning vbuckets and opening stream is starting")
+	defer s.rebalanceWg.Done()
 
-	defer s.rebalanceLock.Unlock()
+	for {
+		if s.closed.Load() {
+			s.clearRebalanceState()
+			return
+		}
 
-	s.eventHandler.BeforeRebalanceEnd()
-	s.Open()
-	s.metric.Rebalance++
+		logger.Log.Info("reassigning vbuckets and opening stream is starting")
+		s.eventHandler.BeforeRebalanceEnd()
+		s.Open()
 
-	logger.Log.Info("rebalance is finished")
-	s.balancing = false
-	s.eventHandler.AfterRebalanceEnd()
+		s.metricMu.Lock()
+		if s.metric != nil {
+			s.metric.Rebalance++
+		}
+		s.metricMu.Unlock()
+
+		logger.Log.Info("rebalance is finished")
+		s.eventHandler.AfterRebalanceEnd()
+
+		s.rebalanceStateMu.Lock()
+		if !s.rebalancePending || s.closed.Load() {
+			s.balancing = false
+			s.rebalancePending = false
+			s.rebalanceTimer = nil
+			s.rebalanceStateMu.Unlock()
+			return
+		}
+		s.rebalancePending = false
+		s.rebalanceStateMu.Unlock()
+
+		s.closeForFollowUpRebalance()
+
+		if !s.waitDelayOrClosed(s.rebalanceDelay()) {
+			s.clearRebalanceState()
+			return
+		}
+	}
 }
 
 func (s *stream) Save() {
-	s.checkpoint.Save()
+	s.stateMu.RLock()
+	cp := s.checkpoint
+	s.stateMu.RUnlock()
+	if cp != nil {
+		cp.Save()
+	}
 }
 
 func (s *stream) dispatchPersistSeqNo(persistSeqNo *models.PersistSeqNo) {
-	if s.observers != nil {
-		if observer, ok := s.observers.Load(persistSeqNo.VbID); ok {
-			observer.SetPersistSeqNo(persistSeqNo.SeqNo)
+	if persistSeqNo == nil {
+		return
+	}
+	s.stateMu.RLock()
+	observers := s.observers
+	s.stateMu.RUnlock()
+	if observers != nil {
+		if observer, ok := observers.Load(persistSeqNo.VbID); ok && observer != nil {
+			if setter, ok := observer.(persistSeqNoUUIDSetter); ok {
+				setter.SetPersistSeqNoWithUUID(persistSeqNo.VbUUID, persistSeqNo.SeqNo)
+			} else {
+				observer.SetPersistSeqNo(persistSeqNo.SeqNo)
+			}
 		}
 	}
 }
 
 func (s *stream) openStream(vbID uint16) error {
-	offset, exist := s.offsets.Load(vbID)
+	s.stateMu.RLock()
+	offsets := s.offsets
+	observers := s.observers
+	s.stateMu.RUnlock()
+
+	if offsets == nil {
+		return fmt.Errorf("offset map is not initialized for vbID %d", vbID)
+	}
+
+	offset, exist := offsets.Load(vbID)
 	if !exist {
-		err := fmt.Errorf("vbID: %d not found on offset map", vbID)
-		logger.Log.Error("error while opening stream, err: %v", err)
+		err := fmt.Errorf("vbID %d not found on offset map", vbID)
+		logger.Log.Error("error while opening stream", "vbID", vbID, "error", err)
 		return err
 	}
-	observer, _ := s.observers.Load(vbID)
+	if observers == nil {
+		return fmt.Errorf("observers not initialized for vbID %d", vbID)
+	}
+	observer, ok := observers.Load(vbID)
+	if !ok || observer == nil {
+		return fmt.Errorf("observer not found for vbID %d", vbID)
+	}
 	return s.client.OpenStream(vbID, s.collectionIDs, offset, observer)
 }
 
@@ -346,128 +787,292 @@ func (s *stream) openAllStreams(vbIDs []uint16) {
 	openWg := &sync.WaitGroup{}
 	openWg.Add(len(vbIDs))
 
+	var openErrMu sync.Mutex
+	var openErr error
+
 	for _, vbID := range vbIDs {
 		go func(innerVbId uint16) {
+			defer openWg.Done()
 			err := s.openStream(innerVbId)
 			if err != nil {
-				logger.Log.Error("error while open stream, vbID: %d, err: %v", innerVbId, err)
-				panic(err)
+				logger.Log.Error("error while open stream", "vbID", innerVbId, "error", err)
+				openErrMu.Lock()
+				if openErr == nil {
+					openErr = err
+				}
+				openErrMu.Unlock()
 			}
-			openWg.Done()
 		}(vbID)
 	}
 
 	openWg.Wait()
+	if openErr != nil {
+		panic(openErr)
+	}
 }
 
 func (s *stream) closeAllStreams() {
+	s.stateMu.RLock()
+	vbIDRange := s.vbIDRange
+	offsets := s.offsets
+	s.stateMu.RUnlock()
+
+	if offsets == nil {
+		return
+	}
+
 	// We need to do this without async when couchbase version below v5.5.0.
 	// Because "gocbcore - memdopmap.go - FindOpenStream" is not thread safe.
-	// BTW We cannot use ConcurrentSwissMap either. You know it's concurrent :/
 	if s.streamEndNotSupportedData != nil {
-		s.streamEndNotSupportedData.ending = true
-		for vbID := s.vbIDRange.Start; vbID <= s.vbIDRange.End; vbID++ {
-			s.streamEndNotSupportedData.queue <- struct{}{}
+		if vbIDRange == nil {
+			return
+		}
+		select {
+		case <-s.streamEndNotSupportedData.queue:
+		default:
+		}
+		s.streamEndNotSupportedData.ending.Store(true)
+		for vbID := vbIDRange.Start; vbID <= vbIDRange.End; vbID++ {
+			select {
+			case s.streamEndNotSupportedData.queue <- struct{}{}:
+			case <-time.After(time.Second):
+				logger.Log.Warn("timed out waiting for previous stream end on legacy mode", "vbID", vbID)
+			}
 			if err := s.client.CloseStream(vbID); err != nil {
+				select {
+				case <-s.streamEndNotSupportedData.queue:
+				default:
+				}
 				logger.Log.Error(
-					"cannot close stream on (stream end not supporting) mode, vbID: %d, err: %v",
-					vbID, err,
+					"cannot close stream on stream end not supporting mode",
+					"vbID", vbID,
+					"error", err,
 				)
 			}
 		}
-		s.streamEndNotSupportedData.ending = false
-	} else {
-		var wg sync.WaitGroup
-		wg.Add(s.offsets.Count())
-		s.offsets.Range(func(vbID uint16, _ *models.Offset) bool {
-			go func(vbID uint16) {
-				if err := s.client.CloseStream(vbID); err != nil {
-					logger.Log.Error("cannot close stream, vbID: %d, err: %v", vbID, err)
-				}
-
-				wg.Done()
-			}(vbID)
-
-			return true
-		})
-
-		wg.Wait()
-	}
-}
-
-func (s *stream) wait() {
-	select {
-	case <-s.finishStreamWithCloseCh:
-		s.streamFinishedWithCloseCh = true
-	case <-s.finishStreamWithEndEventCh:
-		s.streamFinishedWithEndEventCh = true
+		s.streamEndNotSupportedData.ending.Store(false)
+		return
 	}
 
-	if !s.balancing {
-		close(s.stopCh)
-	}
-}
+	var wg sync.WaitGroup
+	offsets.Range(func(vbID uint16, _ *models.Offset) bool {
+		wg.Add(1)
+		go func(vbID uint16) {
+			defer wg.Done()
+			if err := s.client.CloseStream(vbID); err != nil {
+				logger.Log.Error("cannot close stream", "vbID", vbID, "error", err)
+			}
+		}(vbID)
 
-func (s *stream) Close(closeWithCancel bool) {
-	vBuckets := s.client.GetNumVBuckets()
-
-	s.closeWithCancel = closeWithCancel
-
-	s.eventHandler.BeforeStreamStop()
-
-	if !s.config.RollbackMitigation.Disabled {
-		s.rollbackMitigation.Stop()
-	}
-
-	s.observers.Range(func(_ uint16, observer couchbase.Observer) bool {
-		observer.Close()
 		return true
 	})
 
-	if s.checkpoint != nil {
-		s.checkpoint.StopSchedule()
+	wg.Wait()
+}
+
+func (s *stream) wait(lifecycle *streamLifecycle) {
+	if <-lifecycle.done {
+		s.stopOnce.Do(func() {
+			close(s.stopCh)
+		})
+	}
+}
+
+func (s *stream) cancelPendingRebalance() {
+	s.rebalanceStateMu.Lock()
+	s.closed.Store(true)
+	s.closedChOnce.Do(func() {
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
+	})
+
+	var stoppedPendingTimer bool
+	if s.rebalanceTimer != nil {
+		stoppedPendingTimer = s.rebalanceTimer.Stop()
+		s.rebalanceTimer = nil
+	}
+	if stoppedPendingTimer {
+		s.balancing = false
+		s.rebalancePending = false
+	}
+	s.rebalanceStateMu.Unlock()
+
+	if stoppedPendingTimer {
+		s.rebalanceWg.Done()
+	}
+
+	s.rebalanceWg.Wait()
+}
+
+// StopPermanently terminates the stream on shutdown (both signal-cancel and finite-mode end),
+// stopping any armed rebalance timer and waiting for any in-flight rebalance before closing.
+func (s *stream) StopPermanently(closeWithCancel bool) {
+	s.cancelPendingRebalance()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.closeLocked(closeWithCancel)
+}
+
+func (s *stream) Close(closeWithCancel bool) {
+	if closeWithCancel {
+		s.StopPermanently(true)
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.closeLocked(false)
+}
+
+//nolint:funlen
+func (s *stream) closeLocked(closeWithCancel bool) {
+	vBuckets := s.client.GetNumVBuckets()
+	s.stateMu.Lock()
+	s.open = false
+	lifecycle := s.lifecycle
+	s.closeWithCancel = closeWithCancel
+	observers := s.observers
+	cp := s.checkpoint
+	rm := s.rollbackMitigation
+	s.rollbackMitigation = nil
+	s.stateMu.Unlock()
+
+	if lifecycle != nil {
+		lifecycle.markClosing()
+		lifecycle.wg.Wait()
+	}
+
+	s.eventHandler.BeforeStreamStop()
+
+	if !s.isRollbackMitigationDisabled() && rm != nil {
+		rm.Stop()
+	}
+
+	if observers != nil {
+		observers.Range(func(_ uint16, observer couchbase.Observer) bool {
+			observer.Close()
+			return true
+		})
+	}
+
+	if cp != nil {
+		cp.StopSchedule()
 	}
 
 	s.closeAllStreams()
 
-	s.observers.Range(func(_ uint16, observer couchbase.Observer) bool {
-		observer.CloseEnd()
-		return true
-	})
-	s.observers = nil
+	if observers != nil {
+		observers.Range(func(_ uint16, observer couchbase.Observer) bool {
+			observer.CloseEnd()
+			return true
+		})
+	}
 
+	if s.config.Checkpoint.Type == CheckpointTypeAuto && cp != nil {
+		cp.Save()
+	}
+
+	if s.pendingAcks != nil {
+		s.pendingAcks.reset()
+	}
+
+	s.stateMu.Lock()
+	s.observers = nil
+	s.checkpoint = nil
+	s.vbIDRange = nil
+	s.anyDirtyOffset = false
 	s.offsets = wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
 	s.dirtyOffsets = wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
+	s.stateMu.Unlock()
 
 	logger.Log.Info("stream stopped")
 	s.eventHandler.AfterStreamStop()
-	s.open = false
+	if lifecycle != nil {
+		lifecycle.activeStreams.Store(0)
+	}
+	s.activeStreams.Store(0)
 
-	if !s.streamFinishedWithEndEventCh {
-		s.finishStreamWithCloseCh <- struct{}{}
+	s.rebalanceStateMu.Lock()
+	balancing := s.balancing && !s.closed.Load()
+	s.rebalanceStateMu.Unlock()
+
+	if lifecycle != nil {
+		lifecycle.finish(!balancing)
 	}
 }
 
 func (s *stream) GetOffsets() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
-	return s.offsets, s.dirtyOffsets, s.anyDirtyOffset
+	s.stateMu.RLock()
+	offsets, dirtyOffsets, anyDirty := s.offsets, s.dirtyOffsets, s.anyDirtyOffset
+	s.stateMu.RUnlock()
+	return offsets, dirtyOffsets, anyDirty
 }
 
 func (s *stream) GetObservers() *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer] {
-	return s.observers
+	s.stateMu.RLock()
+	observers := s.observers
+	s.stateMu.RUnlock()
+	return observers
 }
 
 func (s *stream) GetMetric() (*Metric, int32) {
-	return s.metric, s.activeStreams.Load()
+	s.metricMu.RLock()
+	var m Metric
+	if s.metric != nil {
+		m = *s.metric
+	}
+	s.metricMu.RUnlock()
+	return &m, s.activeStreams.Load()
 }
 
 func (s *stream) GetCheckpointMetric() *CheckpointMetric {
-	return s.checkpoint.GetMetric()
+	s.stateMu.RLock()
+	cp := s.checkpoint
+	s.stateMu.RUnlock()
+	if cp == nil {
+		return &CheckpointMetric{}
+	}
+	return cp.GetMetric()
+}
+
+func (s *stream) unmarkSavedOffsets(saved map[uint16]savedOffset) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	if s.offsets == nil || s.dirtyOffsets == nil {
+		s.anyDirtyOffset = false
+		return
+	}
+
+	for vbID, sv := range saved {
+		if current, ok := s.offsets.Load(vbID); ok && current != nil {
+			if current.VbUUID != sv.vbUUID || current.SeqNo > sv.seqNo {
+				// A newer offset or a rollback branch arrived while checkpoint save was in flight.
+				continue
+			}
+		}
+		s.dirtyOffsets.Store(vbID, false)
+	}
+
+	stillDirty := false
+	s.dirtyOffsets.Range(func(_ uint16, dirty bool) bool {
+		if dirty {
+			stillDirty = true
+			return false
+		}
+		return true
+	})
+	s.anyDirtyOffset = stillDirty
 }
 
 func (s *stream) UnmarkDirtyOffsets() {
 	vBuckets := s.client.GetNumVBuckets()
+	dirtyOffsets := wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
+	s.stateMu.Lock()
 	s.anyDirtyOffset = false
-	s.dirtyOffsets = wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
+	s.dirtyOffsets = dirtyOffsets
+	s.stateMu.Unlock()
 }
 
 func NewStream(client couchbase.Client,
@@ -482,28 +1087,28 @@ func NewStream(client couchbase.Client,
 	eventHandler models.EventHandler,
 	tc *tracing.TracerComponent,
 ) Stream {
-	stream := &stream{
-		client:                     client,
-		metadata:                   metadata,
-		consumer:                   consumer,
-		config:                     config,
-		bucketInfo:                 bucketInfo,
-		vBucketDiscovery:           vBucketDiscovery,
-		collectionIDs:              collectionIDs,
-		finishStreamWithCloseCh:    make(chan struct{}, 1),
-		finishStreamWithEndEventCh: make(chan struct{}, 1),
-		stopCh:                     stopCh,
-		eventHandler:               eventHandler,
-		metric:                     &Metric{},
-		tracerComponent:            tc,
+	st := &stream{
+		client:           client,
+		metadata:         metadata,
+		consumer:         consumer,
+		config:           config,
+		bucketInfo:       bucketInfo,
+		vBucketDiscovery: vBucketDiscovery,
+		collectionIDs:    collectionIDs,
+		lifecycle:        newStreamLifecycle(),
+		stopCh:           stopCh,
+		closedCh:         make(chan struct{}),
+		eventHandler:     eventHandler,
+		metric:           &Metric{},
+		tracerComponent:  tc,
+		pendingAcks:      newPendingAckState(),
 	}
 
-	if version.Lower(couchbase.SrvVer550) {
-		stream.streamEndNotSupportedData = &streamEndNotSupportedData{
-			ending: false,
-			queue:  make(chan struct{}, 1),
+	if version != nil && version.Lower(couchbase.SrvVer550) {
+		st.streamEndNotSupportedData = &streamEndNotSupportedData{
+			queue: make(chan struct{}, 1),
 		}
 	}
 
-	return stream
+	return st
 }

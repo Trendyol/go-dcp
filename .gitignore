@@ -10,6 +10,8 @@
 
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
+coverage.html
+coverage.txt
 
 .DS_store
 # Dependency directories (remove the comment below to include it)
@@ -18,3 +20,4 @@
 .idea
 test/integration/hosts
 gitleaks_report.json
+.githooks

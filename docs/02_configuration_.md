@@ -1,59 +1,52 @@
 # Chapter 2: Configuration
 
-In the [previous chapter](01_dcp_client_.md), we introduced the **Dcp Client** as the central control panel for `go-dcp`. You saw how to create a client by giving it a configuration file path and your event listener function.
+In the [previous chapter](01_dcp_client_.md), we introduced the **Dcp Client** as the central orchestrator for `go-dcp`.
 
-But what exactly *is* this configuration? And why do we need it?
+The **Configuration** (`config.Dcp`) is the blueprint that tells the `Dcp Client`:
 
-Think of the `Dcp Client` as a smart assistant that needs clear instructions. It needs to know:
-
-*   **Where** is the Couchbase cluster you want to connect to?
-*   **How** should it authenticate (username, password, security settings)?
-*   **Which** specific data (bucket, scope, collections) should it listen to?
-*   **How** should it manage tracking progress so it can resume correctly if it stops?
-*   **What** other advanced settings are needed (like buffer sizes, logging levels, or how to work with other instances of your application)?
-
-The **Configuration** in `go-dcp` is the **blueprint** or **instruction manual** that provides all these details to the `Dcp Client`. It tells the client exactly how it should behave, connect, and manage the DCP stream.
-
-Without configuration, the `Dcp Client` wouldn't know where to go or what to do!
+*   **Where** the Couchbase cluster lives and how to authenticate (`hosts`, `username`, `password`, `secureConnection`, `rootCAPath`).
+*   **Which** data to consume (`bucketName`, `scopeName`, `collectionNames`).
+*   **How** to stream (`dcp.mode`, `dcp.bufferSize`, `dcp.config.priority`, `dcp.config.disableChangeStreams`, `dcp.listener.skipUntil`).
+*   **How** to persist progress (`checkpoint.*`, `metadata.*`).
+*   **How** multiple instances divide vBuckets (`dcp.group.*`, `leaderElection.*`).
+*   **How** to handle reliability, health, monitoring, and logs (`rollbackMitigation.*`, `healthCheck.*`, `api.*`, `metric.*`, `logging.*`, `debug`).
 
 ## Providing Configuration
 
-`go-dcp` is flexible. You can provide this blueprint in a couple of ways:
+All `go-dcp` constructors — `dcp.NewDcp`, `dcp.NewDcpWithLogger`, and `dcp.NewExtendedDcp` — accept `cfg any` in any of three forms:
 
-1.  **YAML File:** This is the most common and often easiest way, especially for static configurations. This is what you saw in Chapter 1.
-2.  **Go Struct:** You can create and populate a Go struct (`config.Dcp`) directly in your code. This is useful if your configuration is generated dynamically.
-3.  **Environment Variables:** These can be used to override specific settings from the YAML file or Go struct, which is very handy in different deployment environments (like development vs. production).
+1.  **YAML File Path (`string`):** e.g. `dcp.NewDcp("config.yml", listener)`. Supports `${ENV_VAR}` placeholder substitution inside YAML scalar values.
+2.  **Go Struct (`*config.Dcp` or `config.Dcp`):** e.g. `dcp.NewDcp(cfg, listener)` — useful when building config programmatically.
+3.  **Environment Variable Overrides:** Specific `GO_DCP__*` variables override membership member counts on top of the file or struct.
 
-The `Dcp Client` loads the configuration by combining these sources, with environment variables taking the highest priority.
+## Configuration Overview
 
-## Configuration Details: The Blueprint Items
+| Area                    | Key Config Paths                                                                                       |
+| :---------------------- | :----------------------------------------------------------------------------------------------------- |
+| **Connection**          | `hosts`, `username`, `password`, `connectionTimeout`, `connectionBufferSize`, `maxQueueSize`, `maxIdemponentCallAttempts`, `secureConnection`, `rootCAPath` |
+| **Data Filtering**      | `bucketName`, `scopeName`, `collectionNames`, `dcp.listener.skipUntil`                                 |
+| **DCP Stream Settings** | `dcp.mode` (`infinite`/`finite`), `dcp.bufferSize`, `dcp.connectionBufferSize`, `dcp.connectionTimeout`, `dcp.maxQueueSize`, `dcp.config.priority` (`low`/`medium`/`high`), `dcp.config.disableChangeStreams`, `dcp.config.includeXattrs`, `dcp.config.disableCompression` |
+| **Checkpointing**       | `checkpoint.type` (`auto`/`manual`), `checkpoint.autoReset` (`earliest`/`latest`), `checkpoint.interval`, `checkpoint.timeout` |
+| **Metadata Storage**    | `metadata.type` (`couchbase`/`file`/`noop`), `metadata.readOnly`, `metadata.config`                    |
+| **Membership / Group**  | `dcp.group.name`, `dcp.group.membership.type`, `memberNumber`, `totalMembers`, `rebalanceDelay`, `config`, `leaderElection.*` |
+| **Rollback Mitigation** | `rollbackMitigation.disabled`, `rollbackMitigation.interval`, `rollbackMitigation.configWatchInterval` |
+| **Health Checks**       | `healthCheck.disabled`, `healthCheck.interval`, `healthCheck.timeout`                                  |
+| **API & Metrics**       | `api.disabled`, `api.port`, `metric.path`, `debug`                                                     |
+| **Logging**             | `logging.level` (`trace`, `debug`, `info`, `warn`, `error`)                                            |
 
-The configuration covers many aspects of the `go-dcp` client's behavior. Here are some of the key areas you'll configure:
-
-| Area                       | What it Configures                                               |
-| :------------------------- | :--------------------------------------------------------------- |
-| **Connection**             | Couchbase cluster hosts, username, password, secure connections. |
-| **Data Filtering**         | Which `bucket`, `scope`, and `collections` to stream changes from. |
-| **DCP Stream Settings**    | Internal buffer sizes, connection timeouts, queue sizes.         |
-| **Checkpointing**          | How `go-dcp` saves its progress (e.g., to Couchbase or a file) and how often. |
-| **Membership/Grouping**    | How multiple instances of your application can share the workload (covered in a later chapter). |
-| **Rollback Mitigation**    | Handling potential data inconsistencies after cluster changes.     |
-| **Health Checks**          | Configuring internal checks to monitor the client's state.       |
-| **API**                    | Enabling and configuring a built-in HTTP API for metrics or status. |
-| **Logging**                | Setting the logging level (`info`, `debug`, etc.).               |
-
-Let's look at the most common way to provide this information: using a YAML file.
+See the full configuration table and defaults in the [README](../README.md#configuration).
 
 ## Using a Configuration File (YAML)
 
-As seen in Chapter 1, the simplest way to get started is with a `config.yml` file. Here's a minimal example from the `go-dcp` examples:
+Here is a minimal `config.yml`:
 
 ```yaml
 # example/config.yml
 hosts:
   - localhost:8091
+maxIdemponentCallAttempts: 1
 username: user
-password: 123456
+password: ${COUCHBASE_PASSWORD} # Expanded from environment if set
 bucketName: dcp-test
 logging:
   level: info
@@ -62,159 +55,127 @@ dcp:
     name: groupName
 ```
 
-This small file tells `go-dcp`:
-
-*   `hosts`: Connect to Couchbase at `localhost:8091`.
-*   `username` and `password`: Use these credentials for authentication.
-*   `bucketName`: Stream changes from the `dcp-test` bucket.
-*   `logging.level`: Set the logging level to `info` (you'll see informative messages).
-*   `dcp.group.name`: Give this client instance the group name `groupName`. (More on groups in the [Membership chapter](09_membership___vbucket_discovery_.md)).
-
-In your Go code from Chapter 1, you passed the path to this file:
+Pass the file path directly to `dcp.NewDcp`:
 
 ```go
-// ... (listener function remains the same) ...
-
-func main() {
-	// Create the Dcp Client, passing the config file path
-	connector, err := dcp.NewDcp("config.yml", listener)
-	if err != nil {
-		panic(err) // Handle config loading or connection error
-	}
-
-	defer connector.Close()
-	connector.Start()
+connector, err := dcp.NewDcp("config.yml", listener)
+if err != nil {
+	panic(err)
 }
+defer connector.Close()
+connector.Start()
 ```
 
-When `dcp.NewDcp("config.yml", ...)` is called, `go-dcp` reads this file, parses the YAML content, and internally creates the configuration blueprint it needs.
+When loading from YAML, `go-dcp` expands `${ENV_VAR}` placeholders in scalar YAML nodes before decoding into `config.Dcp`. Unquoted simple scalars (such as integers, booleans, or durations) still decode into their typed Go fields, while quoted values, null literals, or multiline values are safely preserved as strings.
 
 ## Using a Go Struct
 
-Instead of a file path, you can also pass a pre-populated `config.Dcp` struct to the client using `dcp.NewDcpWithConfig`. This is useful if you're getting configuration from a different source (like a database, command-line flags, or another configuration library).
-
-Here's how you might do that with a minimal configuration:
+You pass a `*config.Dcp` (or `config.Dcp`) directly to the same `dcp.NewDcp` (or `dcp.NewExtendedDcp`) constructor:
 
 ```go
 package main
 
 import (
+	"time"
+
 	"github.com/Trendyol/go-dcp"
-	"github.com/Trendyol/go-dcp/config" // Import the config package
+	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
-	"time"
 )
 
-// Listener function (same as before)
 func listener(ctx *models.ListenerContext) {
 	switch event := ctx.Event.(type) {
 	case models.DcpMutation:
-		logger.Log.Info("Mutation: %v", string(event.Key))
+		logger.Log.Info("mutation", "id", string(event.Key))
 	case models.DcpDeletion:
-		logger.Log.Info("Deletion: %v", string(event.Key))
+		logger.Log.Info("deletion", "id", string(event.Key))
 	case models.DcpExpiration:
-		logger.Log.Info("Expiration: %v", string(event.Key))
+		logger.Log.Info("expiration", "id", string(event.Key))
 	}
 	ctx.Ack()
 }
 
 func main() {
-	// 1. Create a config.Dcp struct
 	cfg := &config.Dcp{
 		Hosts:      []string{"localhost:8091"},
 		Username:   "user",
 		Password:   "123456",
 		BucketName: "dcp-test",
 		Logging: config.Logging{
-			Level: logger.INFO, // Use the logger constant
+			Level: logger.INFO,
 		},
-		Dcp: config.ExternalDcp{ // Required nested struct
-			Group: config.DCPGroup{ // Required nested struct
+		Dcp: config.ExternalDcp{
+			Mode: config.DcpModeInfinite,
+			Group: config.DCPGroup{
 				Name: "myGoStructGroup",
 			},
-			ConnectionTimeout: time.Minute, // Example of setting a timeout
+			ConnectionTimeout: time.Minute,
 		},
-		Checkpoint: config.Checkpoint{ // Example checkpoint settings
-			Type: "auto",
+		Checkpoint: config.Checkpoint{
+			Type:     "auto",
 			Interval: time.Minute,
 		},
 	}
 
-	// 2. Create the Dcp Client using the struct
-	connector, err := dcp.NewDcpWithConfig(cfg, listener)
+	connector, err := dcp.NewDcp(cfg, listener)
 	if err != nil {
 		panic(err)
 	}
 
-	// ... (rest is the same) ...
 	defer connector.Close()
 	connector.Start()
 }
 ```
 
-In this case, you're manually building the `cfg` struct and providing it to `dcp.NewDcpWithConfig`. The effect is the same as loading from the YAML file – the client gets the blueprint it needs. Notice that some fields (like `Dcp` and `Dcp.Group`) are nested structs that must be initialized, even if just with default values or required fields like the group name.
+## Environment Variables
 
-## Environment Variable Overrides
+`go-dcp` supports environment variables in three specific ways:
 
-Environment variables provide a powerful way to change configuration without touching your code or configuration files. `go-dcp` follows a specific naming convention for environment variables: `GO_DCP__` followed by the uppercase, underscore-separated path to the configuration field.
+1.  **Direct membership overrides (always overwrite file/struct values):**
+    *   `GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER` — overrides `dcp.group.membership.memberNumber`
+    *   `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS` — overrides `dcp.group.membership.totalMembers`
+2.  **YAML `${ENV_VAR}` expansion:** Any scalar in a YAML config file can reference environment variables via `${VAR_NAME}`.
+3.  **Kubernetes identity variables:** `POD_NAME` (read by `kubernetesStatefulSet` and `kubernetesHa`) and `POD_NAMESPACE` (read by `kubernetesHa`).
 
-For example, to override the `dcp.group.membership.totalMembers` setting from the YAML or struct, you would set the environment variable `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS`.
+## Defaults, Validation, and Secret Redaction
 
-Let's say your YAML config has `dcp.group.membership.totalMembers: 1`. If you run your application with `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS=5`, the client will use `5` for that setting, ignoring the value in the YAML file.
-
-This layering (Struct/File -> Environment Variables) gives you flexibility in managing configuration.
-
-## How Configuration Works Internally
-
-When you call `dcp.NewDcp` (with a file path) or `dcp.NewDcpWithConfig` (with a struct), here's a simplified view of what happens regarding configuration:
+Inside `dcp.NewDcp` / `dcp.NewExtendedDcp`, configuration goes through a strict initialization pipeline:
 
 ```mermaid
 sequenceDiagram
     Participant App as Your Application
     Participant DcpClient as Dcp Client
-    Participant ConfigLoader as Internal Config Loader
-    Participant EnvVars as Environment Variables
+    Participant Config as config.Dcp
+    Participant Env as Environment
 
-    App->DcpClient: NewDcp("config.yml", listener)
-    Note over DcpClient: Receives config file path
-    DcpClient->ConfigLoader: Read config from "config.yml"
-    ConfigLoader-->DcpClient: Loaded config (from file)
-
-    alt Using NewDcpWithConfig
-        App->DcpClient: NewDcpWithConfig(struct, listener)
-        Note over DcpClient: Receives config struct
-        DcpClient->ConfigLoader: Use provided struct config
-        ConfigLoader-->DcpClient: Loaded config (from struct)
+    alt YAML file path
+        App->>DcpClient: NewDcp("config.yml", listener)
+        DcpClient->>Env: Expand ${ENV_VAR} in YAML scalar nodes
+        DcpClient->>Config: Decode YAML into config.Dcp
+    else Go struct
+        App->>DcpClient: NewDcp(cfgStruct, listener)
     end
 
-    DcpClient->ConfigLoader: Apply default values
-    ConfigLoader-->DcpClient: Config with defaults
-
-    DcpClient->EnvVars: Check for GO_DCP__... overrides
-    EnvVars-->DcpClient: Return override values (if any)
-
-    DcpClient->ConfigLoader: Merge overrides
-    ConfigLoader-->DcpClient: Final merged config
-
-    DcpClient-->App: Return DcpClient instance (initialized with final config)
+    DcpClient->>Config: ApplyDefaults()
+    Config->>Env: Check GO_DCP__DCP_GROUP_MEMBERSHIP_* overrides
+    DcpClient->>Config: Validate()
+    Note over DcpClient: Checks memberNumber, totalMembers (1..4096), API & RPC ports (0..65535)
+    Note over DcpClient: Logs effective config with passwords, host credentials & secret keys masked (*****)
+    DcpClient-->>App: Connects to Couchbase and returns Dcp instance
 ```
 
-Essentially, the `Dcp Client`'s internal configuration logic performs these steps:
+Key behaviors to note:
 
-1.  Loads the initial configuration, either from the specified YAML file or the provided struct.
-2.  Applies a set of default values for any settings not present in the initial configuration. This ensures the client always has valid settings even if your config is minimal. (You can see examples of this in the `ApplyDefaults` method in the `config/dcp.go` source code).
-3.  Checks for environment variables starting with `GO_DCP__` and applies any matching values, overriding the file/struct and default values.
-4.  The final, merged configuration is used to initialize all the other components of the `go-dcp` client, such as the [Couchbase Client](04_couchbase_client__gocbcore_wrapper__.md), the [Stream](05_stream_.md) manager, the [Checkpoint](06_checkpoint_.md) system, etc.
-
-This multi-stage loading process makes `go-dcp` configurations both easy to use with simple files and flexible for more complex or dynamic deployment scenarios.
+*   **Defaults (`ApplyDefaults`):** Missing fields receive safe defaults — e.g. `metadata.type: couchbase`, `dcp.group.membership.type: couchbase`, `api.disabled: false` (port `8080`), `rollbackMitigation.disabled: false` (`interval: 1s`, `configWatchInterval: 10s`), `checkpoint.type: auto` (`interval: 1m`, `autoReset: earliest`), `dcp.bufferSize: 16mb`, `dcp.config.priority: low`, `logging.level: info`.
+*   **Validation (`Validate`):** Returns an error before connecting if `totalMembers` is outside `1..4096`, `memberNumber` is outside `1..totalMembers`, or `api.port` / `leaderElection.rpc.port` is outside `0..65535`.
+*   **Safe logging:** When printing the active configuration at startup, `go-dcp` masks `password`, any credentials embedded in `hosts` URLs, and sensitive keys (`password`, `secret`, `token`, `apiKey`, `credential`, `private_key`, `auth`, etc.) inside `metadata.config`, `dcp.group.membership.config`, and `leaderElection.config`.
+*   **Custom logging:** `go-dcp` uses `zerolog`. If you install a custom logger with `dcp.NewDcpWithLogger` or `logger.Set`, `logging.level` will not overwrite your logger.
 
 ## Conclusion
 
-In this chapter, you learned that configuration is the essential blueprint for the `go-dcp` client, telling it how to connect, stream, and manage its state. You saw how to provide this configuration using the common YAML file approach (as used in Chapter 1) and the alternative Go struct method. You also learned about the powerful environment variable override mechanism.
+In this chapter, you learned how `go-dcp` loads configuration from YAML files (with `${ENV_VAR}` expansion) or Go structs via `dcp.NewDcp` / `dcp.NewExtendedDcp`, applies defaults and `GO_DCP__*` membership overrides, validates bounds, and redacts secrets when logging.
 
-Understanding configuration is key because it dictates how your `go-dcp` application will interact with your Couchbase cluster and manage the change stream.
-
-Now that you know how to configure the client, let's look at the code you write to actually *process* the changes it receives – the **Consumer / Listener**.
+Next, let's look at how your application processes incoming DCP events using the **Consumer / Listener**.
 
 [Chapter 3: Consumer / Listener](03_consumer___listener_.md)

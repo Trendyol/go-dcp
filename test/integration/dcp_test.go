@@ -331,10 +331,9 @@ func testWithTraces(t *testing.T, version string) {
 }
 
 func TestDcp(t *testing.T) {
-	version := "7.6.3"
-
+	version := os.Getenv("CB_VERSION")
 	if version == "" {
-		t.Skip("Skipping test")
+		version = "7.6.5"
 	}
 
 	t.Run(version, func(t *testing.T) {

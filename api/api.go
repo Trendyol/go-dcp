@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -91,7 +92,7 @@ func (s *api) Shutdown() {
 		_ = ln.Close()
 	}
 
-	if err := s.app.ShutdownWithTimeout(defaultAPIShutdownTimeout); err != nil {
+	if err := s.app.ShutdownWithTimeout(defaultAPIShutdownTimeout); err != nil && !errors.Is(err, net.ErrClosed) {
 		logger.Log.Error("error while api shutdown", "error", err)
 	}
 }

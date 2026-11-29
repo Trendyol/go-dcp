@@ -34,11 +34,22 @@ jobs:
         with:
           go-version: '1.24'
 
+      - name: Verify Dependencies
+        run: |
+          go mod verify
+          cd test/integration && go mod verify
+
       - name: Start cluster
-        run: make create-cluster version=${{ matrix.version }}
+        run: |
+          rm -f /tmp/cb_hosts.txt
+          make create-cluster version=${{ matrix.version }} hosts_path=/tmp/cb_hosts.txt
 
       - name: Integration Test
-        run: go test -v test/integration/integration_test.go
+        run: |
+          CB_HOSTS="$(paste -sd, /tmp/cb_hosts.txt)"
+          export CB_HOSTS
+          export CB_REQUIRE_CLUSTER=true
+          cd test/integration && go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
 
       - name: Delete cluster
         if: always()

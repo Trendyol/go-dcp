@@ -17,6 +17,7 @@ import (
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/memd"
 )
 
 func TestClient_ResolveHttpAddress(t *testing.T) {
@@ -263,5 +264,15 @@ func TestClient_SanitizeAndIPv6Resolution(t *testing.T) {
 	ipv6Hosts := resolveHostsAsHTTPWithTLS([]string{"[::1]:8091", "[::1]"}, true)
 	if !reflect.DeepEqual(ipv6Hosts, []string{"[::1]:8091", "[::1]:18091"}) {
 		t.Fatalf("IPv6 hosts double-bracketed or malformed: %v", ipv6Hosts)
+	}
+}
+
+func TestClient_ResolveDcpOpenFlags(t *testing.T) {
+	if got := resolveDcpOpenFlags(false); got != memd.DcpOpenFlagProducer {
+		t.Fatalf("resolveDcpOpenFlags(false) = %v, want %v", got, memd.DcpOpenFlagProducer)
+	}
+	want := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes
+	if got := resolveDcpOpenFlags(true); got != want {
+		t.Fatalf("resolveDcpOpenFlags(true) = %v, want %v", got, want)
 	}
 }

@@ -40,6 +40,6 @@ jobs:
           cd test/integration && go mod verify
 
       - name: Test DCP
-        run: cd test/integration && go test -run "^\QTestDcp\E$"
+        run: cd test/integration && go test -v -run "^\QTestDcp\E$"
         env:
           CB_VERSION: ${{ matrix.version }}

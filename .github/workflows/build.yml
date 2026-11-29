@@ -47,6 +47,19 @@ jobs:
           go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
           go tool cover -func=coverage.out
 
+      - name: Compatibility Test (go-dcp-redis)
+        run: |
+          cd test/compatibility/go-dcp-redis
+          go mod verify
+          go build ./...
+          go test -race -v ./...
+
+      - name: Compile Integration Tests
+        run: |
+          cd test/integration
+          go mod verify
+          go test -c -o /dev/null .
+
   security-gates:
     uses: Trendyol/security-actions/.github/workflows/security-gates.yml@master
     needs: build

@@ -37,6 +37,13 @@ jobs:
       - name: Unit Test
         run: go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
 
+      - name: Compatibility Test (go-dcp-redis)
+        run: |
+          cd test/compatibility/go-dcp-redis
+          go mod verify
+          go build ./...
+          go test -race -v ./...
+
       - name: Generate Coverage Report
         run: |
           go tool cover -func=coverage.out | tee coverage.txt

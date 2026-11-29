@@ -32,9 +32,10 @@ tidy:
 	cd example && go mod tidy && cd ..
 	cd example/grafana && go mod tidy && cd ../..
 	cd test/integration && go mod tidy && cd ../..
+	cd test/compatibility/go-dcp-redis && go mod tidy && cd ../../..
 
 create-cluster:
-	bash scripts/create_cluster.sh --version $(version)
+	bash scripts/create_cluster.sh --version $(version) $(if $(hosts_path),--hosts-path $(hosts_path),)
 
 delete-cluster:
 	bash scripts/delete_cluster.sh

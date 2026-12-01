@@ -523,7 +523,7 @@ func (s *client) Close() {
 	logger.Log.Info("connections closed", "hosts", sanitizeHostsForLog(s.config.Hosts))
 }
 
-func resolveDcpOpenFlags(useExpiryOpcode bool, includeXattrs bool) memd.DcpOpenFlag {
+func resolveDcpOpenFlags(useExpiryOpcode bool, includeXattrs bool, noValue bool) memd.DcpOpenFlag {
 	openFlags := memd.DcpOpenFlagProducer
 	if useExpiryOpcode {
 		// Couchbase Server 6.5+ requires INCLUDE_DELETE_TIMES alongside enable_expiry_opcode
@@ -532,6 +532,9 @@ func resolveDcpOpenFlags(useExpiryOpcode bool, includeXattrs bool) memd.DcpOpenF
 	}
 	if includeXattrs {
 		openFlags |= memd.DcpOpenFlagIncludeXattrs
+	}
+	if noValue {
+		openFlags |= memd.DcpOpenFlagNoValue
 	}
 	return openFlags
 }
@@ -572,7 +575,7 @@ func (s *client) DcpConnectWithOptions(opts DcpConnectOptions) error {
 	dcpClient, err := gocbcore.CreateDcpAgent(
 		agentConfig,
 		fmt.Sprintf("%s_%s", s.config.Dcp.Group.Name, uuid.New().String()),
-		resolveDcpOpenFlags(opts.UseExpiryOpcode, s.config.Dcp.Config.IncludeXattrs),
+		resolveDcpOpenFlags(opts.UseExpiryOpcode, s.config.Dcp.Config.IncludeXattrs, s.config.Dcp.Config.NoValue),
 	)
 	if err != nil {
 		logger.Log.Error("error while connect to dcp", "error", err)

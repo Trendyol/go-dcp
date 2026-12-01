@@ -806,3 +806,73 @@ func TestObserver_BranchInvalidatedHandlerAndGenerationTracking(t *testing.T) {
 		t.Fatal("expected branchInvalidated to be cleared after SetVbUUID(200)")
 	}
 }
+
+func TestObserver_NoValueKeyOnlyMutations(t *testing.T) {
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp: config.ExternalDcp{
+			Config: config.ExternalDcpConfig{NoValue: true},
+		},
+	}
+
+	var legacyEvents []models.InternalDcpMutation
+	obs := NewObserver(cfg, 0, 10, func(args models.ListenerArgs) {
+		if m, ok := args.Event.(models.InternalDcpMutation); ok {
+			legacyEvents = append(legacyEvents, m)
+		}
+	}, func(models.DcpStreamEndContext) {}, nil, tracing.NewTracerComponent())
+
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 10})
+	// Key-only mutation with nil body and underlying JSON+Compressed datatype flags.
+	obs.Mutation(gocbcore.DcpMutation{
+		VbID:     0,
+		SeqNo:    1,
+		Key:      []byte("cache::user:42"),
+		Value:    nil,
+		Datatype: uint8(memd.DatatypeFlagJSON | memd.DatatypeFlagCompressed),
+		Cas:      uint64(time.Now().UnixNano()),
+	})
+	// Key-only mutation with XATTR-only payload (no document body).
+	xattrOnly := buildRawXattrPayload([]xattrPair{{key: "_sync", val: []byte(`{"rev":"1"}`)}}, nil)
+	obs.Mutation(gocbcore.DcpMutation{
+		VbID:     0,
+		SeqNo:    2,
+		Key:      []byte("cache::user:43"),
+		Value:    xattrOnly,
+		Datatype: uint8(memd.DatatypeFlagXattrs),
+		Cas:      uint64(time.Now().UnixNano()),
+	})
+
+	if len(legacyEvents) != 2 {
+		t.Fatalf("expected 2 legacy noValue mutations, got %d", len(legacyEvents))
+	}
+	if string(legacyEvents[0].Key) != "cache::user:42" || len(legacyEvents[0].Value) != 0 {
+		t.Fatalf("unexpected first noValue event: key=%q valueLen=%d", legacyEvents[0].Key, len(legacyEvents[0].Value))
+	}
+	if string(legacyEvents[1].Key) != "cache::user:43" || len(legacyEvents[1].Value) != 0 || string(legacyEvents[1].Xattrs["_sync"]) != `{"rev":"1"}` {
+		t.Fatalf("unexpected xattr-only noValue event: key=%q valueLen=%d xattrs=%v", legacyEvents[1].Key, len(legacyEvents[1].Value), legacyEvents[1].Xattrs)
+	}
+
+	// Verify typed zero-alloc path as well.
+	var typedKeys []string
+	var typedValLens []int
+	typedObs := NewObserver(cfg, 0, 10, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {}, nil, tracing.NewTracerComponent())
+	typedObs.(TypedEventHandlersSetter).SetTypedEventHandlers(TypedEventHandlers{
+		OnMutation: func(ev *models.MutationEvent, _ bool, _ *[]byte) {
+			typedKeys = append(typedKeys, string(ev.Key))
+			typedValLens = append(typedValLens, len(ev.Value))
+		},
+	})
+	typedObs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 10})
+	typedObs.Mutation(gocbcore.DcpMutation{
+		VbID:     0,
+		SeqNo:    3,
+		Key:      []byte("cache::user:44"),
+		Value:    nil,
+		Datatype: uint8(memd.DatatypeFlagCompressed),
+		Cas:      uint64(time.Now().UnixNano()),
+	})
+	if len(typedKeys) != 1 || typedKeys[0] != "cache::user:44" || typedValLens[0] != 0 {
+		t.Fatalf("unexpected typed noValue event: keys=%v valLens=%v", typedKeys, typedValLens)
+	}
+}

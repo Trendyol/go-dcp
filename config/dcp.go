@@ -84,6 +84,7 @@ type ExternalDcpConfig struct {
 	IncludeXattrs        bool   `yaml:"includeXattrs"`
 	DisableCompression   bool   `yaml:"disableCompression"`
 	EnableOSOBackfill    bool   `yaml:"enableOSOBackfill"`
+	NoValue              bool   `yaml:"noValue"`
 }
 
 type DCPPrefetch struct {

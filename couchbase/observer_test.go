@@ -876,3 +876,56 @@ func TestObserver_NoValueKeyOnlyMutations(t *testing.T) {
 		t.Fatalf("unexpected typed noValue event: keys=%v valLens=%v", typedKeys, typedValLens)
 	}
 }
+
+func TestObserver_TimestampSeekAndEndTimeWindow(t *testing.T) {
+	startTime := time.Unix(2000, 0)
+	endTime := time.Unix(3000, 0)
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Checkpoint: config.Checkpoint{
+			AutoReset: config.CheckpointAutoResetTimestamp,
+			StartTime: &startTime,
+		},
+		Dcp: config.ExternalDcp{
+			Mode:    config.DcpModeFinite,
+			EndTime: &endTime,
+		},
+	}
+
+	var (
+		deliveredKeys []string
+		advancedSeqs  []uint64
+		endTimeHits   int
+	)
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		switch ev := args.Event.(type) {
+		case models.InternalDcpMutation:
+			deliveredKeys = append(deliveredKeys, string(ev.Key))
+		case models.DcpSeqNoAdvanced:
+			advancedSeqs = append(advancedSeqs, ev.SeqNo)
+		}
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetEndTimeReachedHandler(func(uint16) {
+		endTimeHits++
+	})
+
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 10})
+	// Before startTime: skipped from consumer, advances offset via SeqNoAdvanced.
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("before"), Cas: 1500 * 1_000_000_000})
+	// Within [startTime, endTime]: delivered (boundaries inclusive).
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 2, Key: []byte("at-start"), Cas: 2000 * 1_000_000_000})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 3, Key: []byte("at-end"), Cas: 3000 * 1_000_000_000})
+	// Strictly after endTime: dropped, triggers endTimeReachedHandler once.
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 4, Key: []byte("after-1"), Cas: 3001 * 1_000_000_000})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 5, Key: []byte("after-2"), Cas: 3002 * 1_000_000_000})
+
+	if len(advancedSeqs) != 1 || advancedSeqs[0] != 1 {
+		t.Fatalf("expected SeqNoAdvanced for skipped pre-startTime event, got %v", advancedSeqs)
+	}
+	if len(deliveredKeys) != 2 || deliveredKeys[0] != "at-start" || deliveredKeys[1] != "at-end" {
+		t.Fatalf("unexpected delivered keys in [startTime, endTime]: %v", deliveredKeys)
+	}
+	if endTimeHits != 1 {
+		t.Fatalf("expected endTimeReachedHandler called once, got %d", endTimeHits)
+	}
+}

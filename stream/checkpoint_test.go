@@ -693,3 +693,54 @@ func TestCheckpoint_DirtyOnlyMetadataSkipsCleanOffsets(t *testing.T) {
 		t.Fatalf("expected full-state dump len=%d, got %d", totalVBs, len(fullMeta.savedDump))
 	}
 }
+
+func TestCheckpoint_ExplicitOffsetsSeek(t *testing.T) {
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{
+			AutoReset: CheckpointAutoResetTypeOffsets,
+			InitialOffsets: map[uint16]config.CheckpointOffset{
+				0: {VbUUID: 777, SeqNo: 25, StartSeqNo: 20, EndSeqNo: 30},
+				1: {SeqNo: 15}, // omits VbUUID & snapshot bounds -> resolves from failover log
+			},
+		},
+	}
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](3)
+	seqNos.Store(0, 100)
+	seqNos.Store(1, 100)
+	seqNos.Store(2, 100)
+
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](3)
+	dump.Store(0, models.NewEmptyCheckpointDocument("b1"))
+	dump.Store(1, models.NewEmptyCheckpointDocument("b1"))
+	dump.Store(2, models.NewEmptyCheckpointDocument("b1"))
+
+	meta := &fakeCheckpointMetadata{loadState: dump, loadExist: false}
+	client := &fakeCheckpointClient{
+		numVBuckets:  3,
+		seqNos:       seqNos,
+		failoverLogs: map[uint16][]gocbcore.FailoverEntry{1: {{VbUUID: 555, SeqNo: 0}}},
+	}
+
+	cp := NewCheckpoint(nil, []uint16{0, 1, 2}, client, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+	offsets, dirty, anyDirty := cp.Load()
+	if !anyDirty {
+		t.Fatal("expected explicit non-zero offsets to mark dirty")
+	}
+
+	o0, _ := offsets.Load(0)
+	if o0.VbUUID != 777 || o0.SeqNo != 25 || o0.StartSeqNo != 20 || o0.EndSeqNo != 30 {
+		t.Fatalf("unexpected vb 0 explicit offset: %+v", o0)
+	}
+	o1, _ := offsets.Load(1)
+	if o1.VbUUID != 555 || o1.SeqNo != 15 || o1.StartSeqNo != 15 || o1.EndSeqNo != 15 {
+		t.Fatalf("unexpected vb 1 auto-resolved offset: %+v", o1)
+	}
+	o2, _ := offsets.Load(2)
+	if o2.VbUUID != 0 || o2.SeqNo != 0 {
+		t.Fatalf("expected unconfigured vb 2 to default to seqNo 0, got %+v", o2)
+	}
+	if d2, _ := dirty.Load(2); d2 {
+		t.Fatal("expected unconfigured vb 2 not to be dirty")
+	}
+}

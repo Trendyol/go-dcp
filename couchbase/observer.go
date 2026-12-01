@@ -73,6 +73,10 @@ type BranchInvalidationHandlerSetter interface {
 	SetBranchInvalidatedHandler(handler func(vbID uint16, streamGen uint64))
 }
 
+type EndTimeReachedHandlerSetter interface {
+	SetEndTimeReachedHandler(handler func(vbID uint16))
+}
+
 type BranchInvalidationChecker interface {
 	IsBranchInvalidatedAt(streamGen uint64) bool
 }
@@ -125,6 +129,7 @@ type observer struct {
 	typedHandlers            TypedEventHandlers
 	streamOpenHandler        func(StreamOpenResult)
 	branchInvalidatedHandler func(vbID uint16, streamGen uint64)
+	endTimeReachedHandler    func(vbID uint16)
 	closeCh                  chan struct{}
 	persistNotifyCh          chan struct{}
 	offsetSlab               []offsetEntry
@@ -156,6 +161,7 @@ type observer struct {
 	hasTypedHandlers         bool
 	closed                   atomic.Bool
 	endClosed                atomic.Bool
+	endTimeReached           atomic.Bool
 }
 
 func (so *observer) SetTypedEventHandlers(handlers TypedEventHandlers) {
@@ -174,6 +180,12 @@ func (so *observer) SetStreamOpenHandler(handler func(StreamOpenResult)) {
 func (so *observer) SetBranchInvalidatedHandler(handler func(vbID uint16, streamGen uint64)) {
 	so.persistMu.Lock()
 	so.branchInvalidatedHandler = handler
+	so.persistMu.Unlock()
+}
+
+func (so *observer) SetEndTimeReachedHandler(handler func(vbID uint16)) {
+	so.persistMu.Lock()
+	so.endTimeReachedHandler = handler
 	so.persistMu.Unlock()
 }
 
@@ -386,6 +398,46 @@ func (so *observer) isBeforeSkipWindow(eventTime time.Time) bool {
 		return false
 	}
 	return so.config.Dcp.Listener.SkipUntil.After(eventTime)
+}
+
+func (so *observer) shouldFilterEventByTime(seqNo uint64, eventTime time.Time) bool {
+	if so.endTimeReached.Load() {
+		return true
+	}
+
+	if so.isBeforeSkipWindow(eventTime) {
+		return true
+	}
+
+	if so.config.Checkpoint.StartTime != nil && so.config.Checkpoint.StartTime.After(eventTime) {
+		if !so.inOSOSnapshot && so.currentSnapshot != nil {
+			so.sendOrSkip(models.ListenerArgs{
+				Event: models.DcpSeqNoAdvanced{
+					DcpSeqNoAdvanced: &gocbcore.DcpSeqNoAdvanced{
+						VbID:  so.vbID,
+						SeqNo: seqNo,
+					},
+					Offset: so.buildOffset(seqNo),
+				},
+				InOSOSnapshot: false,
+			}, eventNameSeqNoAdvance)
+		}
+		return true
+	}
+
+	if so.config.Dcp.EndTime != nil && eventTime.After(*so.config.Dcp.EndTime) {
+		if !so.inOSOSnapshot && so.endTimeReached.CompareAndSwap(false, true) {
+			so.persistMu.RLock()
+			handler := so.endTimeReachedHandler
+			so.persistMu.RUnlock()
+			if handler != nil {
+				handler(so.vbID)
+			}
+		}
+		return true
+	}
+
+	return false
 }
 
 func (so *observer) convertToCollectionName(collectionID uint32) string {
@@ -753,7 +805,7 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) {
 	}
 
 	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
-	if so.isBeforeSkipWindow(eventTime) {
+	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
 	}
 
@@ -772,7 +824,7 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) {
 	}
 
 	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
-	if so.isBeforeSkipWindow(eventTime) {
+	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
 	}
 
@@ -791,7 +843,7 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) {
 	}
 
 	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
-	if so.isBeforeSkipWindow(eventTime) {
+	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
 	}
 

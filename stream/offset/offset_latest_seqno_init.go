@@ -1,28 +1,39 @@
 package offset
 
 import (
+	"time"
+
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/helpers"
 )
 
 type OffsetLatestSeqNoInit struct {
 	config *config.Dcp
+	nowFn  func() time.Time
 }
 
 func NewOffsetLatestSeqNoInit(
 	config *config.Dcp,
 ) *OffsetLatestSeqNoInit {
 	return &OffsetLatestSeqNoInit{
-		config,
+		config: config,
+		nowFn:  time.Now,
 	}
 }
 
 func (l *OffsetLatestSeqNoInit) InitializeLatestSeqNo(vBucketSeqNo uint64) uint64 {
-	var latestSeqNo uint64
-	if l.config.IsDcpModeFinite() {
-		latestSeqNo = vBucketSeqNo
-	} else {
-		latestSeqNo = helpers.MaxIntValue
+	if !l.config.IsDcpModeFinite() {
+		return helpers.MaxIntValue
 	}
-	return latestSeqNo
+	if l.config.Dcp.EndTime != nil {
+		now := time.Now()
+		if l.nowFn != nil {
+			now = l.nowFn()
+		}
+		// Future endTime must stream live until the deadline rather than stopping at startup seqNo.
+		if l.config.Dcp.EndTime.After(now) {
+			return helpers.MaxIntValue
+		}
+	}
+	return vBucketSeqNo
 }

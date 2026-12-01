@@ -376,6 +376,7 @@ type streamLifecycle struct {
 	vbLocks        map[uint16]*sync.Mutex
 	resyncInFlight map[uint16]bool
 	resyncClosing  map[uint16]time.Time
+	endTimeClosing map[uint16]bool
 	removedVBs     map[uint16]bool
 	endedVBs       map[uint16]bool
 	vbCancel       map[uint16]chan struct{}
@@ -388,6 +389,7 @@ func newStreamLifecycle() *streamLifecycle {
 		vbLocks:        make(map[uint16]*sync.Mutex),
 		resyncInFlight: make(map[uint16]bool),
 		resyncClosing:  make(map[uint16]time.Time),
+		endTimeClosing: make(map[uint16]bool),
 		removedVBs:     make(map[uint16]bool),
 		endedVBs:       make(map[uint16]bool),
 		vbCancel:       make(map[uint16]chan struct{}),
@@ -412,6 +414,7 @@ func (l *streamLifecycle) clearVBRemoved(vbID uint16) {
 	delete(l.removedVBs, vbID)
 	delete(l.endedVBs, vbID)
 	delete(l.resyncClosing, vbID)
+	delete(l.endTimeClosing, vbID)
 	l.mu.Unlock()
 }
 
@@ -1377,6 +1380,72 @@ func (s *stream) isObserverBranchInvalidatedAt(vbID uint16, streamGen uint64) bo
 	return checker.IsBranchInvalidatedAt(streamGen)
 }
 
+func (s *stream) onEndTimeReached(vbID uint16, lifecycle *streamLifecycle) {
+	if lifecycle == nil || s.closed.Load() {
+		return
+	}
+
+	lifecycle.mu.Lock()
+	if lifecycle.closing || lifecycle.removedVBs[vbID] || lifecycle.endTimeClosing[vbID] || s.closed.Load() {
+		lifecycle.mu.Unlock()
+		return
+	}
+	if lifecycle.endTimeClosing == nil {
+		lifecycle.endTimeClosing = make(map[uint16]bool)
+	}
+	lifecycle.endTimeClosing[vbID] = true
+	lifecycle.wg.Add(1)
+	lifecycle.mu.Unlock()
+
+	go func() {
+		defer lifecycle.wg.Done()
+		vbMu := lifecycle.vbLock(vbID)
+		vbMu.Lock()
+		defer vbMu.Unlock()
+
+		ctx, cancel := s.newVBOpenContext(lifecycle, vbID)
+		defer cancel()
+		closeCtx, closeCancel := context.WithTimeout(ctx, resyncCloseTimeout)
+		err := s.closeStreamWithContext(closeCtx, vbID)
+		closeCancel()
+		if err != nil {
+			logCloseStreamError("cannot close stream after finite endTime reached", vbID, err)
+		}
+	}()
+}
+
+func (s *stream) startEndTimeTimer(lifecycle *streamLifecycle) {
+	if lifecycle == nil || s.config == nil || !s.config.IsDcpModeFinite() || s.config.Dcp.EndTime == nil {
+		return
+	}
+	endTime := *s.config.Dcp.EndTime
+	remaining := time.Until(endTime)
+	if remaining <= 0 {
+		return
+	}
+
+	lifecycle.mu.Lock()
+	if lifecycle.closing || s.closed.Load() {
+		lifecycle.mu.Unlock()
+		return
+	}
+	lifecycle.wg.Add(1)
+	lifecycle.mu.Unlock()
+
+	go func() {
+		defer lifecycle.wg.Done()
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-lifecycle.cancelCh:
+		case <-s.closedCh:
+		case <-timer.C:
+			logger.Log.Info("finite mode endTime reached, stopping stream", "endTime", endTime)
+			lifecycle.finish(true)
+		}
+	}()
+}
+
 func (s *stream) onBranchInvalidated(vbID uint16, streamGen uint64, lifecycle *streamLifecycle) {
 	if lifecycle == nil || s.closed.Load() {
 		return
@@ -1617,6 +1686,12 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 	delete(lifecycle.resyncClosing, endContext.Event.VbID)
 	isResyncClose := wasResyncClosing && errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed)
 
+	isEndTimeClose := lifecycle.endTimeClosing[endContext.Event.VbID]
+	delete(lifecycle.endTimeClosing, endContext.Event.VbID)
+	if isEndTimeClose {
+		endContext.Err = nil
+	}
+
 	if !isResyncClose {
 		s.recordStreamEnd(endContext.Err)
 	}
@@ -1779,6 +1854,11 @@ func (s *stream) buildObservers(
 				s.onBranchInvalidated(vb, streamGen, lifecycle)
 			})
 		}
+		if endTimeSetter, ok := obs.(couchbase.EndTimeReachedHandlerSetter); ok {
+			endTimeSetter.SetEndTimeReachedHandler(func(vb uint16) {
+				s.onEndTimeReached(vb, lifecycle)
+			})
+		}
 		if baseSetter, ok := obs.(couchbase.ObserverMetricBaseSetter); ok {
 			s.stateMu.RLock()
 			base := s.observerMetricTotals[vbID]
@@ -1896,6 +1976,7 @@ func (s *stream) openLocked() {
 
 	cp.StartSchedule()
 
+	s.startEndTimeTimer(lifecycle)
 	go s.wait(lifecycle)
 	s.stateMu.Lock()
 	s.open = true

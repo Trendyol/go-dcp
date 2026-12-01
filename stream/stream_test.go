@@ -2128,3 +2128,130 @@ func TestStream_IncrementalRebalance_DiffOpenCloseAndConsistent(t *testing.T) {
 		})
 	}
 }
+
+func TestStream_PointInTimeFiniteMode_HistoricalAndFutureEndTime(t *testing.T) {
+	t.Run("historical startTime to endTime closes stream early on event past endTime", func(t *testing.T) {
+		startTime := time.Unix(2000, 0)
+		endTime := time.Unix(3000, 0)
+		cfg := &config.Dcp{
+			Metadata: config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint: config.Checkpoint{
+				Type:      "manual",
+				AutoReset: config.CheckpointAutoResetTimestamp,
+				StartTime: &startTime,
+			},
+			Dcp: config.ExternalDcp{
+				Mode:    config.DcpModeFinite,
+				EndTime: &endTime,
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:         membership.StaticMembershipType,
+						MemberNumber: 1,
+						TotalMembers: 1,
+					},
+				},
+			},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		}
+
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 100)
+		baseClient := &fullStreamMockClient{numVBuckets: 1, seqNos: seqNos}
+		var obs0 couchbase.Observer
+		var mu sync.Mutex
+		mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+		mockClient.onOpen = func(_ context.Context, _ uint16, _ *models.Offset, obs couchbase.Observer) error {
+			mu.Lock()
+			obs0 = obs
+			mu.Unlock()
+			return nil
+		}
+		mockClient.onClose = func(_ context.Context, vbID uint16) error {
+			mu.Lock()
+			o := obs0
+			mu.Unlock()
+			if o != nil {
+				go o.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+			}
+			return nil
+		}
+
+		consumer := &recordingConsumer{ack: true}
+		stopCh := make(chan struct{})
+		vbd := NewVBucketDiscovery(mockClient, cfg, 1, EventBus.New())
+		defer vbd.Close()
+
+		st := NewStream(
+			mockClient, metadata.NewNoopMetadata(cfg, 1), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, consumer, map[uint32]string{}, stopCh, &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		mu.Lock()
+		o := obs0
+		mu.Unlock()
+
+		o.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 10})
+		o.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("too-early"), Cas: 1000 * 1_000_000_000})
+		o.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 2, Key: []byte("in-window"), Cas: 2500 * 1_000_000_000})
+		o.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 3, Key: []byte("past-end"), Cas: 3500 * 1_000_000_000})
+
+		select {
+		case <-stopCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("finite stream did not stop after event exceeded endTime")
+		}
+
+		if len(consumer.events) != 1 {
+			t.Fatalf("expected 1 in-window event delivered, got %d", len(consumer.events))
+		}
+		if off, _ := st.offsets.Load(0); off == nil || off.SeqNo != 2 {
+			t.Fatalf("expected final offset seqNo=2, got %+v", off)
+		}
+	})
+
+	t.Run("future endTime terminates finite stream when deadline elapses", func(t *testing.T) {
+		endTime := time.Now().Add(60 * time.Millisecond)
+		cfg := &config.Dcp{
+			Metadata:   config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint: config.Checkpoint{Type: "manual", AutoReset: config.CheckpointAutoResetEarliest},
+			Dcp: config.ExternalDcp{
+				Mode:    config.DcpModeFinite,
+				EndTime: &endTime,
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:         membership.StaticMembershipType,
+						MemberNumber: 1,
+						TotalMembers: 1,
+					},
+				},
+			},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		}
+
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 10)
+		mockClient := &fullStreamMockClient{numVBuckets: 1, seqNos: seqNos}
+		stopCh := make(chan struct{})
+		vbd := NewVBucketDiscovery(mockClient, cfg, 1, EventBus.New())
+		defer vbd.Close()
+
+		st := NewStream(
+			mockClient, metadata.NewNoopMetadata(cfg, 1), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, stopCh, &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		if off, _ := st.offsets.Load(0); off == nil || off.LatestSeqNo != helpers.MaxIntValue {
+			t.Fatalf("expected future finite endTime to keep LatestSeqNo=MaxIntValue, got %+v", off)
+		}
+
+		select {
+		case <-stopCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("finite stream did not stop when future endTime elapsed")
+		}
+	})
+}

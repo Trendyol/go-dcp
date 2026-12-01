@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	CheckpointTypeAuto            = "auto"
-	CheckpointAutoResetTypeLatest = "latest"
+	CheckpointTypeAuto               = "auto"
+	CheckpointAutoResetTypeLatest    = config.CheckpointAutoResetLatest
+	CheckpointAutoResetTypeTimestamp = config.CheckpointAutoResetTimestamp
+	CheckpointAutoResetTypeOffsets   = config.CheckpointAutoResetOffsets
 )
 
 type Checkpoint interface {
@@ -337,8 +339,13 @@ func (s *checkpoint) buildLoadedOffset(
 	}
 
 	isEmptyCheckpoint := doc.Checkpoint.VbUUID == 0 && doc.Checkpoint.SeqNo == 0
-	if isEmptyCheckpoint && s.config.Checkpoint.AutoReset == CheckpointAutoResetTypeLatest {
-		return s.initLatestOffset(vbID, currentSeqNo, exist)
+	if isEmptyCheckpoint {
+		switch s.config.Checkpoint.AutoReset {
+		case CheckpointAutoResetTypeLatest:
+			return s.initLatestOffset(vbID, currentSeqNo, exist)
+		case CheckpointAutoResetTypeOffsets:
+			return s.initExplicitOffset(vbID, currentSeqNo)
+		}
 	}
 
 	latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
@@ -398,6 +405,52 @@ func (s *checkpoint) initLatestOffset(vbID uint16, currentSeqNo uint64, exist bo
 		},
 		VbUUID:      vbUUID,
 		SeqNo:       currentSeqNo,
+		LatestSeqNo: latestOffsetSeqNo,
+	}, dirty, nil
+}
+
+func (s *checkpoint) initExplicitOffset(vbID uint16, currentSeqNo uint64) (*models.Offset, bool, error) {
+	latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
+	spec, ok := s.config.Checkpoint.InitialOffsets[vbID]
+	if !ok {
+		return &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{},
+			LatestSeqNo:    latestOffsetSeqNo,
+		}, false, nil
+	}
+
+	vbUUID := gocbcore.VbUUID(spec.VbUUID)
+	if vbUUID == 0 && spec.SeqNo > 0 {
+		failOverLogs, err := s.client.GetFailOverLogs(vbID)
+		if err != nil {
+			logger.Log.Error("error while get failOver logs when initialize explicit offset", "vbID", vbID, "error", err)
+			return nil, false, err
+		}
+		if len(failOverLogs) == 0 {
+			err = fmt.Errorf("empty failover logs for vbID %d when initializing explicit offset", vbID)
+			logger.Log.Error("error while get failOver logs when initialize explicit offset", "vbID", vbID, "error", err)
+			return nil, false, err
+		}
+		vbUUID = failOverLogs[0].VbUUID
+	}
+
+	startSeqNo, endSeqNo := spec.StartSeqNo, spec.EndSeqNo
+	if endSeqNo == 0 && spec.SeqNo > 0 {
+		startSeqNo = spec.SeqNo
+		endSeqNo = spec.SeqNo
+	}
+	if latestOffsetSeqNo < spec.SeqNo {
+		latestOffsetSeqNo = spec.SeqNo
+	}
+
+	dirty := spec.SeqNo != 0 || vbUUID != 0
+	return &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{
+			StartSeqNo: startSeqNo,
+			EndSeqNo:   endSeqNo,
+		},
+		VbUUID:      vbUUID,
+		SeqNo:       spec.SeqNo,
 		LatestSeqNo: latestOffsetSeqNo,
 	}, dirty, nil
 }

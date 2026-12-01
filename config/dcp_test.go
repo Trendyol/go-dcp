@@ -881,3 +881,82 @@ func TestConfig_AssignmentStrategyValidation(t *testing.T) {
 		t.Fatal("expected validation error for invalid assignmentStrategy")
 	}
 }
+
+func TestConfig_SeekAndPointInTimeFiniteValidation(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	zero := time.Time{}
+
+	validCases := []*Dcp{
+		{
+			Checkpoint: Checkpoint{AutoReset: CheckpointAutoResetTimestamp, StartTime: &t1},
+			Dcp:        ExternalDcp{Mode: DcpModeFinite, EndTime: &t2},
+		},
+		{
+			Checkpoint: Checkpoint{
+				AutoReset: CheckpointAutoResetOffsets,
+				InitialOffsets: map[uint16]CheckpointOffset{
+					0: {SeqNo: 10, VbUUID: 99, StartSeqNo: 5, EndSeqNo: 15},
+				},
+			},
+		},
+	}
+	for i, cfg := range validCases {
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid case %d failed validation: %v", i, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		cfg  *Dcp
+	}{
+		{
+			name: "unknown autoReset",
+			cfg:  &Dcp{Checkpoint: Checkpoint{AutoReset: "random"}},
+		},
+		{
+			name: "timestamp without startTime",
+			cfg:  &Dcp{Checkpoint: Checkpoint{AutoReset: CheckpointAutoResetTimestamp}},
+		},
+		{
+			name: "offsets without initialOffsets",
+			cfg:  &Dcp{Checkpoint: Checkpoint{AutoReset: CheckpointAutoResetOffsets}},
+		},
+		{
+			name: "offsets startSeqNo > endSeqNo",
+			cfg: &Dcp{Checkpoint: Checkpoint{
+				AutoReset:      CheckpointAutoResetOffsets,
+				InitialOffsets: map[uint16]CheckpointOffset{0: {SeqNo: 10, StartSeqNo: 20, EndSeqNo: 10}},
+			}},
+		},
+		{
+			name: "endTime in infinite mode",
+			cfg:  &Dcp{Dcp: ExternalDcp{Mode: DcpModeInfinite, EndTime: &t2}},
+		},
+		{
+			name: "zero endTime",
+			cfg:  &Dcp{Dcp: ExternalDcp{Mode: DcpModeFinite, EndTime: &zero}},
+		},
+		{
+			name: "endTime before startTime",
+			cfg: &Dcp{
+				Checkpoint: Checkpoint{AutoReset: CheckpointAutoResetTimestamp, StartTime: &t2},
+				Dcp:        ExternalDcp{Mode: DcpModeFinite, EndTime: &t1},
+			},
+		},
+		{
+			name: "endTime before skipUntil",
+			cfg:  &Dcp{Dcp: ExternalDcp{Mode: DcpModeFinite, EndTime: &t1, Listener: DCPListener{SkipUntil: &t2}}},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.ApplyDefaults()
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

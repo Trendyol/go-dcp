@@ -2,6 +2,7 @@ package offset
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/helpers"
@@ -64,6 +65,32 @@ func TestOffsetLatestSeqNoInit_InitializeLatestSeqNo(t *testing.T) {
 		// Assert
 		if vBucketLatestSeqNo != actualOffsetLatestSeqNo {
 			t.Errorf("offsetLatestSeqNo is not set to expected value. got %v want %v", actualOffsetLatestSeqNo, vBucketLatestSeqNo)
+		}
+	})
+
+	t.Run("it should return vBucket latestSeqNo when finite endTime is in the past", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		past := now.Add(-time.Hour)
+		c := &config.Dcp{
+			Dcp: config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &past},
+		}
+		init := NewOffsetLatestSeqNoInit(c)
+		init.nowFn = func() time.Time { return now }
+		if got := init.InitializeLatestSeqNo(42); got != 42 {
+			t.Fatalf("got %d, want 42", got)
+		}
+	})
+
+	t.Run("it should return max int when finite endTime is in the future", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		future := now.Add(time.Hour)
+		c := &config.Dcp{
+			Dcp: config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &future},
+		}
+		init := NewOffsetLatestSeqNoInit(c)
+		init.nowFn = func() time.Time { return now }
+		if got := init.InitializeLatestSeqNo(42); got != helpers.MaxIntValue {
+			t.Fatalf("got %d, want %d", got, helpers.MaxIntValue)
 		}
 	})
 }

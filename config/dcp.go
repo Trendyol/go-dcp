@@ -36,6 +36,10 @@ const (
 	CouchbaseMetadataRootCAPathConfig               = "rootCAPath"
 	CouchbaseMetadataMaxConcurrencyConfig           = "maxConcurrency"
 	CheckpointTypeAuto                              = "auto"
+	CheckpointAutoResetEarliest                     = "earliest"
+	CheckpointAutoResetLatest                       = "latest"
+	CheckpointAutoResetTimestamp                    = "timestamp"
+	CheckpointAutoResetOffsets                      = "offsets"
 	CouchbaseMembershipExpirySecondsConfig          = "expirySeconds"
 	CouchbaseMembershipHeartbeatIntervalConfig      = "heartbeatInterval"
 	CouchbaseMembershipHeartbeatToleranceConfig     = "heartbeatToleranceDuration"
@@ -101,6 +105,7 @@ type ExternalDcp struct {
 	Listener             DCPListener       `yaml:"listener"`
 	Config               ExternalDcpConfig `yaml:"config"`
 	Mode                 DcpMode           `yaml:"mode"`
+	EndTime              *time.Time        `yaml:"endTime"`
 	Group                DCPGroup          `yaml:"group"`
 	MaxQueueSize         int               `yaml:"maxQueueSize"`
 	ConnectionTimeout    time.Duration     `yaml:"connectionTimeout"`
@@ -138,12 +143,21 @@ type RPC struct {
 	Port int    `yaml:"port"`
 }
 
+type CheckpointOffset struct {
+	VbUUID     uint64 `yaml:"vbUUID"`
+	SeqNo      uint64 `yaml:"seqNo"`
+	StartSeqNo uint64 `yaml:"startSeqNo"`
+	EndSeqNo   uint64 `yaml:"endSeqNo"`
+}
+
 type Checkpoint struct {
-	Type                        string        `yaml:"type"`
-	AutoReset                   string        `yaml:"autoReset"`
-	Interval                    time.Duration `yaml:"interval"`
-	Timeout                     time.Duration `yaml:"timeout"`
-	RollbackToZeroWhenCorrupted bool          `yaml:"rollbackToZeroWhenCorrupted"`
+	Type                        string                      `yaml:"type"`
+	AutoReset                   string                      `yaml:"autoReset"`
+	StartTime                   *time.Time                  `yaml:"startTime"`
+	InitialOffsets              map[uint16]CheckpointOffset `yaml:"initialOffsets"`
+	Interval                    time.Duration               `yaml:"interval"`
+	Timeout                     time.Duration               `yaml:"timeout"`
+	RollbackToZeroWhenCorrupted bool                        `yaml:"rollbackToZeroWhenCorrupted"`
 }
 
 type HealthCheck struct {
@@ -258,6 +272,9 @@ func (c *Dcp) Validate() error {
 	if err := c.validateMembershipAssignment(); err != nil {
 		return err
 	}
+	if err := c.validateSeekAndTimeWindow(); err != nil {
+		return err
+	}
 	if err := c.validatePrefetch(); err != nil {
 		return err
 	}
@@ -299,6 +316,52 @@ func (c *Dcp) validateMembershipAssignment() error {
 			VBucketAssignmentConsistent,
 		)
 	}
+}
+
+func (c *Dcp) validateSeekAndTimeWindow() error {
+	autoReset := strings.TrimSpace(c.Checkpoint.AutoReset)
+	switch autoReset {
+	case "", CheckpointAutoResetEarliest, CheckpointAutoResetLatest:
+	case CheckpointAutoResetTimestamp:
+		if c.Checkpoint.StartTime == nil || c.Checkpoint.StartTime.IsZero() {
+			return errors.New("checkpoint.startTime is required when checkpoint.autoReset is \"timestamp\"")
+		}
+	case CheckpointAutoResetOffsets:
+		if len(c.Checkpoint.InitialOffsets) == 0 {
+			return errors.New("checkpoint.initialOffsets is required when checkpoint.autoReset is \"offsets\"")
+		}
+		for vbID, off := range c.Checkpoint.InitialOffsets {
+			if off.EndSeqNo > 0 && off.StartSeqNo > off.EndSeqNo {
+				return fmt.Errorf("checkpoint.initialOffsets[%d] has startSeqNo %d > endSeqNo %d", vbID, off.StartSeqNo, off.EndSeqNo)
+			}
+		}
+	default:
+		return fmt.Errorf(
+			"invalid checkpoint.autoReset %q: must be %q, %q, %q, or %q",
+			c.Checkpoint.AutoReset,
+			CheckpointAutoResetEarliest,
+			CheckpointAutoResetLatest,
+			CheckpointAutoResetTimestamp,
+			CheckpointAutoResetOffsets,
+		)
+	}
+
+	if c.Dcp.EndTime != nil {
+		if c.Dcp.EndTime.IsZero() {
+			return errors.New("dcp.endTime cannot be zero")
+		}
+		if !c.IsDcpModeFinite() {
+			return errors.New("dcp.endTime requires dcp.mode to be \"finite\"")
+		}
+		if c.Checkpoint.StartTime != nil && c.Dcp.EndTime.Before(*c.Checkpoint.StartTime) {
+			return errors.New("dcp.endTime cannot be before checkpoint.startTime")
+		}
+		if c.Dcp.Listener.SkipUntil != nil && c.Dcp.EndTime.Before(*c.Dcp.Listener.SkipUntil) {
+			return errors.New("dcp.endTime cannot be before dcp.listener.skipUntil")
+		}
+	}
+
+	return nil
 }
 
 func (c *Dcp) validatePrefetch() error {

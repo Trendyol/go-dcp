@@ -3,7 +3,10 @@ package dcp
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +48,11 @@ rootCAPath: ${UNSET_VAR_STAY}
 secureConnection: ${DCP_SECURE}
 api:
   port: ${DCP_API_PORT}
+metric:
+  labels:
+    env: ${DCP_ENV}
 `
+	t.Setenv("DCP_ENV", "staging")
 	tmpFile := filepath.Join(t.TempDir(), "dcpConfig.yaml")
 	if err := os.WriteFile(tmpFile, []byte(configContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -63,7 +70,8 @@ api:
 		dcpConfig.ScopeName != "" ||
 		dcpConfig.RootCAPath != "${UNSET_VAR_STAY}" ||
 		!dcpConfig.SecureConnection ||
-		dcpConfig.API.Port != 9090 {
+		dcpConfig.API.Port != 9090 ||
+		dcpConfig.Metric.Labels["env"] != "staging" {
 		t.Fatalf("unexpected parsed config: %+v", dcpConfig)
 	}
 
@@ -726,5 +734,113 @@ func TestDcp_GracefulCloseStopsStreamBeforeClosingMembership(t *testing.T) {
 	}
 	if !fc.dcpClosed.Load() || !fc.closed.Load() {
 		t.Fatal("expected client DcpClose and Close after membership Close")
+	}
+}
+
+func TestDcp_MultipleInstancesShareMetricsPort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	makeCfg := func(bucket, group, connector string) *config.Dcp {
+		cfg := &config.Dcp{
+			BucketName:         bucket,
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop, ReadOnly: true},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			HealthCheck:        config.HealthCheck{Disabled: false, Interval: time.Hour},
+			API:                config.API{Disabled: false, Port: port},
+			Metric: config.Metric{
+				Path:   "/metrics",
+				Labels: map[string]string{"connector": connector},
+			},
+			Checkpoint: config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+		}
+		cfg.Dcp.Group.Name = group
+		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.MemberNumber = 1
+		cfg.Dcp.Group.Membership.TotalMembers = 1
+		cfg.Dcp.Group.Membership.RebalanceDelay = 10 * time.Millisecond
+		return cfg
+	}
+
+	c1 := prometheus.NewCounter(prometheus.CounterOpts{Name: "app_processed_total", Help: "processed"})
+	c1.Add(10)
+	c2 := prometheus.NewCounter(prometheus.CounterOpts{Name: "app_processed_total", Help: "processed"})
+	c2.Add(20)
+
+	d1 := newUnitDcp(makeCfg("orders", "orders-sync", "es"), &fakeDcpClient{numVBuckets: 2})
+	d1.SetMetricCollectors(c1)
+	d2 := newUnitDcp(makeCfg("users", "users-sync", "redis"), &fakeDcpClient{numVBuckets: 3})
+	d2.SetMetricCollectors(c2)
+
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	go func() { defer close(done1); d1.Start() }()
+	go func() { defer close(done2); d2.Start() }()
+
+	for name, d := range map[string]*dcp{"d1": d1, "d2": d2} {
+		select {
+		case <-d.WaitUntilReady():
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s ready", name)
+		}
+	}
+
+	scrape := func() string {
+		t.Helper()
+		httpClient := &http.Client{Timeout: time.Second}
+		url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, reqErr := httpClient.Get(url)
+			if reqErr == nil {
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return string(body)
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("failed to scrape %s", url)
+		return ""
+	}
+
+	body := scrape()
+	for _, want := range []string{
+		`cbgo_active_stream_current{bucket="orders",connector="es",group="orders-sync"} 2`,
+		`cbgo_active_stream_current{bucket="users",connector="redis",group="users-sync"} 3`,
+		`app_processed_total{bucket="orders",connector="es",group="orders-sync"} 10`,
+		`app_processed_total{bucket="users",connector="redis",group="users-sync"} 20`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected shared /metrics to contain %q, got:\n%s", want, body)
+		}
+	}
+
+	// Closing d1 must complete promptly while d2 continues serving its metrics on the shared port.
+	d1.Close()
+	select {
+	case <-done1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("d1 did not exit after Close while d2 was running")
+	}
+
+	body = scrape()
+	if strings.Contains(body, `group="orders-sync"`) {
+		t.Fatalf("expected closed d1 metrics to be removed, got:\n%s", body)
+	}
+	if !strings.Contains(body, `app_processed_total{bucket="users",connector="redis",group="users-sync"} 20`) {
+		t.Fatalf("expected d2 metrics to keep serving after d1 closed, got:\n%s", body)
+	}
+
+	d2.Close()
+	select {
+	case <-done2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("d2 did not exit after Close")
 	}
 }

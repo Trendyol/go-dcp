@@ -31,7 +31,7 @@ All `go-dcp` constructors — `dcp.NewDcp`, `dcp.NewDcpWithLogger`, and `dcp.New
 | **Membership / Group**  | `dcp.group.name`, `dcp.group.membership.type`, `memberNumber`, `totalMembers`, `rebalanceDelay`, `config`, `leaderElection.*` |
 | **Rollback Mitigation** | `rollbackMitigation.disabled`, `rollbackMitigation.interval`, `rollbackMitigation.configWatchInterval` |
 | **Health Checks**       | `healthCheck.disabled`, `healthCheck.interval`, `healthCheck.timeout`                                  |
-| **API & Metrics**       | `api.disabled`, `api.port`, `metric.path`, `debug`                                                     |
+| **API & Metrics**       | `api.disabled`, `api.port`, `metric.path`, `metric.labels`, `debug`                                    |
 | **Logging**             | `logging.level` (`trace`, `debug`, `info`, `warn`, `error`)                                            |
 
 See the full configuration table and defaults in the [README](../README.md#configuration).

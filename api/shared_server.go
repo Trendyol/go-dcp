@@ -1,0 +1,564 @@
+package api
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	dcp "github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/metric"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/ansrivas/fiberprometheus/v2"
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/adaptor"
+	"github.com/gofiber/fiber/v2/middleware/pprof"
+	"github.com/gofiber/fiber/v2/middleware/recover"
+	"github.com/prometheus/client_golang/prometheus"
+	promcollectors "github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
+)
+
+const disambiguatorLabelName = "dcp_instance"
+
+var (
+	sharedServersMu sync.Mutex
+	sharedServers   = map[int]*sharedServer{}
+)
+
+type compositeRegistry struct {
+	prometheus.Registerer
+	server *sharedServer
+}
+
+func (r *compositeRegistry) Gather() ([]*dto.MetricFamily, error) {
+	gatherers := r.server.snapshotGatherers()
+	return prometheus.Gatherers(gatherers).Gather()
+}
+
+type sharedServer struct {
+	app          *fiber.App
+	baseRegistry *prometheus.Registry
+	listener     net.Listener
+	serveDoneCh  chan struct{}
+	instances    []*api
+	metricPaths  map[string]int
+	mu           sync.RWMutex
+	port         int
+	nextInstance int
+	shared       bool
+	started      bool
+	stopped      bool
+}
+
+func acquireServerForInstance(inst *api, cfg *dcp.Dcp) *sharedServer {
+	port := 0
+	if cfg != nil {
+		port = cfg.API.Port
+	}
+
+	if port <= 0 {
+		srv := newSharedServer(port, cfg, false)
+		srv.mu.Lock()
+		srv.attachLocked(inst, cfg)
+		srv.mu.Unlock()
+		return srv
+	}
+
+	sharedServersMu.Lock()
+	defer sharedServersMu.Unlock()
+
+	srv, exists := sharedServers[port]
+	if !exists {
+		srv = newSharedServer(port, cfg, true)
+		sharedServers[port] = srv
+	}
+
+	srv.mu.Lock()
+	srv.attachLocked(inst, cfg)
+	srv.mu.Unlock()
+
+	return srv
+}
+
+func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
+	app := fiber.New(fiber.Config{
+		DisableStartupMessage: true,
+		ReadTimeout:           defaultAPIReadTimeout,
+		WriteTimeout:          defaultAPIWriteTimeout,
+		IdleTimeout:           defaultAPIIdleTimeout,
+		BodyLimit:             defaultAPIBodyLimit,
+	})
+	app.Use(recover.New())
+
+	baseRegistry := prometheus.NewRegistry()
+	_ = baseRegistry.Register(promcollectors.NewGoCollector())
+	_ = baseRegistry.Register(promcollectors.NewProcessCollector(promcollectors.ProcessCollectorOpts{}))
+
+	srv := &sharedServer{
+		app:          app,
+		baseRegistry: baseRegistry,
+		serveDoneCh:  make(chan struct{}),
+		metricPaths:  make(map[string]int),
+		port:         port,
+		nextInstance: 1,
+		shared:       shared,
+	}
+
+	compReg := &compositeRegistry{
+		Registerer: baseRegistry,
+		server:     srv,
+	}
+
+	primaryMetricPath := normalizeMetricPath(initialCfg)
+	serviceName := ""
+	if initialCfg != nil {
+		serviceName = initialCfg.Dcp.Group.Name
+	}
+
+	promHandler := adaptor.HTTPHandler(promhttp.HandlerFor(compReg, promhttp.HandlerOpts{
+		EnableOpenMetrics: true,
+	}))
+
+	fiberPrometheus := fiberprometheus.NewWithRegistry(compReg, serviceName, "http", "", nil)
+	fiberPrometheus.RegisterAt(app, primaryMetricPath, func(c *fiber.Ctx) error {
+		if !srv.hasMetricPath(primaryMetricPath) {
+			return fiber.ErrNotFound
+		}
+		return c.Next()
+	})
+	logger.Log.Info("metric middleware registered", "path", primaryMetricPath)
+
+	app.Use(fiberPrometheus.Middleware)
+	app.Use(func(c *fiber.Ctx) error {
+		if c.Method() == fiber.MethodGet && c.Path() != primaryMetricPath && srv.hasMetricPath(c.Path()) {
+			return promHandler(c)
+		}
+		return c.Next()
+	})
+
+	pprofHandler := pprof.New()
+	app.Use(func(c *fiber.Ctx) error {
+		if strings.HasPrefix(c.Path(), "/debug/pprof") && srv.hasDebugInstance() {
+			return pprofHandler(c)
+		}
+		return c.Next()
+	})
+
+	app.Get("/status", srv.handleStatus)
+	app.Get("/rebalance", srv.handleRebalance)
+	app.Get("/states/offset", srv.handleOffset)
+	app.Get("/states/followers", srv.handleFollowers)
+	app.Put("/membership/info", srv.handleMembershipInfo)
+
+	return srv
+}
+
+func normalizeMetricPath(cfg *dcp.Dcp) string {
+	if cfg == nil || cfg.Metric.Path == "" {
+		return "/metrics"
+	}
+	return cfg.Metric.Path
+}
+
+func resolveMetricLabels(cfg *dcp.Dcp) prometheus.Labels {
+	labels := prometheus.Labels{}
+	if cfg == nil {
+		return labels
+	}
+	if cfg.BucketName != "" {
+		labels["bucket"] = cfg.BucketName
+	}
+	if cfg.Dcp.Group.Name != "" {
+		labels["group"] = cfg.Dcp.Group.Name
+	}
+	for k, v := range cfg.Metric.Labels {
+		labels[k] = v
+	}
+	return labels
+}
+
+func labelsFingerprint(labels prometheus.Labels) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('\x00')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(labels[k])
+	}
+	return b.String()
+}
+
+func baseInstanceID(labels prometheus.Labels) string {
+	bucket := labels["bucket"]
+	group := labels["group"]
+	switch {
+	case bucket != "" && group != "":
+		return bucket + "/" + group
+	case group != "":
+		return group
+	case bucket != "":
+		return bucket
+	default:
+		return "default"
+	}
+}
+
+func (s *sharedServer) hasFingerprintLocked(fp string) bool {
+	for _, existing := range s.instances {
+		if existing.labelFingerprint == fp {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sharedServer) hasInstanceIDLocked(id string) bool {
+	for _, existing := range s.instances {
+		if existing.instanceID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sharedServer) attachLocked(inst *api, cfg *dcp.Dcp) {
+	labels := resolveMetricLabels(cfg)
+	fp := labelsFingerprint(labels)
+
+	if s.hasFingerprintLocked(fp) {
+		existingVal, hasExisting := labels[disambiguatorLabelName]
+		for {
+			s.nextInstance++
+			candidate := strconv.Itoa(s.nextInstance)
+			if hasExisting && existingVal != "" {
+				candidate = fmt.Sprintf("%s-%d", existingVal, s.nextInstance)
+			}
+			labels[disambiguatorLabelName] = candidate
+			fp = labelsFingerprint(labels)
+			if !s.hasFingerprintLocked(fp) {
+				break
+			}
+		}
+		logger.Log.Warn(
+			"duplicate metric labels detected on shared api server, assigning disambiguator label",
+			"port", s.port,
+			"label", disambiguatorLabelName,
+			"value", labels[disambiguatorLabelName],
+		)
+	}
+
+	id := baseInstanceID(labels)
+	if s.hasInstanceIDLocked(id) {
+		for n := 2; ; n++ {
+			candidate := fmt.Sprintf("%s#%d", id, n)
+			if !s.hasInstanceIDLocked(candidate) {
+				id = candidate
+				break
+			}
+		}
+	}
+
+	inst.metricLabels = labels
+	inst.labelFingerprint = fp
+	inst.instanceID = id
+	inst.metricPath = normalizeMetricPath(cfg)
+	inst.gatherer = metric.NewLabeledGatherer(inst.registry, labels)
+
+	s.instances = append(s.instances, inst)
+	s.metricPaths[inst.metricPath]++
+}
+
+func (s *sharedServer) hasInstanceLocked(target *api) bool {
+	return slices.Contains(s.instances, target)
+}
+
+func (s *sharedServer) ensureListening(caller *api) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stopped || !s.hasInstanceLocked(caller) {
+		return false
+	}
+	if s.started {
+		logger.Log.Info("api sharing existing listener", "port", s.port, "instance", caller.instanceID)
+		return true
+	}
+
+	logger.Log.Info("api starting", "port", s.port)
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.port))
+	if err != nil {
+		logger.Log.Error("api cannot start", "port", s.port, "error", err)
+		return false
+	}
+
+	s.listener = ln
+	s.started = true
+
+	go func() {
+		defer close(s.serveDoneCh)
+		if serveErr := s.app.Listener(ln); serveErr != nil {
+			logger.Log.Error("api cannot start", "port", s.port, "error", serveErr)
+		} else {
+			logger.Log.Info("api stopped")
+		}
+	}()
+
+	return true
+}
+
+func (s *sharedServer) detach(inst *api) {
+	if s.shared {
+		sharedServersMu.Lock()
+	}
+
+	s.mu.Lock()
+	idx := slices.Index(s.instances, inst)
+	if idx == -1 {
+		s.mu.Unlock()
+		if s.shared {
+			sharedServersMu.Unlock()
+		}
+		return
+	}
+
+	s.instances = slices.Delete(s.instances, idx, idx+1)
+	if count := s.metricPaths[inst.metricPath]; count <= 1 {
+		delete(s.metricPaths, inst.metricPath)
+	} else {
+		s.metricPaths[inst.metricPath] = count - 1
+	}
+
+	if len(s.instances) > 0 {
+		s.mu.Unlock()
+		if s.shared {
+			sharedServersMu.Unlock()
+		}
+		return
+	}
+
+	s.stopped = true
+	if s.shared && sharedServers[s.port] == s {
+		delete(sharedServers, s.port)
+	}
+	ln := s.listener
+	s.listener = nil
+	started := s.started
+	if ln != nil {
+		_ = ln.Close()
+	}
+	s.mu.Unlock()
+
+	if s.shared {
+		sharedServersMu.Unlock()
+	}
+
+	if started {
+		if err := s.app.ShutdownWithTimeout(defaultAPIShutdownTimeout); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Log.Error("error while api shutdown", "error", err)
+		}
+		<-s.serveDoneCh
+	}
+}
+
+func (s *sharedServer) snapshotGatherers() []prometheus.Gatherer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	gatherers := make([]prometheus.Gatherer, 0, 1+len(s.instances))
+	gatherers = append(gatherers, s.baseRegistry)
+	for _, inst := range s.instances {
+		if inst.gatherer != nil {
+			gatherers = append(gatherers, inst.gatherer)
+		}
+	}
+	return gatherers
+}
+
+func (s *sharedServer) snapshotInstances(predicate func(*api) bool) []*api {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make([]*api, 0, len(s.instances))
+	for _, inst := range s.instances {
+		if predicate == nil || predicate(inst) {
+			result = append(result, inst)
+		}
+	}
+	return result
+}
+
+func (s *sharedServer) hasMetricPath(path string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.metricPaths[path] > 0
+}
+
+func (s *sharedServer) hasDebugInstance() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, inst := range s.instances {
+		if inst.isDebug() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sharedServer) matchingInstances(c *fiber.Ctx, predicate func(*api) bool) []*api {
+	groupFilter := c.Query("group")
+	bucketFilter := c.Query("bucket")
+
+	return s.snapshotInstances(func(inst *api) bool {
+		if predicate != nil && !predicate(inst) {
+			return false
+		}
+		if groupFilter != "" && inst.groupName() != groupFilter {
+			return false
+		}
+		if bucketFilter != "" && inst.bucketName() != bucketFilter {
+			return false
+		}
+		return true
+	})
+}
+
+func (s *sharedServer) handleStatus(c *fiber.Ctx) error {
+	targets := s.matchingInstances(c, func(inst *api) bool {
+		return inst.healthCheckEnabled()
+	})
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) == 1 {
+		return targets[0].status(c)
+	}
+
+	for _, inst := range targets {
+		if err := inst.checkHealth(); err != nil {
+			var fiberErr *fiber.Error
+			if errors.As(err, &fiberErr) {
+				return fiber.NewError(fiberErr.Code, fmt.Sprintf("%s: %s", inst.instanceID, fiberErr.Message))
+			}
+			return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
+		}
+	}
+	return c.SendString("OK")
+}
+
+func (s *sharedServer) handleRebalance(c *fiber.Ctx) error {
+	targets := s.matchingInstances(c, nil)
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) == 1 {
+		return targets[0].rebalance(c)
+	}
+
+	rebalanced := false
+	for _, inst := range targets {
+		if inst.stream != nil && inst.stream.IsOpen() {
+			inst.stream.Rebalance()
+			rebalanced = true
+		}
+	}
+	if !rebalanced {
+		return c.SendString("rebalance skipped, stream is not open")
+	}
+	return c.SendString("OK")
+}
+
+func (s *sharedServer) handleOffset(c *fiber.Ctx) error {
+	targets := s.matchingInstances(c, func(inst *api) bool {
+		return inst.isDebug()
+	})
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) == 1 {
+		return targets[0].offset(c)
+	}
+
+	slices.SortFunc(targets, func(a, b *api) int {
+		return cmp.Compare(a.instanceID, b.instanceID)
+	})
+	resp := make(map[string]any, len(targets))
+	for _, inst := range targets {
+		if inst.stream == nil || !inst.stream.IsOpen() {
+			resp[inst.instanceID] = "offset could not get, stream is not open"
+			continue
+		}
+		offsets, _, _ := inst.stream.GetOffsets()
+		resp[inst.instanceID] = offsets
+	}
+	return c.JSON(resp)
+}
+
+func (s *sharedServer) handleFollowers(c *fiber.Ctx) error {
+	targets := s.matchingInstances(c, func(inst *api) bool {
+		return inst.isDebug()
+	})
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) == 1 {
+		return targets[0].followers(c)
+	}
+
+	slices.SortFunc(targets, func(a, b *api) int {
+		return cmp.Compare(a.instanceID, b.instanceID)
+	})
+	resp := make(map[string]any, len(targets))
+	for _, inst := range targets {
+		if inst.serviceDiscovery == nil {
+			resp[inst.instanceID] = "service discovery is not enabled"
+			continue
+		}
+		resp[inst.instanceID] = inst.serviceDiscovery.GetAll()
+	}
+	return c.JSON(resp)
+}
+
+func (s *sharedServer) handleMembershipInfo(c *fiber.Ctx) error {
+	targets := s.matchingInstances(c, func(inst *api) bool {
+		return inst.isDynamicMembership()
+	})
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) == 1 {
+		return targets[0].info(c)
+	}
+
+	var req models.SetInfoRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
+	}
+	if err := validateSetInfoRequest(req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString(err.Error())
+	}
+
+	for _, inst := range targets {
+		inst.applyMembershipInfo(req)
+	}
+	return c.SendString("OK")
+}

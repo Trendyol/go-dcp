@@ -9,10 +9,11 @@ The HTTP API is **enabled by default** (`api.disabled: false`) on port `8080`. C
 ```yaml
 api:
   disabled: false # Enabled by default; set true to turn off the HTTP server
-  port: 8080      # Listen port (0..65535, default: 8080)
+  port: 8080      # Listen port (0..65535, default: 8080); instances on the same port share one HTTP server
 
 metric:
   path: /metrics  # Prometheus scrape path (default: /metrics)
+  labels: {}      # Optional custom constant labels merged with default `bucket` and `group` labels
 
 debug: false      # Set true to expose /states/offset, /states/followers, and /debug/pprof/*
 ```
@@ -33,7 +34,8 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
     *   If the membership changed, publishes the update on the event bus and triggers an immediate rebalance (`rebalanceDelay` is `0s` for `dynamic` membership).
 
 4.  **`GET /metrics`** *(path configurable via `metric.path`)*
-    *   Exposes Prometheus metrics in standard exposition format using a dedicated Prometheus registry per `go-dcp` instance (with Go runtime and process collectors, all `cbgo_*` metrics, and any custom collectors registered via `connector.SetMetricCollectors(...)`).
+    *   Exposes Prometheus metrics in standard exposition format (Go runtime and process collectors, HTTP metrics, all `cbgo_*` metrics, and any custom collectors registered via `connector.SetMetricCollectors(...)`).
+    *   Every `go-dcp` instance's metrics are automatically labeled with `bucket` (`bucketName`), `group` (`dcp.group.name`), and any custom `metric.labels`. When multiple `go-dcp` instances run in the same process on the same `api.port`, all of their metrics are served together on the shared `/metrics` endpoint with their labels separating each instance.
 
 5.  **`GET /states/offset`** *(registered only when `debug: true`)*
     *   Returns the current in-memory offsets (`map[uint16]*models.Offset`) for assigned vBuckets as JSON (or `offset could not get, stream is not open` if the stream is closed):
@@ -74,7 +76,7 @@ See the complete metric reference in the [README](../README.md#exposed-metrics) 
 
 The API is built on [Fiber v2](https://gofiber.io/) with production defaults (`ReadTimeout: 10s`, `WriteTimeout: 10s`, `IdleTimeout: 30s`, `BodyLimit: 1MB`, `recover` panic-recovery middleware, and graceful shutdown with a 5s timeout).
 
-Because each `NewAPI` call creates an isolated `prometheus.NewRegistry()` instead of mutating the process-global default registry, multiple `go-dcp` instances can run simultaneously inside the same Go process without metric collector registration conflicts.
+Multiple `go-dcp` instances running inside the same Go process on the same `api.port` automatically share a single reference-counted Fiber server and composite Prometheus gatherer (`api/shared_server.go`). Each instance keeps its own isolated `prometheus.Registry` wrapped with its distinguishing labels (`bucket`, `group`, custom `metric.labels`, and an automatic `dcp_instance` fallback if two instances still collide), while Go runtime, process, and HTTP server metrics are registered once on the shared base registry. When one instance shuts down, only its collectors and endpoints are detached; the shared HTTP server remains up until the last instance on that port shuts down. Multi-instance operational endpoints (`/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/membership/info`) also accept optional `?group=` and `?bucket=` query parameters to target a specific instance.
 
 ```mermaid
 sequenceDiagram

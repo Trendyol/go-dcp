@@ -717,3 +717,33 @@ func TestConfig_WildcardScopeAndCollections(t *testing.T) {
 		t.Fatal("expected validation error when scopeName=* with explicit collectionNames")
 	}
 }
+
+func TestConfig_MetricLabelsValidation(t *testing.T) {
+	valid := &Dcp{
+		Metric: Metric{
+			Path: "/metrics",
+			Labels: map[string]string{
+				"app":       "orders-worker",
+				"env_1":     "prod",
+				"_internal": "ok",
+			},
+		},
+	}
+	valid.ApplyDefaults()
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid metric.labels failed validation: %v", err)
+	}
+
+	invalidNames := []string{"", "1starts_with_digit", "has-dash", "has.dot", "has space", "__reserved"}
+	for _, name := range invalidNames {
+		cfg := &Dcp{
+			Metric: Metric{
+				Labels: map[string]string{name: "val"},
+			},
+		}
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("expected validation error for invalid metric label name %q", name)
+		}
+	}
+}

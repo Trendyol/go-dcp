@@ -100,7 +100,8 @@ type API struct {
 }
 
 type Metric struct {
-	Path string `yaml:"path"`
+	Path   string            `yaml:"path"`
+	Labels map[string]string `yaml:"labels"`
 }
 
 type LeaderElection struct {
@@ -232,7 +233,30 @@ func (c *Dcp) Validate() error {
 			}
 		}
 	}
+	for name := range c.Metric.Labels {
+		if !isValidMetricLabelName(name) {
+			return fmt.Errorf("metric.labels contains invalid prometheus label name %q", name)
+		}
+	}
 	return nil
+}
+
+func isValidMetricLabelName(name string) bool {
+	if name == "" || strings.HasPrefix(name, "__") {
+		return false
+	}
+	for i := range len(name) {
+		ch := name[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Dcp) GetDcpAgentPriority() gocbcore.DcpAgentPriority {

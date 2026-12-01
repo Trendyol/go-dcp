@@ -459,3 +459,109 @@ func TestMetricCollector_CorrectValuesTypesAndNewMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestNewMetricCollectorWithLabels_SharedRegistry(t *testing.T) {
+	c1 := NewMetricCollectorWithLabels(
+		&fakeMetricClient{},
+		&fakeMetricStream{activeStreams: 4},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+		prometheus.Labels{"bucket": "orders", "group": "orders-sync"},
+	)
+	c2 := NewMetricCollectorWithLabels(
+		&fakeMetricClient{},
+		&fakeMetricStream{activeStreams: 8},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+		prometheus.Labels{"bucket": "users", "group": "users-sync"},
+	)
+
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(c1); err != nil {
+		t.Fatalf("register c1 failed: %v", err)
+	}
+	if err := reg.Register(c2); err != nil {
+		t.Fatalf("register c2 failed: %v", err)
+	}
+
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather failed: %v", err)
+	}
+
+	got := map[string]float64{}
+	for _, f := range fams {
+		if f.GetName() != "cbgo_active_stream_current" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			key := ""
+			for _, lp := range m.GetLabel() {
+				key += lp.GetName() + "=" + lp.GetValue() + ","
+			}
+			got[key] = m.GetGauge().GetValue()
+		}
+	}
+	if got["bucket=orders,group=orders-sync,"] != 4 || got["bucket=users,group=users-sync,"] != 8 {
+		t.Fatalf("unexpected labeled active stream metrics: %v", got)
+	}
+}
+
+func TestNewLabeledGatherer(t *testing.T) {
+	if got := NewLabeledGatherer(nil, prometheus.Labels{"bucket": "b"}); got != nil {
+		t.Fatalf("expected nil for nil gatherer, got %v", got)
+	}
+
+	r1 := prometheus.NewRegistry()
+	cnt1 := prometheus.NewCounter(prometheus.CounterOpts{Name: "shared_events_total", Help: "events"})
+	cnt1.Add(3)
+	_ = r1.Register(cnt1)
+	// Custom metric that already defines "bucket" must keep its existing label without error.
+	prelabeled := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name:        "prelabeled_gauge",
+		Help:        "pre",
+		ConstLabels: prometheus.Labels{"bucket": "custom-bucket"},
+	})
+	prelabeled.Set(7)
+	_ = r1.Register(prelabeled)
+
+	r2 := prometheus.NewRegistry()
+	cnt2 := prometheus.NewCounter(prometheus.CounterOpts{Name: "shared_events_total", Help: "events"})
+	cnt2.Add(5)
+	_ = r2.Register(cnt2)
+
+	if got := NewLabeledGatherer(r1, nil); got != r1 {
+		t.Fatal("expected passthrough when labels map is empty")
+	}
+
+	g1 := NewLabeledGatherer(r1, prometheus.Labels{"bucket": "orders", "group": "g1"})
+	g2 := NewLabeledGatherer(r2, prometheus.Labels{"bucket": "users", "group": "g2"})
+
+	fams, err := prometheus.Gatherers{g1, g2}.Gather()
+	if err != nil {
+		t.Fatalf("Gatherers.Gather failed: %v", err)
+	}
+
+	vals := map[string]float64{}
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			key := f.GetName()
+			for _, lp := range m.GetLabel() {
+				key += ":" + lp.GetName() + "=" + lp.GetValue()
+			}
+			if m.GetCounter() != nil {
+				vals[key] = m.GetCounter().GetValue()
+			} else if m.GetGauge() != nil {
+				vals[key] = m.GetGauge().GetValue()
+			}
+		}
+	}
+
+	if vals["shared_events_total:bucket=orders:group=g1"] != 3 {
+		t.Fatalf("missing g1 metric: %v", vals)
+	}
+	if vals["shared_events_total:bucket=users:group=g2"] != 5 {
+		t.Fatalf("missing g2 metric: %v", vals)
+	}
+	if vals["prelabeled_gauge:bucket=custom-bucket:group=g1"] != 7 {
+		t.Fatalf("expected existing bucket label preserved and group added: %v", vals)
+	}
+}

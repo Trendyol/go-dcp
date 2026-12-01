@@ -1,10 +1,8 @@
 package api
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net"
 	"sync"
 	"time"
 
@@ -17,13 +15,9 @@ import (
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/servicediscovery"
 	"github.com/Trendyol/go-dcp/stream"
-	"github.com/ansrivas/fiberprometheus/v2"
 	"github.com/asaskevich/EventBus"
 	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/fiber/v2/middleware/pprof"
-	"github.com/gofiber/fiber/v2/middleware/recover"
 	"github.com/prometheus/client_golang/prometheus"
-	promcollectors "github.com/prometheus/client_golang/prometheus/collectors"
 )
 
 const (
@@ -45,61 +39,85 @@ type api struct {
 	stream           stream.Stream
 	serviceDiscovery servicediscovery.ServiceDiscovery
 	app              *fiber.App
+	server           *sharedServer
 	config           *dcp.Dcp
+	registry         *prometheus.Registry
+	gatherer         prometheus.Gatherer
 	registerer       *metric.Registerer
 	membershipInfo   *membership.Model
 	bus              EventBus.Bus
-	listener         net.Listener
+	doneCh           chan struct{}
+	metricLabels     prometheus.Labels
+	labelFingerprint string
+	instanceID       string
+	metricPath       string
 	membershipInfoMu sync.Mutex
 	lifecycleMu      sync.Mutex
 	shutdownCalled   bool
 }
 
 func (s *api) Listen() {
-	logger.Log.Info("api starting", "port", s.config.API.Port)
-
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.config.API.Port))
-	if err != nil {
-		logger.Log.Error("api cannot start", "port", s.config.API.Port, "error", err)
-		return
-	}
-
 	s.lifecycleMu.Lock()
 	if s.shutdownCalled {
 		s.lifecycleMu.Unlock()
-		_ = ln.Close()
 		logger.Log.Info("api stopped before listen")
 		return
 	}
-	s.listener = ln
 	s.lifecycleMu.Unlock()
 
-	err = s.app.Listener(ln)
-	if err != nil {
-		logger.Log.Error("api cannot start", "port", s.config.API.Port, "error", err)
-	} else {
-		logger.Log.Info("api stopped")
+	if !s.server.ensureListening(s) {
+		return
+	}
+
+	select {
+	case <-s.doneCh:
+	case <-s.server.serveDoneCh:
 	}
 }
 
 func (s *api) Shutdown() {
 	s.lifecycleMu.Lock()
+	if s.shutdownCalled {
+		s.lifecycleMu.Unlock()
+		return
+	}
 	s.shutdownCalled = true
-	ln := s.listener
-	s.listener = nil
+	close(s.doneCh)
 	s.lifecycleMu.Unlock()
 
-	if ln != nil {
-		_ = ln.Close()
-	}
-
-	if err := s.app.ShutdownWithTimeout(defaultAPIShutdownTimeout); err != nil && !errors.Is(err, net.ErrClosed) {
-		logger.Log.Error("error while api shutdown", "error", err)
+	if s.server != nil {
+		s.server.detach(s)
 	}
 }
 
 func (s *api) UnregisterMetricCollectors() {
 	s.registerer.UnregisterAll()
+}
+
+func (s *api) isDebug() bool {
+	return s.config != nil && s.config.Debug
+}
+
+func (s *api) healthCheckEnabled() bool {
+	return s.config == nil || !s.config.HealthCheck.Disabled
+}
+
+func (s *api) isDynamicMembership() bool {
+	return s.config != nil && s.config.Dcp.Group.Membership.Type == membership.DynamicMembershipType
+}
+
+func (s *api) groupName() string {
+	if s.config == nil {
+		return ""
+	}
+	return s.config.Dcp.Group.Name
+}
+
+func (s *api) bucketName() string {
+	if s.config == nil {
+		return ""
+	}
+	return s.config.BucketName
 }
 
 type streamStatusProvider interface {
@@ -128,16 +146,18 @@ func (s *api) activeStreamStatus() (bool, int32, int32) {
 	return true, active, expected
 }
 
-func (s *api) status(c *fiber.Ctx) error {
+var errPingFailed = errors.New("ping failed")
+
+func (s *api) checkHealth() error {
 	if _, err := s.client.Ping(); err != nil {
-		logger.Log.Warn("status health check failed", "error", err)
-		return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
+		logger.Log.Warn("status health check failed", "instance", s.instanceID, "error", err)
+		return errPingFailed
 	}
 
 	// In finite mode, vBucket streams naturally finish one by one as they reach
 	// their endSeqNo, so activeStreams < expected is normal progress, not unhealthy.
 	if s.config != nil && s.config.IsDcpModeFinite() {
-		return c.SendString("OK")
+		return nil
 	}
 
 	if open, activeStreams, expected := s.activeStreamStatus(); open && activeStreams < expected {
@@ -145,6 +165,18 @@ func (s *api) status(c *fiber.Ctx) error {
 			fiber.StatusServiceUnavailable,
 			fmt.Sprintf("only %d/%d dcp streams are active", activeStreams, expected),
 		)
+	}
+
+	return nil
+}
+
+func (s *api) status(c *fiber.Ctx) error {
+	if err := s.checkHealth(); err != nil {
+		var fiberErr *fiber.Error
+		if errors.As(err, &fiberErr) {
+			return fiberErr
+		}
+		return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
 	}
 
 	return c.SendString("OK")
@@ -166,17 +198,15 @@ func (s *api) rebalance(c *fiber.Ctx) error {
 	return c.SendString("OK")
 }
 
-func (s *api) info(c *fiber.Ctx) error {
-	var req models.SetInfoRequest
-	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
-	}
-
+func validateSetInfoRequest(req models.SetInfoRequest) error {
 	if req.TotalMembers < 1 || req.TotalMembers > dcp.MaxTotalMembers ||
 		req.MemberNumber < 1 || req.MemberNumber > req.TotalMembers {
-		return c.Status(fiber.StatusBadRequest).SendString("invalid memberNumber or totalMembers")
+		return errors.New("invalid memberNumber or totalMembers")
 	}
+	return nil
+}
 
+func (s *api) applyMembershipInfo(req models.SetInfoRequest) {
 	newInfo := &membership.Model{
 		MemberNumber: req.MemberNumber,
 		TotalMembers: req.TotalMembers,
@@ -192,6 +222,19 @@ func (s *api) info(c *fiber.Ctx) error {
 
 		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
 	}
+}
+
+func (s *api) info(c *fiber.Ctx) error {
+	var req models.SetInfoRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
+	}
+
+	if err := validateSetInfoRequest(req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString(err.Error())
+	}
+
+	s.applyMembershipInfo(req)
 
 	return c.SendString("OK")
 }
@@ -211,62 +254,26 @@ func NewAPI(config *dcp.Dcp,
 	collectors []prometheus.Collector,
 	bus EventBus.Bus,
 ) API {
-	app := fiber.New(fiber.Config{
-		DisableStartupMessage: true,
-		ReadTimeout:           defaultAPIReadTimeout,
-		WriteTimeout:          defaultAPIWriteTimeout,
-		IdleTimeout:           defaultAPIIdleTimeout,
-		BodyLimit:             defaultAPIBodyLimit,
-	})
-	app.Use(recover.New())
-
 	registry := prometheus.NewRegistry()
-	_ = registry.Register(promcollectors.NewGoCollector())
-	_ = registry.Register(promcollectors.NewProcessCollector(promcollectors.ProcessCollectorOpts{}))
 
-	api := &api{
-		app:              app,
+	inst := &api{
 		config:           config,
 		client:           client,
 		stream:           stream,
 		serviceDiscovery: serviceDiscovery,
+		registry:         registry,
 		registerer:       metric.WrapWithRegisterer(registry),
 		bus:              bus,
+		doneCh:           make(chan struct{}),
 	}
 
-	if err := api.registerer.RegisterAll(collectors); err != nil {
+	if err := inst.registerer.RegisterAll(collectors); err != nil {
 		logger.Log.Error("some metric collectors cannot be registered", "error", err)
 	}
 
-	app.Use(newMetricMiddleware(app, config, registry))
+	srv := acquireServerForInstance(inst, config)
+	inst.server = srv
+	inst.app = srv.app
 
-	if config.Debug {
-		app.Use(pprof.New())
-		app.Get("/states/offset", api.offset)
-		app.Get("/states/followers", api.followers)
-	}
-
-	if !config.HealthCheck.Disabled {
-		app.Get("/status", api.status)
-	}
-
-	app.Get("/rebalance", api.rebalance)
-	if config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
-		app.Put("/membership/info", api.info)
-	}
-
-	return api
-}
-
-func newMetricMiddleware(app *fiber.App, config *dcp.Dcp, registry prometheus.Registerer) func(ctx *fiber.Ctx) error {
-	metricPath := config.Metric.Path
-	if metricPath == "" {
-		metricPath = "/metrics"
-	}
-	fiberPrometheus := fiberprometheus.NewWithRegistry(registry, config.Dcp.Group.Name, "http", "", nil)
-	fiberPrometheus.RegisterAt(app, metricPath)
-
-	logger.Log.Info("metric middleware registered", "path", metricPath)
-
-	return fiberPrometheus.Middleware
+	return inst
 }

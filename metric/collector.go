@@ -331,63 +331,76 @@ func (s *metricCollector) Collect(ch chan<- prometheus.Metric) {
 	s.collectCheckpointAndCollections(ch)
 }
 
-func newMetricDesc(subsystem, name, help string, labels ...string) *prometheus.Desc {
+func newMetricDesc(subsystem, name, help string, constLabels prometheus.Labels, labels ...string) *prometheus.Desc {
 	if labels == nil {
 		labels = []string{}
 	}
-	return prometheus.NewDesc(prometheus.BuildFQName(helpers.Name, subsystem, name), help, labels, nil)
+	return prometheus.NewDesc(prometheus.BuildFQName(helpers.Name, subsystem, name), help, labels, constLabels)
 }
 
 func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDiscovery stream.VBucketDiscovery) *metricCollector {
+	return NewMetricCollectorWithLabels(client, stream, vBucketDiscovery, nil)
+}
+
+func NewMetricCollectorWithLabels(
+	client couchbase.Client,
+	stream stream.Stream,
+	vBucketDiscovery stream.VBucketDiscovery,
+	constLabels prometheus.Labels,
+) *metricCollector {
+	desc := func(subsystem, name, help string, labels ...string) *prometheus.Desc {
+		return newMetricDesc(subsystem, name, help, constLabels, labels...)
+	}
+
 	return &metricCollector{
 		stream:               stream,
 		client:               client,
 		vBucketDiscovery:     vBucketDiscovery,
-		mutation:             newMetricDesc("mutation", "total", "Mutation count", "vbId"),
-		deletion:             newMetricDesc("deletion", "total", "Deletion count", "vbId"),
-		expiration:           newMetricDesc("expiration", "total", "Expiration count", "vbId"),
-		agentQueueCurrent:    newMetricDesc("agent_queue", "current", "Client queue current", "address", "is_dcp"),
-		agentQueueMax:        newMetricDesc("agent_queue", "max", "Client queue max", "address", "is_dcp"),
-		streamRollback:       newMetricDesc("stream_rollback", "total", "Total DCP stream rollbacks encountered while opening streams"),
-		currentSeqNo:         newMetricDesc("seq_no", "current", "Current seq no", "vbId"),
-		startSeqNo:           newMetricDesc("start_seq_no", "current", "Start seq no", "vbId"),
-		endSeqNo:             newMetricDesc("end_seq_no", "current", "End seq no", "vbId"),
-		persistSeqNo:         newMetricDesc("persist_seq_no", "current", "Persist seq no", "vbId"),
-		lag:                  newMetricDesc("lag", "current", "Lag", "vbId"),
-		totalLag:             newMetricDesc("total_lag", "current", "Total Lag"),
-		processLatency:       newMetricDesc("process_latency_ms", "current", "Latest process latency ms"),
-		dcpLatency:           newMetricDesc("dcp_latency_ms", "current", "Latest consumed dcp message latency ms"),
-		rebalance:            newMetricDesc("rebalance", "current", "Rebalance count"),
-		rebalancing:          newMetricDesc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
-		rebalanceDuration:    newMetricDesc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),
-		unackedEvent:         newMetricDesc("unacked_event", "current", "Current number of delivered events awaiting consumer Ack"),
-		streamEnd:            newMetricDesc("stream_end", "total", "Total organic DCP stream end events by reason", "reason"),
-		osoSnapshot:          newMetricDesc("oso_snapshot", "total", "Total completed OSO backfill snapshots"),
-		activeStream:         newMetricDesc("active_stream", "current", "Active stream"),
-		totalMembers:         newMetricDesc("total_members", "current", "Total members"),
-		memberNumber:         newMetricDesc("member_number", "current", "Member number"),
-		membershipType:       newMetricDesc("membership_type", "current", "Membership type", "type"),
-		vBucketCount:         newMetricDesc("vbucket_count", "current", "Total bucket vBucket count"),
-		assignedVBucketCount: newMetricDesc("assigned_vbucket_count", "current", "Number of vBuckets assigned to this member"),
-		vBucketRangeStart:    newMetricDesc("vbucket_range_start", "current", "VBucket range start"),
-		vBucketRangeEnd:      newMetricDesc("vbucket_range_end", "current", "VBucket range end"),
-		membershipDeadPruned: newMetricDesc(
+		mutation:             desc("mutation", "total", "Mutation count", "vbId"),
+		deletion:             desc("deletion", "total", "Deletion count", "vbId"),
+		expiration:           desc("expiration", "total", "Expiration count", "vbId"),
+		agentQueueCurrent:    desc("agent_queue", "current", "Client queue current", "address", "is_dcp"),
+		agentQueueMax:        desc("agent_queue", "max", "Client queue max", "address", "is_dcp"),
+		streamRollback:       desc("stream_rollback", "total", "Total DCP stream rollbacks encountered while opening streams"),
+		currentSeqNo:         desc("seq_no", "current", "Current seq no", "vbId"),
+		startSeqNo:           desc("start_seq_no", "current", "Start seq no", "vbId"),
+		endSeqNo:             desc("end_seq_no", "current", "End seq no", "vbId"),
+		persistSeqNo:         desc("persist_seq_no", "current", "Persist seq no", "vbId"),
+		lag:                  desc("lag", "current", "Lag", "vbId"),
+		totalLag:             desc("total_lag", "current", "Total Lag"),
+		processLatency:       desc("process_latency_ms", "current", "Latest process latency ms"),
+		dcpLatency:           desc("dcp_latency_ms", "current", "Latest consumed dcp message latency ms"),
+		rebalance:            desc("rebalance", "current", "Rebalance count"),
+		rebalancing:          desc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
+		rebalanceDuration:    desc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),
+		unackedEvent:         desc("unacked_event", "current", "Current number of delivered events awaiting consumer Ack"),
+		streamEnd:            desc("stream_end", "total", "Total organic DCP stream end events by reason", "reason"),
+		osoSnapshot:          desc("oso_snapshot", "total", "Total completed OSO backfill snapshots"),
+		activeStream:         desc("active_stream", "current", "Active stream"),
+		totalMembers:         desc("total_members", "current", "Total members"),
+		memberNumber:         desc("member_number", "current", "Member number"),
+		membershipType:       desc("membership_type", "current", "Membership type", "type"),
+		vBucketCount:         desc("vbucket_count", "current", "Total bucket vBucket count"),
+		assignedVBucketCount: desc("assigned_vbucket_count", "current", "Number of vBuckets assigned to this member"),
+		vBucketRangeStart:    desc("vbucket_range_start", "current", "VBucket range start"),
+		vBucketRangeEnd:      desc("vbucket_range_end", "current", "VBucket range end"),
+		membershipDeadPruned: desc(
 			"membership_dead_pruned", "total", "Total dead member entries pruned from Couchbase membership",
 		),
-		membershipSelfReregister: newMetricDesc(
+		membershipSelfReregister: desc(
 			"membership_self_reregister", "total", "Total times this member re-registered itself in Couchbase membership",
 		),
-		membershipError: newMetricDesc(
+		membershipError: desc(
 			"membership_error", "total", "Total Couchbase membership operation errors by operation", "op",
 		),
-		offsetWrite:              newMetricDesc("offset_write", "current", "Latest checkpoint offset write count"),
-		offsetWriteLatency:       newMetricDesc("offset_write_latency_ms", "current", "Latest checkpoint offset write latency ms"),
-		checkpointSave:           newMetricDesc("checkpoint_save", "total", "Total checkpoint save attempts by status", "status"),
-		checkpointCorruptedReset: newMetricDesc("checkpoint_corrupted_reset", "total", "Total corrupted checkpoint resets to seqNo 0"),
-		collectionEvent: newMetricDesc(
+		offsetWrite:              desc("offset_write", "current", "Latest checkpoint offset write count"),
+		offsetWriteLatency:       desc("offset_write_latency_ms", "current", "Latest checkpoint offset write latency ms"),
+		checkpointSave:           desc("checkpoint_save", "total", "Total checkpoint save attempts by status", "status"),
+		checkpointCorruptedReset: desc("checkpoint_corrupted_reset", "total", "Total corrupted checkpoint resets to seqNo 0"),
+		collectionEvent: desc(
 			"collection_event", "total", "Cluster-deduplicated Couchbase scope and collection lifecycle events", "type",
 		),
-		collectionManifestUID: newMetricDesc("collection_manifest_uid", "current", "Latest observed Couchbase collection manifest UID"),
-		activeCollectionCount: newMetricDesc("active_collection_count", "current", "Number of active subscribed collections"),
+		collectionManifestUID: desc("collection_manifest_uid", "current", "Latest observed Couchbase collection manifest UID"),
+		activeCollectionCount: desc("active_collection_count", "current", "Number of active subscribed collections"),
 	}
 }

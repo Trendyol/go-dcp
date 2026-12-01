@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -862,5 +863,30 @@ func TestDcp_MultipleInstancesShareMetricsPort(t *testing.T) {
 	case <-done2:
 	case <-time.After(3 * time.Second):
 		t.Fatal("d2 did not exit after Close")
+	}
+}
+
+func TestNewDcpWithSlogAndTypedDcpWithSlog(t *testing.T) {
+	t.Cleanup(func() {
+		logger.InitDefaultLogger(logger.INFO)
+	})
+
+	var buf bytes.Buffer
+	sl := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	if _, err := NewDcpWithSlog(12345, func(*models.ListenerContext) {}, sl); err == nil {
+		t.Fatal("expected invalid config error")
+	}
+	if !logger.IsCustom() {
+		t.Fatal("expected slog logger to be installed as custom logger")
+	}
+
+	logger.Log.Debug("slog-bridge-check", "source", "test")
+	if !strings.Contains(buf.String(), "slog-bridge-check") {
+		t.Fatalf("expected slog output, got %q", buf.String())
+	}
+
+	if _, err := NewTypedDcpWithSlog(&config.Dcp{}, nil, sl); err == nil {
+		t.Fatal("expected nil consumer error")
 	}
 }

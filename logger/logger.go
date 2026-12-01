@@ -1,9 +1,11 @@
 package logger
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ const (
 
 type Logger struct {
 	z      zerolog.Logger
+	s      *slog.Logger
 	mu     sync.RWMutex
 	custom bool
 }
@@ -34,35 +37,55 @@ func newZerolog(w io.Writer, level zerolog.Level) zerolog.Logger {
 	return zerolog.New(w).Level(level).With().Timestamp().Logger()
 }
 
-func (l *Logger) getZerolog() zerolog.Logger {
+func (l *Logger) getBackend() (zerolog.Logger, *slog.Logger) {
 	l.mu.RLock()
-	z := l.z
+	z, s := l.z, l.s
 	l.mu.RUnlock()
-	return z
+	return z, s
 }
 
 func (l *Logger) Trace(msg string, args ...any) {
-	z := l.getZerolog()
+	z, s := l.getBackend()
+	if s != nil {
+		writeSlog(s, LevelTrace, msg, args)
+		return
+	}
 	l.write(z.Trace(), msg, args)
 }
 
 func (l *Logger) Debug(msg string, args ...any) {
-	z := l.getZerolog()
+	z, s := l.getBackend()
+	if s != nil {
+		writeSlog(s, slog.LevelDebug, msg, args)
+		return
+	}
 	l.write(z.Debug(), msg, args)
 }
 
 func (l *Logger) Info(msg string, args ...any) {
-	z := l.getZerolog()
+	z, s := l.getBackend()
+	if s != nil {
+		writeSlog(s, slog.LevelInfo, msg, args)
+		return
+	}
 	l.write(z.Info(), msg, args)
 }
 
 func (l *Logger) Warn(msg string, args ...any) {
-	z := l.getZerolog()
+	z, s := l.getBackend()
+	if s != nil {
+		writeSlog(s, slog.LevelWarn, msg, args)
+		return
+	}
 	l.write(z.Warn(), msg, args)
 }
 
 func (l *Logger) Error(msg string, args ...any) {
-	z := l.getZerolog()
+	z, s := l.getBackend()
+	if s != nil {
+		writeSlog(s, slog.LevelError, msg, args)
+		return
+	}
 	l.write(z.Error(), msg, args)
 }
 
@@ -85,20 +108,25 @@ var (
 	gocbcoreLoggerInst = &goCbCoreLogger{}
 )
 
-func syncGoCbCoreLogger(level zerolog.Level) {
-	effective := level
-	if global := zerolog.GlobalLevel(); global > effective {
-		effective = global
-	}
-	gocbcoreLoggerInst.setMaxLevel(zeroToCore(effective))
+func syncGoCbCoreLoggerLevel(level gocbcore.LogLevel) {
+	gocbcoreLoggerInst.setMaxLevel(level)
 	gocbcoreLoggerOnce.Do(func() {
 		gocbcore.SetLogger(gocbcoreLoggerInst)
 	})
 }
 
+func syncGoCbCoreLogger(level zerolog.Level) {
+	effective := level
+	if global := zerolog.GlobalLevel(); global > effective {
+		effective = global
+	}
+	syncGoCbCoreLoggerLevel(zeroToCore(effective))
+}
+
 func Set(l zerolog.Logger) {
 	Log.mu.Lock()
 	Log.z = l
+	Log.s = nil
 	Log.custom = true
 	Log.mu.Unlock()
 	syncGoCbCoreLogger(l.GetLevel())
@@ -113,6 +141,7 @@ func InitDefaultLogger(logLevel string) {
 
 	Log.mu.Lock()
 	Log.z = newZerolog(os.Stdout, level)
+	Log.s = nil
 	Log.custom = false
 	Log.mu.Unlock()
 	syncGoCbCoreLogger(level)
@@ -237,12 +266,22 @@ func (l *goCbCoreLogger) Log(level gocbcore.LogLevel, _ int, format string, v ..
 		return nil
 	}
 
+	z, s := Log.getBackend()
+	if s != nil {
+		sLevel := coreToSlogLevel(level)
+		ctx := context.Background()
+		if !s.Enabled(ctx, sLevel) {
+			return nil
+		}
+		s.Log(ctx, sLevel, fmt.Sprintf(format, v...), "component", "gocbcore")
+		return nil
+	}
+
 	zLevel, ok := coreToZero[level]
 	if !ok {
 		zLevel = zerolog.TraceLevel
 	}
 
-	z := Log.getZerolog()
 	event := z.WithLevel(zLevel)
 	if !event.Enabled() {
 		return nil

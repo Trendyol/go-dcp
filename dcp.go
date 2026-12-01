@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"reflect"
@@ -712,6 +713,19 @@ func newDcpConfig(path string) (config.Dcp, error) {
 func NewDcpWithLogger(cfg any, listener models.Listener, log zerolog.Logger) (Dcp, error) {
 	logger.Set(log)
 	return NewDcp(cfg, listener)
+}
+
+// NewDcpWithSlog creates a new Dcp client configured to log through the standard library *slog.Logger.
+func NewDcpWithSlog(cfg any, listener models.Listener, log *slog.Logger) (Dcp, error) {
+	logger.SetSlog(log)
+	return NewDcp(cfg, listener)
+}
+
+// NewTypedDcpWithSlog creates a new zero-allocation TypedConsumer Dcp client configured to log
+// through the standard library *slog.Logger.
+func NewTypedDcpWithSlog(cfg any, consumer models.TypedConsumer, log *slog.Logger) (Dcp, error) {
+	logger.SetSlog(log)
+	return NewTypedDcp(cfg, consumer)
 }
 
 func sanitizeHostURL(host string) string {

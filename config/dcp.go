@@ -49,6 +49,8 @@ const (
 	DcpPriorityLow                                  = "low"
 	DcpPriorityMedium                               = "medium"
 	DcpPriorityHigh                                 = "high"
+	VBucketAssignmentRange                          = "range"
+	VBucketAssignmentConsistent                     = "consistent"
 )
 
 type DcpMode string
@@ -59,11 +61,12 @@ const (
 )
 
 type DCPGroupMembership struct {
-	Config         map[string]string `yaml:"config"`
-	Type           string            `yaml:"type"`
-	MemberNumber   int               `yaml:"memberNumber"`
-	TotalMembers   int               `yaml:"totalMembers"`
-	RebalanceDelay time.Duration     `yaml:"rebalanceDelay"`
+	Config             map[string]string `yaml:"config"`
+	Type               string            `yaml:"type"`
+	AssignmentStrategy string            `yaml:"assignmentStrategy"`
+	MemberNumber       int               `yaml:"memberNumber"`
+	TotalMembers       int               `yaml:"totalMembers"`
+	RebalanceDelay     time.Duration     `yaml:"rebalanceDelay"`
 }
 
 type DCPGroup struct {
@@ -250,6 +253,9 @@ func (c *Dcp) Validate() error {
 	if err := c.validateRPCTLS(); err != nil {
 		return err
 	}
+	if err := c.validateMembershipAssignment(); err != nil {
+		return err
+	}
 	if err := c.validatePrefetch(); err != nil {
 		return err
 	}
@@ -277,6 +283,20 @@ func (c *Dcp) validateRPCTLS() error {
 		return errors.New("leaderElection.rpc.tls.certPath and leaderElection.rpc.tls.keyPath are required when tls is enabled")
 	}
 	return nil
+}
+
+func (c *Dcp) validateMembershipAssignment() error {
+	switch strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) {
+	case "", VBucketAssignmentRange, VBucketAssignmentConsistent:
+		return nil
+	default:
+		return fmt.Errorf(
+			"invalid dcp.group.membership.assignmentStrategy %q: must be %q or %q",
+			c.Dcp.Group.Membership.AssignmentStrategy,
+			VBucketAssignmentRange,
+			VBucketAssignmentConsistent,
+		)
+	}
 }
 
 func (c *Dcp) validatePrefetch() error {

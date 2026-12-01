@@ -445,8 +445,21 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 	return offsets, dirtyOffsets, anyDirtyOffset
 }
 
+func (s *checkpoint) setVBuckets(vbIDs []uint16) {
+	s.loadLock.Lock()
+	copied := make([]uint16, len(vbIDs))
+	copy(copied, vbIDs)
+	s.vbIds = copied
+	s.loadLock.Unlock()
+}
+
 func (s *checkpoint) Clear() {
-	if err := s.metadata.Clear(s.vbIds); err != nil {
+	s.loadLock.Lock()
+	vbIDs := make([]uint16, len(s.vbIds))
+	copy(vbIDs, s.vbIds)
+	s.loadLock.Unlock()
+
+	if err := s.metadata.Clear(vbIDs); err != nil {
 		logger.Log.Error("error while clearing checkpoint", "error", err)
 		return
 	}

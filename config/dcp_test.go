@@ -856,3 +856,21 @@ func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_AssignmentStrategyValidation(t *testing.T) {
+	for _, strategy := range []string{"", VBucketAssignmentRange, VBucketAssignmentConsistent} {
+		cfg := &Dcp{}
+		cfg.ApplyDefaults()
+		cfg.Dcp.Group.Membership.AssignmentStrategy = strategy
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid assignmentStrategy %q, got error: %v", strategy, err)
+		}
+	}
+
+	bad := &Dcp{}
+	bad.ApplyDefaults()
+	bad.Dcp.Group.Membership.AssignmentStrategy = "random"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected validation error for invalid assignmentStrategy")
+	}
+}

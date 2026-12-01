@@ -3,6 +3,7 @@ package stream
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -24,8 +25,34 @@ type vBucketDiscovery struct {
 	membership             membership.Membership
 	vBucketDiscoveryMetric *VBucketDiscoveryMetric
 	lastAppliedInfo        *membership.Model
+	assignmentStrategy     string
 	vBucketNumber          int
 	mu                     sync.RWMutex
+}
+
+// jumpConsistentHash assigns a deterministic bucket in [0, numBuckets) using
+// Lamping & Veach's jump consistent hash. Scaling N -> N+1 moves only ~1/(N+1)
+// of keys and never moves keys between existing buckets 0..N-1.
+func jumpConsistentHash(key uint64, numBuckets int) int {
+	var b int64 = -1
+	var j int64
+	for j < int64(numBuckets) {
+		b = j
+		key = key*2862933555777941757 + 1
+		j = int64(float64(b+1) * (float64(int64(1)<<31) / float64((key>>33)+1)))
+	}
+	return int(b)
+}
+
+func assignVBucketsConsistent(vBucketNumber, memberNumber, totalMembers int) []uint16 {
+	targetBucket := memberNumber - 1
+	assigned := make([]uint16, 0, vBucketNumber/totalMembers+1)
+	for vb := range vBucketNumber {
+		if jumpConsistentHash(uint64(vb), totalMembers) == targetBucket {
+			assigned = append(assigned, uint16(vb))
+		}
+	}
+	return assigned
 }
 
 type VBucketDiscoveryMetric struct {
@@ -55,6 +82,8 @@ func (s *vBucketDiscovery) Get() []uint16 {
 		} else {
 			readyToStreamVBuckets = []uint16{}
 		}
+	} else if s.assignmentStrategy == config.VBucketAssignmentConsistent {
+		readyToStreamVBuckets = assignVBucketsConsistent(s.vBucketNumber, receivedInfo.MemberNumber, receivedInfo.TotalMembers)
 	} else {
 		vBuckets := make([]uint16, s.vBucketNumber)
 		for i := range s.vBucketNumber {
@@ -132,37 +161,43 @@ func (s *vBucketDiscovery) GetMembershipMetric() *couchbase.MembershipMetric {
 }
 
 func NewVBucketDiscovery(client couchbase.Client,
-	config *config.Dcp,
+	cfg *config.Dcp,
 	vBucketNumber int,
 	bus EventBus.Bus,
 ) VBucketDiscovery {
 	var ms membership.Membership
 
-	switch config.Dcp.Group.Membership.Type {
+	switch cfg.Dcp.Group.Membership.Type {
 	case membership.StaticMembershipType:
-		ms = membership.NewStaticMembership(config)
+		ms = membership.NewStaticMembership(cfg)
 	case membership.CouchbaseMembershipType:
-		ms = couchbase.NewCBMembership(config, client, bus)
+		ms = couchbase.NewCBMembership(cfg, client, bus)
 	case membership.KubernetesStatefulSetMembershipType:
-		ms = kubernetes.NewStatefulSetMembership(config)
+		ms = kubernetes.NewStatefulSetMembership(cfg)
 	case membership.KubernetesHaMembershipType:
-		ms = kubernetes.NewHaMembership(config, bus)
+		ms = kubernetes.NewHaMembership(cfg, bus)
 	case membership.DynamicMembershipType:
 		ms = membership.NewDynamicMembership(bus)
 	default:
 		err := errors.New("unknown membership")
-		logger.Log.Error("error while try to use membership", "type", config.Dcp.Group.Membership.Type, "error", err)
+		logger.Log.Error("error while try to use membership", "type", cfg.Dcp.Group.Membership.Type, "error", err)
 		panic(err)
 	}
 
-	logger.Log.Debug("vbucket discovery opened", "membershipType", config.Dcp.Group.Membership.Type)
+	logger.Log.Debug("vbucket discovery opened", "membershipType", cfg.Dcp.Group.Membership.Type)
+
+	strategy := strings.TrimSpace(cfg.Dcp.Group.Membership.AssignmentStrategy)
+	if strategy == "" {
+		strategy = config.VBucketAssignmentRange
+	}
 
 	return &vBucketDiscovery{
-		vBucketNumber: vBucketNumber,
-		membership:    ms,
+		vBucketNumber:      vBucketNumber,
+		membership:         ms,
+		assignmentStrategy: strategy,
 		vBucketDiscoveryMetric: &VBucketDiscoveryMetric{
 			VBucketCount: vBucketNumber,
-			Type:         config.Dcp.Group.Membership.Type,
+			Type:         cfg.Dcp.Group.Membership.Type,
 		},
 	}
 }

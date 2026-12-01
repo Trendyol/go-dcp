@@ -1900,3 +1900,231 @@ func TestStream_LegacyBranchResyncSerializesCloseStream(t *testing.T) {
 		t.Fatalf("activeStreams = %d, want %d", got, numVBs)
 	}
 }
+
+type inMemoryCheckpointMetadata struct {
+	mu        sync.Mutex
+	docs      map[uint16]*models.CheckpointDocument
+	saveCalls atomic.Int32
+}
+
+func (m *inMemoryCheckpointMetadata) Save(
+	state map[uint16]*models.CheckpointDocument, dirty map[uint16]bool, _ string,
+) error {
+	m.saveCalls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.docs == nil {
+		m.docs = make(map[uint16]*models.CheckpointDocument)
+	}
+	for vbID, doc := range state {
+		if dirty[vbID] {
+			m.docs[vbID] = doc
+		}
+	}
+	return nil
+}
+
+func (m *inMemoryCheckpointMetadata) Load(
+	vbIDs []uint16, bucketUUID string,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(max(len(vbIDs), 1)))
+	exist := len(m.docs) > 0
+	for _, vbID := range vbIDs {
+		if doc, ok := m.docs[vbID]; ok {
+			res.Store(vbID, doc)
+		} else {
+			res.Store(vbID, models.NewEmptyCheckpointDocument(bucketUUID))
+		}
+	}
+	return res, exist, nil
+}
+
+func (m *inMemoryCheckpointMetadata) Clear(vbIDs []uint16) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, vbID := range vbIDs {
+		delete(m.docs, vbID)
+	}
+	return nil
+}
+
+func TestStream_IncrementalRebalance_DiffOpenCloseAndConsistent(t *testing.T) {
+	for _, strategy := range []string{config.VBucketAssignmentRange, config.VBucketAssignmentConsistent} {
+		t.Run(strategy, func(t *testing.T) {
+			const numVBs = 8
+			bus := EventBus.New()
+			cfg := &config.Dcp{
+				Dcp: config.ExternalDcp{
+					Group: config.DCPGroup{
+						Membership: config.DCPGroupMembership{
+							Type:               membership.DynamicMembershipType,
+							AssignmentStrategy: strategy,
+						},
+					},
+				},
+				Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, Interval: time.Hour},
+				RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			}
+			cfg.ApplyDefaults()
+
+			vbd := NewVBucketDiscovery(nil, cfg, numVBs, bus)
+			defer vbd.Close()
+
+			bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+			bus.WaitAsync()
+
+			var (
+				mu          sync.Mutex
+				openCounts  = make(map[uint16]int)
+				closeCounts = make(map[uint16]int)
+				obsByVB     = make(map[uint16]couchbase.Observer)
+			)
+
+			seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+			for vb := range uint16(numVBs) {
+				seqNos.Store(vb, 10)
+			}
+			baseClient := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+			wrapClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+			wrapClient.onOpen = func(_ context.Context, vbID uint16, _ *models.Offset, obs couchbase.Observer) error {
+				mu.Lock()
+				openCounts[vbID]++
+				obsByVB[vbID] = obs
+				mu.Unlock()
+				return nil
+			}
+			wrapClient.onClose = func(_ context.Context, vbID uint16) error {
+				mu.Lock()
+				closeCounts[vbID]++
+				obs := obsByVB[vbID]
+				mu.Unlock()
+				if obs != nil {
+					go obs.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+				}
+				return nil
+			}
+
+			meta := &inMemoryCheckpointMetadata{}
+
+			st := NewStream(
+				wrapClient,
+				meta,
+				cfg,
+				couchbase.SrvVer720,
+				&couchbase.BucketInfo{},
+				vbd,
+				&recordingConsumer{ack: true},
+				map[uint32]string{},
+				make(chan struct{}),
+				&models.EmptyEventHandler{},
+				tracing.NewTracerComponent(),
+			).(*stream)
+
+			st.Open()
+			defer st.Close(true)
+
+			initialVBs := st.currentAssignedVBIDsLocked()
+			initialObservers := make(map[uint16]couchbase.Observer, len(initialVBs))
+			for _, vb := range initialVBs {
+				obs, ok := st.observers.Load(vb)
+				if !ok {
+					t.Fatalf("missing initial observer for vb %d", vb)
+				}
+				initialObservers[vb] = obs
+				st.setOffset(vb, &models.Offset{
+					SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 10},
+					VbUUID:         42,
+					SeqNo:          10,
+				}, true)
+			}
+
+			// Scale up 2 -> 4: member 1 shrinks its assigned set; kept vBuckets must stay open untouched.
+			bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 4})
+			bus.WaitAsync()
+			st.Rebalance()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if m, _ := st.GetMetric(); m.Rebalance >= 1 && !m.Rebalancing {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			afterShrink := st.currentAssignedVBIDsLocked()
+			kept, removed, added := diffVBuckets(initialVBs, afterShrink)
+			if len(kept) == 0 || len(removed) == 0 || len(added) != 0 {
+				t.Fatalf("unexpected diff on 2->4 (%s): kept=%v removed=%v added=%v", strategy, kept, removed, added)
+			}
+
+			mu.Lock()
+			for _, vb := range kept {
+				if openCounts[vb] != 1 || closeCounts[vb] != 0 {
+					t.Fatalf("kept vb %d was disrupted: opens=%d closes=%d", vb, openCounts[vb], closeCounts[vb])
+				}
+				obsAfter, ok := st.observers.Load(vb)
+				if !ok || obsAfter != initialObservers[vb] {
+					t.Fatalf("kept vb %d observer was replaced during incremental rebalance", vb)
+				}
+			}
+			for _, vb := range removed {
+				if closeCounts[vb] != 1 {
+					t.Fatalf("removed vb %d closeCount=%d want=1", vb, closeCounts[vb])
+				}
+				if _, ok := st.observers.Load(vb); ok {
+					t.Fatalf("removed vb %d still present in observers", vb)
+				}
+			}
+			mu.Unlock()
+
+			// Verify removed vBuckets had their dirty offset checkpoint-saved before eviction.
+			if cm := st.GetCheckpointMetric(); cm.SaveSuccess < 1 {
+				t.Fatalf("expected checkpoint save before releasing removed vBuckets, metric=%+v", cm)
+			}
+			if open, active, expected := st.ActiveStreamStatus(); !open || int(active) != len(afterShrink) || int(expected) != len(afterShrink) {
+				t.Fatalf("ActiveStreamStatus mismatch after shrink: open=%v active=%d expected=%d want=%d", open, active, expected, len(afterShrink))
+			}
+
+			// Late offset update for a removed vBucket must be safely ignored.
+			st.setOffset(removed[0], &models.Offset{SnapshotMarker: &models.SnapshotMarker{}, VbUUID: 42, SeqNo: 99}, true)
+			if _, ok := st.offsets.Load(removed[0]); ok {
+				t.Fatalf("late setOffset resurrected removed vb %d", removed[0])
+			}
+
+			// Scale back down 4 -> 2: kept vBuckets STILL untouched, removed vBuckets re-acquired & reopened.
+			bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+			bus.WaitAsync()
+			st.Rebalance()
+
+			deadline = time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if m, _ := st.GetMetric(); m.Rebalance >= 2 && !m.Rebalancing {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			mu.Lock()
+			for _, vb := range kept {
+				if openCounts[vb] != 1 || closeCounts[vb] != 0 {
+					t.Fatalf("kept vb %d disrupted on scale-back: opens=%d closes=%d", vb, openCounts[vb], closeCounts[vb])
+				}
+			}
+			for _, vb := range removed {
+				if openCounts[vb] != 2 {
+					t.Fatalf("re-acquired vb %d openCount=%d want=2", vb, openCounts[vb])
+				}
+				if off, ok := st.offsets.Load(vb); !ok || off.SeqNo != 10 {
+					t.Fatalf("re-acquired vb %d did not reload saved checkpoint seqNo=10, got %+v", vb, off)
+				}
+			}
+			mu.Unlock()
+
+			if open, active, expected := st.ActiveStreamStatus(); !open || int(active) != len(initialVBs) || int(expected) != len(initialVBs) {
+				t.Fatalf("ActiveStreamStatus mismatch after scale-back: open=%v active=%d expected=%d want=%d", open, active, expected, len(initialVBs))
+			}
+		})
+	}
+}

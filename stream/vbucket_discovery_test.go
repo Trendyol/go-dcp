@@ -101,3 +101,60 @@ func TestVBucketDiscovery_OverscaledAndInvalidMembershipNoPanic(t *testing.T) {
 		t.Fatalf("expected nil for invalid membership, got %v", ids)
 	}
 }
+
+func TestVBucketDiscovery_ConsistentAssignmentMinimalMovement(t *testing.T) {
+	const numVBs = 1024
+
+	ownerMap := func(total int) map[uint16]int {
+		owners := make(map[uint16]int, numVBs)
+		for m := 1; m <= total; m++ {
+			cfg := &config.Dcp{}
+			cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+			cfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentConsistent
+			cfg.Dcp.Group.Membership.MemberNumber = m
+			cfg.Dcp.Group.Membership.TotalMembers = total
+
+			vbd := NewVBucketDiscovery(nil, cfg, numVBs, EventBus.New())
+			ids := vbd.Get()
+			vbd.Close()
+
+			for i, vb := range ids {
+				if i > 0 && vb <= ids[i-1] {
+					t.Fatalf("vbIDs not strictly sorted for member %d/%d", m, total)
+				}
+				if prev, dup := owners[vb]; dup {
+					t.Fatalf("duplicate owner for vb %d: member %d and %d", vb, prev, m)
+				}
+				owners[vb] = m
+			}
+		}
+		if len(owners) != numVBs {
+			t.Fatalf("expected all %d vBuckets assigned for total=%d, got %d", numVBs, total, len(owners))
+		}
+		return owners
+	}
+
+	// Scale up 3 -> 4: no vBucket may move between existing members 1..3; only moves to member 4.
+	o3 := ownerMap(3)
+	o4 := ownerMap(4)
+	movedTo4 := 0
+	for vb := range uint16(numVBs) {
+		if o3[vb] != o4[vb] {
+			if o4[vb] != 4 {
+				t.Fatalf("vb %d moved between existing members %d -> %d on scale up 3->4", vb, o3[vb], o4[vb])
+			}
+			movedTo4++
+		}
+	}
+	// Expected ~256 (~25%), verify reasonable balance around 1/4.
+	if movedTo4 < 200 || movedTo4 > 312 {
+		t.Fatalf("unexpected movement count on 3->4 scale up: %d (want ~256)", movedTo4)
+	}
+
+	// Scale down 4 -> 3: every vBucket on members 1..3 stays put; only member 4's vBuckets redistribute.
+	for vb := range uint16(numVBs) {
+		if o4[vb] != 4 && o3[vb] != o4[vb] {
+			t.Fatalf("vb %d on surviving member %d moved to %d on scale down 4->3", vb, o4[vb], o3[vb])
+		}
+	}
+}

@@ -139,7 +139,10 @@ func TestMetricCollector_NilObservers(t *testing.T) {
 			metric:           &stream.Metric{Rebalance: 1},
 			checkpointMetric: &stream.CheckpointMetric{},
 		},
-		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{
+			Type:               "static",
+			AssignmentStrategy: "consistent",
+		}},
 	)
 	ch := make(chan prometheus.Metric, 64)
 	mc.Collect(ch)
@@ -465,13 +468,19 @@ func TestNewMetricCollectorWithLabels_SharedRegistry(t *testing.T) {
 	c1 := NewMetricCollectorWithLabels(
 		&fakeMetricClient{},
 		&fakeMetricStream{activeStreams: 4},
-		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{
+			Type:               "static",
+			AssignmentStrategy: "consistent",
+		}},
 		prometheus.Labels{"bucket": "orders", "group": "orders-sync"},
 	)
 	c2 := NewMetricCollectorWithLabels(
 		&fakeMetricClient{},
 		&fakeMetricStream{activeStreams: 8},
-		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{
+			Type:               "static",
+			AssignmentStrategy: "consistent",
+		}},
 		prometheus.Labels{"bucket": "users", "group": "users-sync"},
 	)
 
@@ -620,7 +629,10 @@ func TestMetricCollector_LatencyHistogramsAndProcessedBytes(t *testing.T) {
 			},
 			checkpointMetric: &stream.CheckpointMetric{},
 		},
-		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{
+			Type:               "static",
+			AssignmentStrategy: "consistent",
+		}},
 	)
 
 	reg := prometheus.NewRegistry()
@@ -669,5 +681,19 @@ func TestMetricCollector_LatencyHistogramsAndProcessedBytes(t *testing.T) {
 	}
 	if gotBytes["mutation"] != 1024 || gotBytes["deletion"] != 128 || gotBytes["expiration"] != 64 {
 		t.Fatalf("unexpected processed bytes metrics: %+v", gotBytes)
+	}
+
+	stratFam := byName["cbgo_vbucket_assignment_strategy_current"]
+	if stratFam == nil || stratFam.GetType() != dto.MetricType_GAUGE || len(stratFam.GetMetric()) != 1 {
+		t.Fatalf("missing or wrong type for cbgo_vbucket_assignment_strategy_current: %+v", stratFam)
+	}
+	var gotStrategy string
+	for _, lp := range stratFam.GetMetric()[0].GetLabel() {
+		if lp.GetName() == "strategy" {
+			gotStrategy = lp.GetValue()
+		}
+	}
+	if gotStrategy != "consistent" || stratFam.GetMetric()[0].GetGauge().GetValue() != 1 {
+		t.Fatalf("unexpected assignment strategy metric: strategy=%q val=%v", gotStrategy, stratFam.GetMetric()[0].GetGauge().GetValue())
 	}
 }

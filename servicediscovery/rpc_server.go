@@ -192,56 +192,107 @@ func (s *server) handleStreamRequest(
 			OK:   true,
 		}
 	case messageKindRegisterRequest:
-		if err := isValidRegisterIdentity(s.handler.myIdentity, req.Identity); err != nil {
-			return &sessionMessage{
-				Kind:  messageKindRegisterResponse,
-				From:  s.handler.myIdentity,
-				OK:    false,
-				Error: err.Error(),
-			}
-		}
-
-		stateMu.Lock()
-		existing := *registeredService
-		if existing == nil || existing.Name != req.Identity.Name || existing.ClusterJoinTime != req.Identity.ClusterJoinTime {
-			sc := newStreamClient(sess, s.handler.myIdentity, req.Identity)
-			svc := NewService(sc, req.Identity.Name, req.Identity.ClusterJoinTime)
-			*registeredService = svc
-			stateMu.Unlock()
-			if s.handler.serviceDiscovery != nil {
-				s.handler.serviceDiscovery.Add(svc)
-			}
-		} else {
-			stateMu.Unlock()
-		}
-
-		logger.Log.Debug("registered client", "client", req.Identity.Name)
-		return &sessionMessage{
-			Kind: messageKindRegisterResponse,
-			From: s.handler.myIdentity,
-			OK:   true,
-		}
+		return s.handleRegisterRequest(sess, req, stateMu, registeredService)
 	case messageKindRebalanceRequest:
-		if err := validateRebalancePayload(int(req.MemberNumber), int(req.TotalMembers)); err != nil {
-			return &sessionMessage{
-				Kind:  messageKindRebalanceResponse,
-				From:  s.handler.myIdentity,
-				OK:    false,
-				Error: err.Error(),
-			}
-		}
-		if s.handler.serviceDiscovery != nil {
-			s.handler.serviceDiscovery.SetInfo(int(req.MemberNumber), int(req.TotalMembers))
-		}
-		return &sessionMessage{
-			Kind: messageKindRebalanceResponse,
-			From: s.handler.myIdentity,
-			OK:   true,
-		}
-	case messageKindUnspecified, messageKindPingResponse, messageKindRegisterResponse, messageKindRebalanceResponse, messageKindClose:
+		return s.handleRebalanceRequest(req)
+	case messageKindReleasedReport:
+		s.handleReleasedReport(req, stateMu, registeredService)
+		return nil
+	case messageKindUnspecified, messageKindPingResponse, messageKindRegisterResponse,
+		messageKindRebalanceResponse, messageKindClose, messageKindBarrierReady:
 		return nil
 	default:
 		return nil
+	}
+}
+
+func (s *server) handleRegisterRequest(
+	sess *bidiSession,
+	req *sessionMessage,
+	stateMu *sync.Mutex,
+	registeredService **Service,
+) *sessionMessage {
+	if err := isValidRegisterIdentity(s.handler.myIdentity, req.Identity); err != nil {
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: err.Error(),
+		}
+	}
+
+	stateMu.Lock()
+	existing := *registeredService
+	if existing == nil ||
+		existing.Name != req.Identity.Name ||
+		existing.ClusterJoinTime != req.Identity.ClusterJoinTime ||
+		existing.AssignmentStrategy != req.AssignmentStrategy {
+		sc := newStreamClient(sess, s.handler.myIdentity, req.Identity)
+		svc := NewService(sc, req.Identity.Name, req.Identity.ClusterJoinTime)
+		svc.AssignmentStrategy = req.AssignmentStrategy
+		*registeredService = svc
+		stateMu.Unlock()
+		if s.handler.serviceDiscovery != nil {
+			if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
+				sd.addFromSession(svc, existing)
+			} else {
+				s.handler.serviceDiscovery.Add(svc)
+			}
+		}
+	} else {
+		stateMu.Unlock()
+	}
+
+	logger.Log.Debug("registered client", "client", req.Identity.Name, "assignmentStrategy", req.AssignmentStrategy)
+	return &sessionMessage{
+		Kind: messageKindRegisterResponse,
+		From: s.handler.myIdentity,
+		OK:   true,
+	}
+}
+
+func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
+	if err := validateRebalancePayload(int(req.MemberNumber), int(req.TotalMembers)); err != nil {
+		return &sessionMessage{
+			Kind:  messageKindRebalanceResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: err.Error(),
+		}
+	}
+	if s.handler.serviceDiscovery != nil {
+		applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+	}
+	return &sessionMessage{
+		Kind: messageKindRebalanceResponse,
+		From: s.handler.myIdentity,
+		OK:   true,
+	}
+}
+
+func (s *server) handleReleasedReport(
+	req *sessionMessage,
+	stateMu *sync.Mutex,
+	registeredService **Service,
+) {
+	if req.Epoch == 0 || s.handler.serviceDiscovery == nil {
+		return
+	}
+	stateMu.Lock()
+	svc := *registeredService
+	stateMu.Unlock()
+
+	peerName := ""
+	if svc != nil {
+		peerName = svc.Name
+	} else if req.From != nil {
+		peerName = req.From.Name
+	}
+	if peerName == "" {
+		return
+	}
+	if reporter, ok := s.handler.serviceDiscovery.(peerReleasedReporter); ok {
+		reporter.onPeerReleased(peerName, req.Epoch)
 	}
 }
 
@@ -457,4 +508,33 @@ func (sc *streamClient) Rebalance(memberNumber int, totalMembers int) error {
 		MemberNumber: int32(memberNumber),
 		TotalMembers: int32(totalMembers),
 	}, "Rebalance")
+}
+
+func (sc *streamClient) RebalanceTopology(
+	memberNumber int,
+	totalMembers int,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) error {
+	return sc.request(&sessionMessage{
+		Kind:               messageKindRebalanceRequest,
+		From:               sc.myIdentity,
+		MemberNumber:       int32(memberNumber),
+		TotalMembers:       int32(totalMembers),
+		MemberIDs:          memberIDs,
+		Epoch:              epoch,
+		AssignmentStrategy: strategy,
+	}, "Rebalance")
+}
+
+func (sc *streamClient) NotifyBarrierReady(epoch uint64) error {
+	if !sc.IsConnected() {
+		return errSessionClosed
+	}
+	return sc.session.send(&sessionMessage{
+		Kind:  messageKindBarrierReady,
+		From:  sc.myIdentity,
+		Epoch: epoch,
+	})
 }

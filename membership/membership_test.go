@@ -11,19 +11,76 @@ import (
 )
 
 func TestModel_IsChanged(t *testing.T) {
-	m := &Model{MemberNumber: 1, TotalMembers: 3}
+	m := &Model{
+		MemberNumber:       1,
+		TotalMembers:       3,
+		MemberID:           "pod-a",
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		MemberIDs:          []string{"pod-a", "pod-b", "pod-c"},
+	}
 
 	if !m.IsChanged(nil) {
 		t.Fatal("expected IsChanged(nil) to be true")
 	}
-	if m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 3}) {
+	if m.IsChanged(&Model{
+		MemberNumber:       1,
+		TotalMembers:       3,
+		MemberID:           "pod-a",
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		MemberIDs:          []string{"pod-a", "pod-b", "pod-c"},
+	}) {
 		t.Fatal("expected IsChanged to be false for equal model")
 	}
-	if !m.IsChanged(&Model{MemberNumber: 2, TotalMembers: 3}) {
+	if !m.IsChanged(&Model{MemberNumber: 2, TotalMembers: 3, MemberID: "pod-a", AssignmentStrategy: config.VBucketAssignmentConsistent, MemberIDs: m.MemberIDs}) {
 		t.Fatal("expected IsChanged to be true when MemberNumber differs")
 	}
-	if !m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 4}) {
+	if !m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 4, MemberID: "pod-a", AssignmentStrategy: config.VBucketAssignmentConsistent, MemberIDs: m.MemberIDs}) {
 		t.Fatal("expected IsChanged to be true when TotalMembers differs")
+	}
+	if !m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 3, MemberID: "pod-b", AssignmentStrategy: config.VBucketAssignmentConsistent, MemberIDs: m.MemberIDs}) {
+		t.Fatal("expected IsChanged to be true when MemberID differs")
+	}
+	if !m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 3, MemberID: "pod-a", AssignmentStrategy: config.VBucketAssignmentRange, MemberIDs: m.MemberIDs}) {
+		t.Fatal("expected IsChanged to be true when AssignmentStrategy differs")
+	}
+	if !m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 3, MemberID: "pod-a", AssignmentStrategy: config.VBucketAssignmentConsistent, MemberIDs: []string{"pod-a", "pod-b", "pod-d"}}) {
+		t.Fatal("expected IsChanged to be true when MemberIDs differ")
+	}
+}
+
+func TestComputeTopologyEpochAndDepartedMember(t *testing.T) {
+	if got := ComputeTopologyEpoch(config.VBucketAssignmentConsistent, nil); got != 0 {
+		t.Fatalf("empty topology epoch = %d, want 0", got)
+	}
+
+	e1 := ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+	e2 := ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+	eRange := ComputeTopologyEpoch(config.VBucketAssignmentRange, []string{"pod-a", "pod-b"})
+	eScale := ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b", "pod-c"})
+	if e1 == 0 || e1 != e2 {
+		t.Fatalf("expected deterministic non-zero epoch, got e1=%d e2=%d", e1, e2)
+	}
+	if e1 == eRange {
+		t.Fatal("expected different epoch when strategy changes")
+	}
+	if e1 == eScale {
+		t.Fatal("expected different epoch when member set changes")
+	}
+
+	if HasDepartedMember(nil, []string{"a"}) {
+		t.Fatal("empty previous list should not report departure")
+	}
+	if HasDepartedMember([]string{"a", "b"}, []string{"a", "b", "c"}) {
+		t.Fatal("scale-up should not report departure")
+	}
+	if HasDepartedMember([]string{"a", "b"}, []string{"a", "b"}) {
+		t.Fatal("identical member set should not report departure")
+	}
+	if !HasDepartedMember([]string{"a", "b", "c"}, []string{"a", "c"}) {
+		t.Fatal("missing member b should report departure")
+	}
+	if !HasDepartedMember([]string{"a", "b"}, []string{"a", "c"}) {
+		t.Fatal("member replacement b->c should report departure")
 	}
 }
 

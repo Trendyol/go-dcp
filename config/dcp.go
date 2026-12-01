@@ -304,6 +304,13 @@ func (c *Dcp) validateRPCTLS() error {
 	return nil
 }
 
+func (c *Dcp) EffectiveAssignmentStrategy() string {
+	if strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) == VBucketAssignmentRange {
+		return VBucketAssignmentRange
+	}
+	return VBucketAssignmentConsistent
+}
+
 func (c *Dcp) validateMembershipAssignment() error {
 	switch strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) {
 	case "", VBucketAssignmentRange, VBucketAssignmentConsistent:
@@ -732,6 +739,10 @@ func (c *Dcp) applyDefaultGroupMembership() {
 
 	if c.Dcp.Group.Membership.Type == "" {
 		c.Dcp.Group.Membership.Type = MembershipTypeCouchbase
+	}
+
+	if strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) == "" {
+		c.Dcp.Group.Membership.AssignmentStrategy = VBucketAssignmentConsistent
 	}
 
 	if totalMembersFromEnvVariable := os.Getenv("GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS"); totalMembersFromEnvVariable != "" {

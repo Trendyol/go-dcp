@@ -84,6 +84,7 @@ func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
 		leaderIdentity,
 		servicediscovery.WithClientTLS(l.config.LeaderElection.RPC.TLS),
 		servicediscovery.WithClientServiceDiscovery(l.serviceDiscovery),
+		servicediscovery.WithClientAssignmentStrategy(l.config.EffectiveAssignmentStrategy()),
 	)
 	if err != nil {
 		logger.Log.Error("error while connecting to leader rpc", "leader", leaderIdentity.Name, "error", err)
@@ -127,6 +128,10 @@ func (l *leaderElection) Start() {
 		err := errors.New("leader election type is not supported")
 		logger.Log.Error("error while leader election", "type", l.config.LeaderElection.Type, "error", err)
 		panic(err)
+	}
+
+	if aware, ok := l.serviceDiscovery.(servicediscovery.IdentityAware); ok && l.myIdentity != nil {
+		aware.SetSelfIdentity(l.myIdentity.Name)
 	}
 
 	l.rpcServer = servicediscovery.NewServer(

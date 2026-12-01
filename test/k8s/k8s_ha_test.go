@@ -40,13 +40,17 @@ const (
 )
 
 type podNodeState struct {
-	PodName       string   `json:"podName"`
-	PodIP         string   `json:"podIP"`
-	Services      []string `json:"services"`
-	RPCPort       int      `json:"rpcPort"`
-	MemberNumber  int      `json:"memberNumber"`
-	TotalMembers  int      `json:"totalMembers"`
-	RPCTLSEnabled bool     `json:"rpcTLSEnabled"`
+	PodName            string   `json:"podName"`
+	PodIP              string   `json:"podIP"`
+	MemberID           string   `json:"memberID"`
+	AssignmentStrategy string   `json:"assignmentStrategy"`
+	Services           []string `json:"services"`
+	MemberIDs          []string `json:"memberIDs"`
+	Epoch              uint64   `json:"epoch"`
+	RPCPort            int      `json:"rpcPort"`
+	MemberNumber       int      `json:"memberNumber"`
+	TotalMembers       int      `json:"totalMembers"`
+	RPCTLSEnabled      bool     `json:"rpcTLSEnabled"`
 }
 
 func newK8sClient(t *testing.T) *kubernetes.Clientset {
@@ -551,6 +555,30 @@ func checkHAConverged(
 	for _, f := range followers {
 		if !slices.Contains(leaderState.Services, f) {
 			return "", fmt.Sprintf("leader %s services=%v missing follower %s", leaders[0], leaderState.Services, f)
+		}
+	}
+
+	wantMemberIDs := make([]string, 0, wantReplicas)
+	for name := range states {
+		wantMemberIDs = append(wantMemberIDs, name)
+	}
+	slices.Sort(wantMemberIDs)
+	wantEpoch := leaderState.Epoch
+	if wantEpoch == 0 {
+		return "", fmt.Sprintf("leader %s reported zero topology epoch", leaders[0])
+	}
+	for name, st := range states {
+		if st.AssignmentStrategy != "consistent" {
+			return "", fmt.Sprintf("pod %s assignmentStrategy=%q want=consistent", name, st.AssignmentStrategy)
+		}
+		if st.MemberID != name {
+			return "", fmt.Sprintf("pod %s memberID=%q want=%q", name, st.MemberID, name)
+		}
+		if !slices.Equal(st.MemberIDs, wantMemberIDs) {
+			return "", fmt.Sprintf("pod %s memberIDs=%v want=%v", name, st.MemberIDs, wantMemberIDs)
+		}
+		if st.Epoch != wantEpoch {
+			return "", fmt.Sprintf("pod %s epoch=%d want=%d", name, st.Epoch, wantEpoch)
 		}
 	}
 

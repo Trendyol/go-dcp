@@ -865,6 +865,20 @@ func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
 }
 
 func TestConfig_AssignmentStrategyValidation(t *testing.T) {
+	defCfg := &Dcp{}
+	defCfg.ApplyDefaults()
+	if defCfg.Dcp.Group.Membership.AssignmentStrategy != VBucketAssignmentConsistent {
+		t.Fatalf("default assignmentStrategy = %q, want %q", defCfg.Dcp.Group.Membership.AssignmentStrategy, VBucketAssignmentConsistent)
+	}
+	if got := (&Dcp{}).EffectiveAssignmentStrategy(); got != VBucketAssignmentConsistent {
+		t.Fatalf("empty EffectiveAssignmentStrategy() = %q, want %q", got, VBucketAssignmentConsistent)
+	}
+	rangeCfg := &Dcp{}
+	rangeCfg.Dcp.Group.Membership.AssignmentStrategy = VBucketAssignmentRange
+	if got := rangeCfg.EffectiveAssignmentStrategy(); got != VBucketAssignmentRange {
+		t.Fatalf("range EffectiveAssignmentStrategy() = %q, want %q", got, VBucketAssignmentRange)
+	}
+
 	for _, strategy := range []string{"", VBucketAssignmentRange, VBucketAssignmentConsistent} {
 		cfg := &Dcp{}
 		cfg.ApplyDefaults()

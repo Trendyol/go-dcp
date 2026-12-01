@@ -13,6 +13,8 @@ enum MessageKind {
   MESSAGE_KIND_REBALANCE_REQUEST = 5;
   MESSAGE_KIND_REBALANCE_RESPONSE = 6;
   MESSAGE_KIND_CLOSE = 7;
+  MESSAGE_KIND_RELEASED_REPORT = 8;
+  MESSAGE_KIND_BARRIER_READY = 9;
 }
 
 message Identity {
@@ -30,6 +32,9 @@ message SessionMessage {
   int32 total_members = 6;
   bool ok = 7;
   string error = 8;
+  repeated string member_ids = 9;
+  uint64 epoch = 10;
+  string assignment_strategy = 11;
 }
 
 service ServiceDiscovery {

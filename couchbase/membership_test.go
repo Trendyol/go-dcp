@@ -62,6 +62,19 @@ func (s *cbMembershipStore) createPath(path, value []byte) error {
 		s.cas.Add(1)
 		return nil
 	}
+	if strings.HasSuffix(p, "."+_releasedEpochPath) {
+		id := strings.TrimSuffix(p, "."+_releasedEpochPath)
+		inst, ok := s.allMap[id]
+		if !ok {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+		}
+		var ep uint64
+		_ = sonic.Unmarshal(value, &ep)
+		inst.ReleasedEpoch = ep
+		s.allMap[id] = inst
+		s.cas.Add(1)
+		return nil
+	}
 	var inst Instance
 	_ = sonic.Unmarshal(value, &inst)
 	s.allMap[p] = inst
@@ -499,5 +512,170 @@ func TestCBMembership_MonitorMetrics(t *testing.T) {
 	cbm.monitor()
 	if got := cbm.GetMetric().SelfReregister; got != 1 {
 		t.Fatalf("SelfReregister = %d, want 1", got)
+	}
+}
+
+func TestCBMembership_RollingUpgradeNegotiationAndBarrier(t *testing.T) {
+	restoreDocOps(t)
+	store := setupCBMembershipDocOps(t)
+	store.mu.Lock()
+	clear(store.allMap)
+	now := time.Now().UnixNano()
+	// Pre-seed a legacy peer with empty AssignmentStrategy.
+	store.allMap["legacy-peer"] = Instance{
+		Type:            _type,
+		HeartbeatTime:   now,
+		ClusterJoinTime: now - int64(time.Second),
+	}
+	store.mu.Unlock()
+
+	cfg := newFastMembershipConfig()
+	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipHeartbeatToleranceConfig] = "10s"
+	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipWatchIntervalConfig] = "10ms"
+	bus := EventBus.New()
+	modelCh := make(chan *membership.Model, 8)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelCh <- m
+	})
+
+	cbm := NewCBMembership(cfg, &mockClient{}, bus).(*cbMembership)
+	defer cbm.Close()
+
+	// 1. Mixed cluster [legacy(""), self("consistent")] -> negotiates "range".
+	var mixedModel *membership.Model
+	select {
+	case mixedModel = <-modelCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mixed-cluster model")
+	}
+	if mixedModel.AssignmentStrategy != config.VBucketAssignmentRange {
+		t.Fatalf("mixed cluster strategy = %q, want range", mixedModel.AssignmentStrategy)
+	}
+	if mixedModel.Epoch == 0 || len(mixedModel.MemberIDs) != 2 || mixedModel.MemberID != string(cbm.id) {
+		t.Fatalf("unexpected mixed cluster model: %+v", mixedModel)
+	}
+
+	// Self published AssignmentStrategy="consistent" in KV store.
+	store.mu.Lock()
+	selfInst := store.allMap[string(cbm.id)]
+	store.mu.Unlock()
+	if selfInst.AssignmentStrategy != config.VBucketAssignmentConsistent {
+		t.Fatalf("self stored strategy = %q, want consistent", selfInst.AssignmentStrategy)
+	}
+
+	// Barrier must NOT clear early while legacy peer ("") is present.
+	if err := cbm.MarkReleased(context.Background(), mixedModel.Epoch); err != nil {
+		t.Fatalf("MarkReleased failed: %v", err)
+	}
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	satisfied := cbm.WaitAllReleased(shortCtx, mixedModel.Epoch)
+	shortCancel()
+	if satisfied {
+		t.Fatal("barrier must not clear early while legacy peer without AssignmentStrategy is active")
+	}
+
+	// 2. Replace legacy peer with upgraded peer ("consistent") -> negotiates "consistent".
+	store.mu.Lock()
+	delete(store.allMap, "legacy-peer")
+	store.allMap["new-peer"] = Instance{
+		Type:               _type,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		HeartbeatTime:      time.Now().UnixNano(),
+		ClusterJoinTime:    now - int64(time.Millisecond),
+	}
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	var upgradedModel *membership.Model
+	deadline := time.After(2 * time.Second)
+	for upgradedModel == nil || upgradedModel.AssignmentStrategy != config.VBucketAssignmentConsistent {
+		select {
+		case upgradedModel = <-modelCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for consistent transition; last=%+v", upgradedModel)
+		}
+	}
+	if upgradedModel.Epoch == mixedModel.Epoch || len(upgradedModel.MemberIDs) != 2 {
+		t.Fatalf("unexpected upgraded model: %+v", upgradedModel)
+	}
+
+	// 3. Scale-up [self, new-peer] -> [self, new-peer, third-peer]: no departures, barrier clears fast!
+	store.mu.Lock()
+	store.allMap["third-peer"] = Instance{
+		Type:               _type,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		HeartbeatTime:      time.Now().UnixNano(),
+		ClusterJoinTime:    time.Now().UnixNano(),
+	}
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	var scaleUpModel *membership.Model
+	deadline = time.After(2 * time.Second)
+	for scaleUpModel == nil || len(scaleUpModel.MemberIDs) != 3 {
+		select {
+		case scaleUpModel = <-modelCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for 3-member scale-up model; last=%+v", scaleUpModel)
+		}
+	}
+
+	if err := cbm.MarkReleased(context.Background(), scaleUpModel.Epoch); err != nil {
+		t.Fatalf("MarkReleased scale-up failed: %v", err)
+	}
+	// Simulate both peers releasing shortly after WaitAllReleased starts.
+	go func(ep uint64) {
+		time.Sleep(25 * time.Millisecond)
+		store.mu.Lock()
+		for _, id := range []string{"new-peer", "third-peer"} {
+			inst := store.allMap[id]
+			inst.ReleasedEpoch = ep
+			store.allMap[id] = inst
+		}
+		store.cas.Add(1)
+		store.mu.Unlock()
+	}(scaleUpModel.Epoch)
+
+	start := time.Now()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ok := cbm.WaitAllReleased(waitCtx, scaleUpModel.Epoch)
+	waitCancel()
+	if !ok {
+		t.Fatal("expected scale-up barrier to satisfy once all peers published releasedEpoch")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("scale-up barrier took too long: %s", elapsed)
+	}
+
+	// 4. Departure [self, new-peer, third-peer] -> [self, new-peer]: barrier holds full delay ceiling.
+	store.mu.Lock()
+	delete(store.allMap, "third-peer")
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	var scaleDownModel *membership.Model
+	deadline = time.After(2 * time.Second)
+	for scaleDownModel == nil || len(scaleDownModel.MemberIDs) != 2 {
+		select {
+		case scaleDownModel = <-modelCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for 2-member scale-down model; last=%+v", scaleDownModel)
+		}
+	}
+	if err := cbm.MarkReleased(context.Background(), scaleDownModel.Epoch); err != nil {
+		t.Fatalf("MarkReleased scale-down failed: %v", err)
+	}
+	store.mu.Lock()
+	inst := store.allMap["new-peer"]
+	inst.ReleasedEpoch = scaleDownModel.Epoch
+	store.allMap["new-peer"] = inst
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	depCtx, depCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	depOK := cbm.WaitAllReleased(depCtx, scaleDownModel.Epoch)
+	depCancel()
+	if depOK {
+		t.Fatal("barrier must hold delay ceiling when a peer departed")
 	}
 }

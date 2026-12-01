@@ -26,13 +26,16 @@ const (
 	messageKindRebalanceRequest  messageKind = 5
 	messageKindRebalanceResponse messageKind = 6
 	messageKindClose             messageKind = 7
+	messageKindReleasedReport    messageKind = 8
+	messageKindBarrierReady      messageKind = 9
 )
 
 func (k messageKind) isResponse() bool {
 	switch k {
 	case messageKindPingResponse, messageKindRegisterResponse, messageKindRebalanceResponse:
 		return true
-	case messageKindUnspecified, messageKindPingRequest, messageKindRegisterRequest, messageKindRebalanceRequest, messageKindClose:
+	case messageKindUnspecified, messageKindPingRequest, messageKindRegisterRequest,
+		messageKindRebalanceRequest, messageKindClose, messageKindReleasedReport, messageKindBarrierReady:
 		return false
 	default:
 		return false
@@ -40,14 +43,17 @@ func (k messageKind) isResponse() bool {
 }
 
 type sessionMessage struct {
-	From         *models.Identity
-	Identity     *models.Identity
-	Error        string
-	RequestID    uint64
-	Kind         messageKind
-	MemberNumber int32
-	TotalMembers int32
-	OK           bool
+	From               *models.Identity
+	Identity           *models.Identity
+	Error              string
+	AssignmentStrategy string
+	MemberIDs          []string
+	RequestID          uint64
+	Epoch              uint64
+	Kind               messageKind
+	MemberNumber       int32
+	TotalMembers       int32
+	OK                 bool
 }
 
 type serviceDiscoveryGRPCServer interface {
@@ -215,25 +221,65 @@ func marshalSessionMessage(msg *sessionMessage) []byte {
 		dst = protowire.AppendTag(dst, 8, protowire.BytesType)
 		dst = protowire.AppendString(dst, msg.Error)
 	}
+	for _, id := range msg.MemberIDs {
+		dst = protowire.AppendTag(dst, 9, protowire.BytesType)
+		dst = protowire.AppendString(dst, id)
+	}
+	if msg.Epoch != 0 {
+		dst = protowire.AppendTag(dst, 10, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, msg.Epoch)
+	}
+	if msg.AssignmentStrategy != "" {
+		dst = protowire.AppendTag(dst, 11, protowire.BytesType)
+		dst = protowire.AppendString(dst, msg.AssignmentStrategy)
+	}
 	return dst
+}
+
+func consumeSessionVarint(num protowire.Number, raw []byte, msg *sessionMessage) (int, error) {
+	v, m := protowire.ConsumeVarint(raw)
+	if m < 0 {
+		return 0, protowire.ParseError(m)
+	}
+	switch num {
+	case 1:
+		msg.RequestID = v
+	case 2:
+		msg.Kind = messageKind(v)
+	case 5:
+		msg.MemberNumber = int32(v)
+	case 6:
+		msg.TotalMembers = int32(v)
+	case 7:
+		msg.OK = v != 0
+	case 10:
+		msg.Epoch = v
+	default:
+	}
+	return m, nil
+}
+
+func consumeSessionString(num protowire.Number, raw []byte, msg *sessionMessage) (int, error) {
+	v, m := protowire.ConsumeString(raw)
+	if m < 0 {
+		return 0, protowire.ParseError(m)
+	}
+	switch num {
+	case 8:
+		msg.Error = v
+	case 9:
+		msg.MemberIDs = append(msg.MemberIDs, v)
+	case 11:
+		msg.AssignmentStrategy = v
+	default:
+	}
+	return m, nil
 }
 
 func consumeSessionField(num protowire.Number, typ protowire.Type, raw []byte, msg *sessionMessage) (int, error) {
 	switch num {
-	case 1:
-		v, m := protowire.ConsumeVarint(raw)
-		if m < 0 {
-			return 0, protowire.ParseError(m)
-		}
-		msg.RequestID = v
-		return m, nil
-	case 2:
-		v, m := protowire.ConsumeVarint(raw)
-		if m < 0 {
-			return 0, protowire.ParseError(m)
-		}
-		msg.Kind = messageKind(v)
-		return m, nil
+	case 1, 2, 5, 6, 7, 10:
+		return consumeSessionVarint(num, raw, msg)
 	case 3, 4:
 		sub, m := protowire.ConsumeBytes(raw)
 		if m < 0 {
@@ -249,28 +295,8 @@ func consumeSessionField(num protowire.Number, typ protowire.Type, raw []byte, m
 			msg.Identity = id
 		}
 		return m, nil
-	case 5, 6, 7:
-		v, m := protowire.ConsumeVarint(raw)
-		if m < 0 {
-			return 0, protowire.ParseError(m)
-		}
-		switch num {
-		case 5:
-			msg.MemberNumber = int32(v)
-		case 6:
-			msg.TotalMembers = int32(v)
-		case 7:
-			msg.OK = v != 0
-		default:
-		}
-		return m, nil
-	case 8:
-		v, m := protowire.ConsumeString(raw)
-		if m < 0 {
-			return 0, protowire.ParseError(m)
-		}
-		msg.Error = v
-		return m, nil
+	case 8, 9, 11:
+		return consumeSessionString(num, raw, msg)
 	default:
 		m := protowire.ConsumeFieldValue(num, typ, raw)
 		if m < 0 {

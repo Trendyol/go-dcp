@@ -1,7 +1,10 @@
 package servicediscovery
 
 import (
+	"context"
 	"errors"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,6 +13,7 @@ import (
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 )
@@ -31,31 +35,116 @@ type ServiceDiscovery interface {
 	DontBeLeader()
 }
 
+// IdentityAware is optionally implemented by ServiceDiscovery to receive the
+// local pod identity name for identity-based HRW vBucket assignment.
+type IdentityAware interface {
+	SetSelfIdentity(name string)
+}
+
+type topologyInfoSetter interface {
+	setTopologyInfo(memberNumber int, totalMembers int, memberID string, memberIDs []string, epoch uint64, strategy string)
+}
+
+type peerReleasedReporter interface {
+	onPeerReleased(peerName string, epoch uint64)
+}
+
+type barrierReadyNotifier interface {
+	onBarrierReady(epoch uint64)
+}
+
+type topologyRebalanceClient interface {
+	RebalanceTopology(memberNumber int, totalMembers int, memberIDs []string, epoch uint64, strategy string) error
+}
+
+type barrierNotifyClient interface {
+	NotifyBarrierReady(epoch uint64) error
+}
+
+type releaseReportClient interface {
+	ReportReleased(epoch uint64) error
+}
+
+func applyIncomingRebalance(sd ServiceDiscovery, myIdentity *models.Identity, req *sessionMessage) {
+	if sd == nil || req == nil {
+		return
+	}
+	strategy := req.AssignmentStrategy
+	if strategy == "" {
+		// Backward compatibility: legacy leaders omit assignment_strategy and always run range.
+		strategy = config.VBucketAssignmentRange
+	}
+	selfID := ""
+	if myIdentity != nil {
+		selfID = myIdentity.Name
+	}
+	if setter, ok := sd.(topologyInfoSetter); ok {
+		setter.setTopologyInfo(
+			int(req.MemberNumber),
+			int(req.TotalMembers),
+			selfID,
+			req.MemberIDs,
+			req.Epoch,
+			strategy,
+		)
+		return
+	}
+	sd.SetInfo(int(req.MemberNumber), int(req.TotalMembers))
+}
+
 type serviceDiscovery struct {
-	bus               EventBus.Bus
-	leaderService     *Service
-	services          *wrapper.ConcurrentSwissMap[string, *Service]
-	info              *membership.Model
-	config            *config.Dcp
-	heartbeatStopCh   chan struct{}
-	heartbeatDoneCh   chan struct{}
-	monitorStopCh     chan struct{}
-	monitorDoneCh     chan struct{}
-	heartbeatInterval time.Duration
-	monitorInterval   time.Duration
-	mu                sync.RWMutex
-	infoMu            sync.Mutex
-	amILeader         atomic.Bool
+	bus                  EventBus.Bus
+	leaderService        *Service
+	services             *wrapper.ConcurrentSwissMap[string, *Service]
+	info                 *membership.Model
+	config               *config.Dcp
+	heartbeatStopCh      chan struct{}
+	heartbeatDoneCh      chan struct{}
+	monitorStopCh        chan struct{}
+	monitorDoneCh        chan struct{}
+	selfName             string
+	heartbeatInterval    time.Duration
+	monitorInterval      time.Duration
+	mu                   sync.RWMutex
+	infoMu               sync.Mutex
+	barrierMu            sync.Mutex
+	barrierCh            chan struct{}
+	barrierMemberIDs     []string
+	barrierExpectedPeers []string
+	peerReleasedEpochs   map[string]uint64
+	barrierEpoch         uint64
+	barrierReadyEpoch    uint64
+	selfReleasedEpoch    uint64
+	barrierHasLegacy     bool
+	barrierHasDeparture  bool
+	amILeader            atomic.Bool
+}
+
+func (s *serviceDiscovery) SetSelfIdentity(name string) {
+	s.mu.Lock()
+	s.selfName = name
+	s.mu.Unlock()
+}
+
+func (s *serviceDiscovery) getSelfName() string {
+	s.mu.RLock()
+	name := s.selfName
+	s.mu.RUnlock()
+	return name
 }
 
 func (s *serviceDiscovery) Add(service *Service) {
+	s.addFromSession(service, nil)
+}
+
+func (s *serviceDiscovery) addFromSession(service *Service, sameSessionPrev *Service) {
 	if service == nil {
 		return
 	}
 
 	var replaced *Service
 	s.services.StoreIf(service.Name, func(prev *Service, found bool) (*Service, bool) {
-		if found && prev != nil && prev != service {
+		if found && prev != nil && prev != service && prev != sameSessionPrev {
 			replaced = prev
 		}
 		return service, true
@@ -96,12 +185,32 @@ func (s *serviceDiscovery) RemoveAll() {
 	}
 }
 
+func (s *serviceDiscovery) notifyBarrierWaitersLocked() {
+	if s.barrierCh != nil {
+		close(s.barrierCh)
+		s.barrierCh = make(chan struct{})
+	}
+}
+
+func (s *serviceDiscovery) resetRoleBarrierState() {
+	s.barrierMu.Lock()
+	s.barrierExpectedPeers = nil
+	s.peerReleasedEpochs = nil
+	s.selfReleasedEpoch = 0
+	s.barrierReadyEpoch = 0
+	s.barrierHasLegacy = false
+	s.notifyBarrierWaitersLocked()
+	s.barrierMu.Unlock()
+}
+
 func (s *serviceDiscovery) BeLeader() {
 	s.amILeader.Store(true)
+	s.resetRoleBarrierState()
 }
 
 func (s *serviceDiscovery) DontBeLeader() {
 	s.amILeader.Store(false)
+	s.resetRoleBarrierState()
 }
 
 func (s *serviceDiscovery) AssignLeader(leaderService *Service) {
@@ -242,22 +351,231 @@ func (s *serviceDiscovery) StopHeartbeat() {
 	}
 }
 
+func (s *serviceDiscovery) snapshotSortedServices() []*Service {
+	var svcs []*Service
+	s.services.Range(func(_ string, service *Service) bool {
+		if service != nil {
+			svcs = append(svcs, service)
+		}
+		return true
+	})
+
+	sort.Slice(svcs, func(i, j int) bool {
+		if svcs[i].ClusterJoinTime == svcs[j].ClusterJoinTime {
+			return svcs[i].Name < svcs[j].Name
+		}
+		return svcs[i].ClusterJoinTime < svcs[j].ClusterJoinTime
+	})
+
+	return svcs
+}
+
+func (s *serviceDiscovery) negotiateStrategy(svcs []*Service) (string, bool) {
+	strategy := config.VBucketAssignmentConsistent
+	if s.config != nil {
+		strategy = s.config.EffectiveAssignmentStrategy()
+	}
+	hasLegacy := false
+	for _, svc := range svcs {
+		if svc.AssignmentStrategy == "" {
+			hasLegacy = true
+		}
+		if svc.AssignmentStrategy != config.VBucketAssignmentConsistent {
+			strategy = config.VBucketAssignmentRange
+		}
+	}
+	return strategy, hasLegacy
+}
+
+func (s *serviceDiscovery) maybeSatisfyLeaderBarrierLocked(epoch uint64) bool {
+	if epoch == 0 || s.barrierEpoch != epoch || s.barrierReadyEpoch == epoch {
+		return false
+	}
+	if s.barrierHasLegacy || s.barrierHasDeparture {
+		return false
+	}
+	if s.selfReleasedEpoch != epoch {
+		return false
+	}
+	for _, peer := range s.barrierExpectedPeers {
+		if s.peerReleasedEpochs[peer] != epoch {
+			return false
+		}
+	}
+	s.barrierReadyEpoch = epoch
+	s.notifyBarrierWaitersLocked()
+	return true
+}
+
+func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
+	svcs := s.snapshotSortedServices()
+	for _, svc := range svcs {
+		if svc.Client == nil {
+			continue
+		}
+		if bc, ok := svc.Client.(barrierNotifyClient); ok {
+			if err := bc.NotifyBarrierReady(epoch); err != nil {
+				logger.Log.Debug("failed to notify peer barrier ready", "client", svc.Name, "epoch", epoch, "error", err)
+			}
+		}
+	}
+}
+
+func (s *serviceDiscovery) updateLeaderTopology(epoch uint64, memberIDs, expectedFollowers []string, hasLegacy bool) bool {
+	s.barrierMu.Lock()
+	if s.barrierEpoch != epoch {
+		s.barrierHasDeparture = membership.HasDepartedMember(s.barrierMemberIDs, memberIDs)
+		s.barrierMemberIDs = slices.Clone(memberIDs)
+		s.barrierEpoch = epoch
+		s.barrierReadyEpoch = 0
+		s.selfReleasedEpoch = 0
+		clear(s.peerReleasedEpochs)
+		s.notifyBarrierWaitersLocked()
+	}
+	s.barrierExpectedPeers = expectedFollowers
+	s.barrierHasLegacy = hasLegacy
+	satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
+	s.barrierMu.Unlock()
+	return satisfied
+}
+
+func (s *serviceDiscovery) onPeerReleased(peerName string, epoch uint64) {
+	if !s.amILeader.Load() || peerName == "" || epoch == 0 {
+		return
+	}
+	s.barrierMu.Lock()
+	if s.peerReleasedEpochs == nil {
+		s.peerReleasedEpochs = make(map[string]uint64)
+	}
+	s.peerReleasedEpochs[peerName] = epoch
+	satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
+	s.barrierMu.Unlock()
+
+	if satisfied {
+		s.broadcastBarrierReady(epoch)
+	}
+}
+
+func (s *serviceDiscovery) onBarrierReady(epoch uint64) {
+	if epoch == 0 {
+		return
+	}
+	s.barrierMu.Lock()
+	if s.barrierEpoch == 0 || s.barrierEpoch == epoch {
+		s.barrierReadyEpoch = epoch
+		s.notifyBarrierWaitersLocked()
+	}
+	s.barrierMu.Unlock()
+}
+
+func (s *serviceDiscovery) MarkReleased(_ context.Context, epoch uint64) error {
+	if epoch == 0 {
+		return nil
+	}
+	if s.amILeader.Load() {
+		s.barrierMu.Lock()
+		s.selfReleasedEpoch = epoch
+		satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
+		s.barrierMu.Unlock()
+		if satisfied {
+			s.broadcastBarrierReady(epoch)
+		}
+		return nil
+	}
+	leader := s.getLeader()
+	if leader == nil || leader.Client == nil {
+		return nil
+	}
+	if rc, ok := leader.Client.(releaseReportClient); ok {
+		return rc.ReportReleased(epoch)
+	}
+	return nil
+}
+
+func (s *serviceDiscovery) WaitAllReleased(ctx context.Context, epoch uint64) bool {
+	if epoch == 0 {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		s.barrierMu.Lock()
+		if s.barrierCh == nil {
+			s.barrierCh = make(chan struct{})
+		}
+		if s.barrierReadyEpoch == epoch {
+			s.barrierMu.Unlock()
+			return true
+		}
+		if s.barrierEpoch != 0 && s.barrierEpoch != epoch {
+			s.barrierMu.Unlock()
+			return false
+		}
+		waitCh := s.barrierCh
+		s.barrierMu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 func (s *serviceDiscovery) monitorStep() {
 	if !s.amILeader.Load() {
 		return
 	}
 
-	names := s.GetAll()
-	totalMembers := len(names) + 1
+	svcs := s.snapshotSortedServices()
+	totalMembers := len(svcs) + 1
+	selfName := s.getSelfName()
 
-	s.SetInfo(1, totalMembers)
-
-	for index, name := range names {
-		if service, ok := s.services.Load(name); ok && service != nil && service.Client != nil {
-			if err := service.Client.Rebalance(index+2, totalMembers); err != nil {
-				logger.Log.Error("rebalance failed", "client", name, "error", err)
+	if selfName == "" {
+		s.SetInfo(1, totalMembers)
+		for index, svc := range svcs {
+			if svc.Client != nil {
+				if err := svc.Client.Rebalance(index+2, totalMembers); err != nil {
+					logger.Log.Error("rebalance failed", "client", svc.Name, "error", err)
+				}
 			}
 		}
+		return
+	}
+
+	memberIDs := make([]string, 0, totalMembers)
+	memberIDs = append(memberIDs, selfName)
+	expectedFollowers := make([]string, 0, len(svcs))
+	for _, svc := range svcs {
+		memberIDs = append(memberIDs, svc.Name)
+		expectedFollowers = append(expectedFollowers, svc.Name)
+	}
+	slices.Sort(memberIDs)
+
+	effectiveStrategy, hasLegacy := s.negotiateStrategy(svcs)
+	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, memberIDs)
+	satisfied := s.updateLeaderTopology(epoch, memberIDs, expectedFollowers, hasLegacy)
+
+	s.setTopologyInfo(1, totalMembers, selfName, memberIDs, epoch, effectiveStrategy)
+
+	for index, svc := range svcs {
+		if svc.Client == nil {
+			continue
+		}
+		var err error
+		if tc, ok := svc.Client.(topologyRebalanceClient); ok {
+			err = tc.RebalanceTopology(index+2, totalMembers, memberIDs, epoch, effectiveStrategy)
+		} else {
+			err = svc.Client.Rebalance(index+2, totalMembers)
+		}
+		if err != nil {
+			logger.Log.Error("rebalance failed", "client", svc.Name, "error", err)
+		}
+	}
+
+	if satisfied {
+		s.broadcastBarrierReady(epoch)
 	}
 }
 
@@ -315,36 +633,57 @@ func (s *serviceDiscovery) StopMonitor() {
 }
 
 func (s *serviceDiscovery) GetAll() []string {
-	var services []Service
-
-	s.services.Range(func(_ string, service *Service) bool {
-		if service != nil {
-			services = append(services, *service)
-		}
-
-		return true
-	})
-
-	ServiceBy(func(s1, s2 *Service) bool {
-		if s1.ClusterJoinTime == s2.ClusterJoinTime {
-			return s1.Name < s2.Name
-		}
-		return s1.ClusterJoinTime < s2.ClusterJoinTime
-	}).Sort(services)
-
-	names := make([]string, 0, len(services))
-
-	for _, service := range services {
-		names = append(names, service.Name)
+	svcs := s.snapshotSortedServices()
+	names := make([]string, 0, len(svcs))
+	for _, svc := range svcs {
+		names = append(names, svc.Name)
 	}
-
 	return names
 }
 
 func (s *serviceDiscovery) SetInfo(memberNumber int, totalMembers int) {
+	s.setTopologyInfo(memberNumber, totalMembers, "", nil, 0, "")
+}
+
+func (s *serviceDiscovery) setTopologyInfo(
+	memberNumber int,
+	totalMembers int,
+	memberID string,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) {
+	var sortedIDs []string
+	if len(memberIDs) > 0 {
+		sortedIDs = slices.Clone(memberIDs)
+		slices.Sort(sortedIDs)
+	}
+
+	if !s.amILeader.Load() {
+		s.barrierMu.Lock()
+		if epoch == 0 {
+			s.barrierEpoch = 0
+			s.barrierReadyEpoch = 0
+			s.barrierMemberIDs = nil
+			s.notifyBarrierWaitersLocked()
+		} else if s.barrierEpoch != epoch {
+			s.barrierEpoch = epoch
+			s.barrierMemberIDs = slices.Clone(sortedIDs)
+			if s.barrierReadyEpoch != epoch {
+				s.barrierReadyEpoch = 0
+			}
+			s.notifyBarrierWaitersLocked()
+		}
+		s.barrierMu.Unlock()
+	}
+
 	newInfo := &membership.Model{
-		MemberNumber: memberNumber,
-		TotalMembers: totalMembers,
+		MemberNumber:       memberNumber,
+		TotalMembers:       totalMembers,
+		MemberID:           memberID,
+		MemberIDs:          sortedIDs,
+		Epoch:              epoch,
+		AssignmentStrategy: strategy,
 	}
 
 	s.infoMu.Lock()
@@ -353,7 +692,13 @@ func (s *serviceDiscovery) SetInfo(memberNumber int, totalMembers int) {
 	if newInfo.IsChanged(s.info) {
 		s.info = newInfo
 
-		logger.Log.Debug("new info arrived for member", "memberNumber", memberNumber, "totalMembers", totalMembers)
+		logger.Log.Debug(
+			"new info arrived for member",
+			"memberNumber", memberNumber,
+			"totalMembers", totalMembers,
+			"strategy", strategy,
+			"epoch", epoch,
+		)
 
 		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
 	}

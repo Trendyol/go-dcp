@@ -3,6 +3,7 @@ package couchbase
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -25,8 +26,10 @@ const (
 	defaultHeartbeatInterval       = 5 * time.Second
 	defaultDeregisterTimeout       = 5 * time.Second
 	defaultMembershipWatchInterval = time.Second
+	defaultBarrierPollInterval     = 200 * time.Millisecond
 	_type                          = "instance"
 	_heartbeatPath                 = "heartbeatTime"
+	_releasedEpochPath             = "releasedEpoch"
 )
 
 type MembershipMetric struct {
@@ -60,9 +63,16 @@ type cbMembership struct {
 	instanceAll            []byte
 	id                     []byte
 	heartbeatPath          []byte
+	releasedEpochPath      []byte
 	lastIndexCas           gocbcore.Cas
 	earliestExpiryNano     int64
 	consecutiveSelfMissing int
+	barrierMu              sync.Mutex
+	barrierCh              chan struct{}
+	barrierInstances       []Instance
+	barrierMemberIDs       []string
+	barrierEpoch           uint64
+	barrierHasDeparture    bool
 	metricDeadPruned       atomic.Int64
 	metricSelfReregister   atomic.Int64
 	metricErrorHeartbeat   atomic.Int64
@@ -87,18 +97,47 @@ func (h *cbMembership) GetMetric() *MembershipMetric {
 }
 
 type Instance struct {
-	ID              *string `json:"id,omitempty"`
-	Type            string  `json:"type"`
-	HeartbeatTime   int64   `json:"heartbeatTime"`
-	ClusterJoinTime int64   `json:"clusterJoinTime"`
+	ID                 *string `json:"id,omitempty"`
+	Type               string  `json:"type"`
+	AssignmentStrategy string  `json:"assignmentStrategy,omitempty"`
+	HeartbeatTime      int64   `json:"heartbeatTime"`
+	ClusterJoinTime    int64   `json:"clusterJoinTime"`
+	ReleasedEpoch      uint64  `json:"releasedEpoch,omitempty"`
+}
+
+func buildSubdocPath(id []byte, field string) []byte {
+	path := make([]byte, 0, len(id)+1+len(field))
+	path = append(path, id...)
+	path = append(path, '.')
+	path = append(path, field...)
+	return path
 }
 
 func buildHeartbeatPath(id []byte) []byte {
-	path := make([]byte, 0, len(id)+1+len(_heartbeatPath))
-	path = append(path, id...)
-	path = append(path, '.')
-	path = append(path, _heartbeatPath...)
-	return path
+	return buildSubdocPath(id, _heartbeatPath)
+}
+
+func negotiateCBAssignmentStrategy(instances []Instance, fallback string) string {
+	if len(instances) == 0 {
+		return fallback
+	}
+	for _, inst := range instances {
+		if inst.AssignmentStrategy != config.VBucketAssignmentConsistent {
+			return config.VBucketAssignmentRange
+		}
+	}
+	return config.VBucketAssignmentConsistent
+}
+
+func sortedInstanceIDs(instances []Instance) []string {
+	ids := make([]string, 0, len(instances))
+	for _, inst := range instances {
+		if id := instanceIDString(inst); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func effectiveMonitorInterval(cfg *config.CouchbaseMembership) time.Duration {
@@ -297,11 +336,17 @@ func (h *cbMembership) deregisterSelf() {
 func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) error {
 	id := string(h.id)
 
+	strategy := config.VBucketAssignmentConsistent
+	if h.config != nil {
+		strategy = h.config.EffectiveAssignmentStrategy()
+	}
+
 	instance := Instance{
-		ID:              &id,
-		Type:            _type,
-		HeartbeatTime:   clusterJoinTime,
-		ClusterJoinTime: clusterJoinTime,
+		ID:                 &id,
+		Type:               _type,
+		AssignmentStrategy: strategy,
+		HeartbeatTime:      clusterJoinTime,
+		ClusterJoinTime:    clusterJoinTime,
 	}
 	payload, err := sonic.Marshal(instance)
 	if err != nil {
@@ -312,6 +357,118 @@ func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) e
 		ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName,
 		h.instanceAll, h.id, payload, memd.SubdocDocFlagMkDoc,
 	)
+}
+
+func (h *cbMembership) updateBarrierState(instances []Instance, memberIDs []string, epoch uint64) {
+	copied := slices.Clone(instances)
+	h.barrierMu.Lock()
+	if h.barrierEpoch != epoch {
+		h.barrierHasDeparture = membership.HasDepartedMember(h.barrierMemberIDs, memberIDs)
+		h.barrierMemberIDs = slices.Clone(memberIDs)
+		h.barrierEpoch = epoch
+	}
+	h.barrierInstances = copied
+	if h.barrierCh != nil {
+		close(h.barrierCh)
+		h.barrierCh = make(chan struct{})
+	}
+	h.barrierMu.Unlock()
+}
+
+func (h *cbMembership) checkBarrierState(epoch uint64) (allReleased bool, topologyChanged bool, waitCh <-chan struct{}) {
+	h.barrierMu.Lock()
+	defer h.barrierMu.Unlock()
+
+	if h.barrierCh == nil {
+		h.barrierCh = make(chan struct{})
+	}
+	waitCh = h.barrierCh
+
+	if h.barrierEpoch != 0 && h.barrierEpoch != epoch {
+		return false, true, waitCh
+	}
+	// When a peer departed, hold the rebalanceDelay safety window before acquiring its vBuckets.
+	if h.barrierHasDeparture || len(h.barrierInstances) == 0 {
+		return false, false, waitCh
+	}
+	for _, inst := range h.barrierInstances {
+		// Legacy peers without AssignmentStrategy never publish ReleasedEpoch; let rebalanceDelay govern.
+		if inst.AssignmentStrategy == "" {
+			return false, false, waitCh
+		}
+		if inst.ReleasedEpoch != epoch {
+			return false, false, waitCh
+		}
+	}
+	return true, false, waitCh
+}
+
+func (h *cbMembership) MarkReleased(ctx context.Context, epoch uint64) error {
+	if epoch == 0 || h.client == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = h.baseCtx()
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, h.membershipConfig.Timeout)
+	defer cancel()
+
+	var buf [24]byte
+	payload := strconv.AppendUint(buf[:0], epoch, 10)
+
+	path := h.releasedEpochPath
+	if len(path) == 0 {
+		path = buildSubdocPath(h.id, _releasedEpochPath)
+	}
+
+	err := createPathFn(
+		callCtx, h.client.GetMetaAgent(),
+		h.scopeName, h.collectionName, h.instanceAll, path, payload, memd.SubdocDocFlagMkDoc,
+	)
+	if err != nil {
+		logger.Log.Warn("error while publishing released epoch", "epoch", epoch, "error", err)
+		return err
+	}
+	h.triggerMonitor()
+	return nil
+}
+
+func (h *cbMembership) WaitAllReleased(ctx context.Context, epoch uint64) bool {
+	if epoch == 0 {
+		return true
+	}
+	if ctx == nil {
+		ctx = h.baseCtx()
+	}
+
+	pollInterval := defaultBarrierPollInterval
+	if watch := effectiveWatchInterval(h.membershipConfig); watch > 0 && watch < pollInterval {
+		pollInterval = watch
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		allReleased, topologyChanged, waitCh := h.checkBarrierState(epoch)
+		if allReleased {
+			return true
+		}
+		if topologyChanged {
+			return false
+		}
+
+		select {
+		case <-waitCh:
+		case <-ticker.C:
+			h.triggerMonitor()
+		case <-h.stopCh:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 func (h *cbMembership) Close() {
@@ -550,6 +707,7 @@ func (h *cbMembership) monitor() {
 	if len(filteredInstances) == 0 {
 		h.lastIndexCas = 0
 		h.earliestExpiryNano = 0
+		h.updateBarrierState(nil, nil, 0)
 		h.rebalance(filteredInstances)
 		return
 	}
@@ -561,6 +719,15 @@ func (h *cbMembership) monitor() {
 	} else {
 		h.lastIndexCas = data.Cas
 	}
+
+	fallbackStrategy := config.VBucketAssignmentConsistent
+	if h.config != nil {
+		fallbackStrategy = h.config.EffectiveAssignmentStrategy()
+	}
+	effectiveStrategy := negotiateCBAssignmentStrategy(filteredInstances, fallbackStrategy)
+	memberIDs := sortedInstanceIDs(filteredInstances)
+	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, memberIDs)
+	h.updateBarrierState(filteredInstances, memberIDs, epoch)
 
 	if h.isClusterChanged(filteredInstances) || h.getInfo() == nil {
 		if h.rebalance(filteredInstances) {
@@ -595,13 +762,31 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 	}
 
 	h.consecutiveSelfMissing = 0
+	fallbackStrategy := config.VBucketAssignmentConsistent
+	if h.config != nil {
+		fallbackStrategy = h.config.EffectiveAssignmentStrategy()
+	}
+	effectiveStrategy := negotiateCBAssignmentStrategy(instances, fallbackStrategy)
+	memberIDs := sortedInstanceIDs(instances)
+	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, memberIDs)
+
 	newInfo := &membership.Model{
-		MemberNumber: selfOrder,
-		TotalMembers: len(instances),
+		MemberNumber:       selfOrder,
+		TotalMembers:       len(instances),
+		MemberID:           selfID,
+		MemberIDs:          memberIDs,
+		Epoch:              epoch,
+		AssignmentStrategy: effectiveStrategy,
 	}
 
 	if newInfo.IsChanged(h.getInfo()) {
-		logger.Log.Debug("new info arrived for member", "memberNumber", newInfo.MemberNumber, "totalMembers", newInfo.TotalMembers)
+		logger.Log.Debug(
+			"new info arrived for member",
+			"memberNumber", newInfo.MemberNumber,
+			"totalMembers", newInfo.TotalMembers,
+			"strategy", newInfo.AssignmentStrategy,
+			"epoch", newInfo.Epoch,
+		)
 		h.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
 	}
 
@@ -617,6 +802,9 @@ func (h *cbMembership) isClusterChanged(currentActiveInstances []Instance) bool 
 		if instanceIDString(h.lastActiveInstances[i]) != instanceIDString(currentActiveInstances[i]) {
 			return true
 		}
+		if h.lastActiveInstances[i].AssignmentStrategy != currentActiveInstances[i].AssignmentStrategy {
+			return true
+		}
 	}
 	return false
 }
@@ -627,20 +815,22 @@ func NewCBMembership(config *config.Dcp, client Client, bus EventBus.Bus) member
 	id := []byte(uuid.New().String())
 
 	cbm := &cbMembership{
-		infoChan:         make(chan struct{}),
-		stopCh:           make(chan struct{}),
-		triggerMonitorCh: make(chan struct{}, 1),
-		ctx:              ctx,
-		cancel:           cancel,
-		client:           client,
-		id:               id,
-		heartbeatPath:    buildHeartbeatPath(id),
-		instanceAll:      []byte(helpers.Prefix + config.Dcp.Group.Name + ":" + _type + ":members"),
-		bus:              bus,
-		scopeName:        couchbaseMetadataConfig.Scope,
-		collectionName:   couchbaseMetadataConfig.Collection,
-		membershipConfig: config.GetCouchbaseMembership(),
-		config:           config,
+		infoChan:          make(chan struct{}),
+		stopCh:            make(chan struct{}),
+		triggerMonitorCh:  make(chan struct{}, 1),
+		barrierCh:         make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
+		client:            client,
+		id:                id,
+		heartbeatPath:     buildHeartbeatPath(id),
+		releasedEpochPath: buildSubdocPath(id, _releasedEpochPath),
+		instanceAll:       []byte(helpers.Prefix + config.Dcp.Group.Name + ":" + _type + ":members"),
+		bus:               bus,
+		scopeName:         couchbaseMetadataConfig.Scope,
+		collectionName:    couchbaseMetadataConfig.Collection,
+		membershipConfig:  config.GetCouchbaseMembership(),
+		config:            config,
 	}
 
 	cbm.register()

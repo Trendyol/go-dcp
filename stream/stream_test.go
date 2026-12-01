@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2252,6 +2253,324 @@ func TestStream_PointInTimeFiniteMode_HistoricalAndFutureEndTime(t *testing.T) {
 		case <-stopCh:
 		case <-time.After(2 * time.Second):
 			t.Fatal("finite stream did not stop when future endTime elapsed")
+		}
+	})
+}
+
+type fakeRebalanceCoordinator struct {
+	mu           sync.Mutex
+	markedEpochs []uint64
+	waitFn       func(ctx context.Context, epoch uint64) bool
+	onMark       func(epoch uint64)
+}
+
+func (f *fakeRebalanceCoordinator) MarkReleased(_ context.Context, epoch uint64) error {
+	f.mu.Lock()
+	f.markedEpochs = append(f.markedEpochs, epoch)
+	cb := f.onMark
+	f.mu.Unlock()
+	if cb != nil {
+		cb(epoch)
+	}
+	return nil
+}
+
+func (f *fakeRebalanceCoordinator) WaitAllReleased(ctx context.Context, epoch uint64) bool {
+	if f.waitFn != nil {
+		return f.waitFn(ctx, epoch)
+	}
+	return true
+}
+
+func TestStream_CoordinatedRebalanceBarrier(t *testing.T) {
+	t.Run("fast barrier completes far below rebalanceDelay and marks released after closing dropped vbs", func(t *testing.T) {
+		bus := EventBus.New()
+		cfg := &config.Dcp{
+			Metadata:   config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint: config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:               membership.KubernetesHaMembershipType,
+						AssignmentStrategy: config.VBucketAssignmentConsistent,
+						RebalanceDelay:     5 * time.Second,
+					},
+				},
+			},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		}
+
+		const numVBs = 8
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+		for i := range numVBs {
+			seqNos.Store(uint16(i), 0)
+		}
+		mockClient := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+		vbd := NewVBucketDiscovery(mockClient, cfg, numVBs, bus).(*vBucketDiscovery)
+		defer vbd.Close()
+
+		releaseCh := make(chan struct{})
+		var markCount atomic.Int32
+		coord := &fakeRebalanceCoordinator{
+			onMark: func(_ uint64) { markCount.Add(1) },
+			waitFn: func(ctx context.Context, _ uint64) bool {
+				select {
+				case <-releaseCh:
+					return true
+				case <-ctx.Done():
+					return false
+				}
+			},
+		}
+		vbd.SetRebalanceCoordinator(coord)
+
+		e1 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a"})
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber:       1,
+			TotalMembers:       1,
+			MemberID:           "pod-a",
+			MemberIDs:          []string{"pod-a"},
+			Epoch:              e1,
+			AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+
+		stopCh := make(chan struct{})
+		st := NewStream(
+			mockClient, metadata.NewNoopMetadata(cfg, numVBs), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, stopCh, &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.StopPermanently(true)
+
+		// Scale up to 2 members -> releaseForRebalance drops pod-b's vBuckets and calls MarkReleased(e2).
+		e2 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber:       1,
+			TotalMembers:       2,
+			MemberID:           "pod-a",
+			MemberIDs:          []string{"pod-a", "pod-b"},
+			Epoch:              e2,
+			AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+
+		start := time.Now()
+		st.Rebalance()
+
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			close(releaseCh)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if m, _ := st.GetMetric(); m.Rebalance == 1 && !m.Rebalancing {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		elapsed := time.Since(start)
+		if m, _ := st.GetMetric(); m.Rebalance != 1 || m.Rebalancing {
+			t.Fatalf("expected rebalance finished, got metric=%+v", m)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("coordinated rebalance took %s, expected far below 5s rebalanceDelay", elapsed)
+		}
+
+		coord.mu.Lock()
+		marked := slices.Clone(coord.markedEpochs)
+		coord.mu.Unlock()
+		if !slices.Contains(marked, e2) {
+			t.Fatalf("expected MarkReleased(%d), got %v", e2, marked)
+		}
+	})
+
+	t.Run("superseded topology and shutdown cancel active barrier wait cleanly", func(t *testing.T) {
+		bus := EventBus.New()
+		cfg := &config.Dcp{
+			Metadata:   config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint: config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:               membership.KubernetesHaMembershipType,
+						AssignmentStrategy: config.VBucketAssignmentConsistent,
+						RebalanceDelay:     5 * time.Second,
+					},
+				},
+			},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		}
+
+		const numVBs = 8
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+		for i := range numVBs {
+			seqNos.Store(uint16(i), 0)
+		}
+		mockClient := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+		vbd := NewVBucketDiscovery(mockClient, cfg, numVBs, bus).(*vBucketDiscovery)
+		defer vbd.Close()
+
+		e1 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a"})
+		e2 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+		e3 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b", "pod-c"})
+
+		waitingE2 := make(chan struct{})
+		waitingE3 := make(chan struct{})
+		coord := &fakeRebalanceCoordinator{
+			waitFn: func(ctx context.Context, epoch uint64) bool {
+				switch epoch {
+				case e2:
+					close(waitingE2)
+					<-ctx.Done()
+					return false
+				case e3:
+					close(waitingE3)
+					<-ctx.Done()
+					return false
+				default:
+					return true
+				}
+			},
+		}
+		vbd.SetRebalanceCoordinator(coord)
+
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber: 1, TotalMembers: 1, MemberID: "pod-a",
+			MemberIDs: []string{"pod-a"}, Epoch: e1, AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+
+		st := NewStream(
+			mockClient, metadata.NewNoopMetadata(cfg, numVBs), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+
+		// Trigger e2 rebalance and wait until barrier wait is active.
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber: 1, TotalMembers: 2, MemberID: "pod-a",
+			MemberIDs: []string{"pod-a", "pod-b"}, Epoch: e2, AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+		st.Rebalance()
+		select {
+		case <-waitingE2:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for e2 barrier wait")
+		}
+
+		// Supersede with e3 -> e2 wait must cancel immediately and transition to e3 wait without finishing e2.
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber: 1, TotalMembers: 3, MemberID: "pod-a",
+			MemberIDs: []string{"pod-a", "pod-b", "pod-c"}, Epoch: e3, AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+		st.Rebalance()
+		select {
+		case <-waitingE3:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for superseded transition to e3 barrier wait")
+		}
+		if m, _ := st.GetMetric(); m.Rebalance != 0 {
+			t.Fatalf("superseded e2 should not have completed, got Rebalance=%d", m.Rebalance)
+		}
+
+		// Shutdown while blocked on e3 barrier must cancel immediately.
+		stopStart := time.Now()
+		st.StopPermanently(true)
+		if elapsed := time.Since(stopStart); elapsed > time.Second {
+			t.Fatalf("StopPermanently took too long during barrier wait: %s", elapsed)
+		}
+	})
+
+	t.Run("initial Open on multi-member cluster marks released and waits for peer barrier", func(t *testing.T) {
+		bus := EventBus.New()
+		cfg := &config.Dcp{
+			Metadata:   config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint: config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:               membership.KubernetesHaMembershipType,
+						AssignmentStrategy: config.VBucketAssignmentConsistent,
+						RebalanceDelay:     5 * time.Second,
+					},
+				},
+			},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		}
+
+		const numVBs = 8
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+		for i := range numVBs {
+			seqNos.Store(uint16(i), 0)
+		}
+		mockClient := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+		vbd := NewVBucketDiscovery(mockClient, cfg, numVBs, bus).(*vBucketDiscovery)
+		defer vbd.Close()
+
+		e2 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+		barrierGate := make(chan struct{})
+		waitEntered := make(chan struct{})
+		coord := &fakeRebalanceCoordinator{
+			waitFn: func(ctx context.Context, epoch uint64) bool {
+				if epoch == e2 {
+					close(waitEntered)
+					select {
+					case <-barrierGate:
+						return true
+					case <-ctx.Done():
+						return false
+					}
+				}
+				return true
+			},
+		}
+		vbd.SetRebalanceCoordinator(coord)
+
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber: 2, TotalMembers: 2, MemberID: "pod-b",
+			MemberIDs: []string{"pod-a", "pod-b"}, Epoch: e2, AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+
+		st := NewStream(
+			mockClient, metadata.NewNoopMetadata(cfg, numVBs), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+
+		openDone := make(chan struct{})
+		go func() {
+			st.Open()
+			close(openDone)
+		}()
+
+		select {
+		case <-waitEntered:
+		case <-time.After(time.Second):
+			t.Fatal("initial Open did not wait on peer release barrier")
+		}
+
+		// Streams must not be opened before the barrier clears.
+		if st.IsOpen() {
+			t.Fatal("stream opened before peer release barrier cleared")
+		}
+
+		close(barrierGate)
+		select {
+		case <-openDone:
+		case <-time.After(time.Second):
+			t.Fatal("initial Open did not finish after barrier cleared")
+		}
+		defer st.StopPermanently(true)
+
+		coord.mu.Lock()
+		marked := slices.Clone(coord.markedEpochs)
+		coord.mu.Unlock()
+		if !slices.Contains(marked, e2) {
+			t.Fatalf("initial Open did not call MarkReleased(%d), got %v", e2, marked)
 		}
 	})
 }

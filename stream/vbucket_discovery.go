@@ -1,9 +1,10 @@
 package stream
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
 	"sync"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -13,6 +14,7 @@ import (
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/membership"
 	"github.com/asaskevich/EventBus"
+	"github.com/cespare/xxhash/v2"
 )
 
 type VBucketDiscovery interface {
@@ -23,11 +25,14 @@ type VBucketDiscovery interface {
 
 type vBucketDiscovery struct {
 	membership             membership.Membership
+	coordinator            membership.RebalanceCoordinator
 	vBucketDiscoveryMetric *VBucketDiscoveryMetric
 	lastAppliedInfo        *membership.Model
+	closedCh               chan struct{}
 	assignmentStrategy     string
 	vBucketNumber          int
 	mu                     sync.RWMutex
+	closeOnce              sync.Once
 }
 
 // jumpConsistentHash assigns a deterministic bucket in [0, numBuckets) using
@@ -55,8 +60,46 @@ func assignVBucketsConsistent(vBucketNumber, memberNumber, totalMembers int) []u
 	return assigned
 }
 
+func hrwScore(memberID string, vbID uint16, buf []byte) uint64 {
+	buf = append(buf[:0], memberID...)
+	buf = append(buf, 0)
+	buf = binary.BigEndian.AppendUint16(buf, vbID)
+	return xxhash.Sum64(buf)
+}
+
+// assignVBucketsHRW assigns vBuckets using Highest Random Weight (Rendezvous)
+// hashing keyed by stable member IDs. Removing or adding any member moves only
+// that member's ~1/N share; surviving members keep 100% of their open vBuckets.
+func assignVBucketsHRW(vBucketNumber int, selfID string, memberIDs []string) []uint16 {
+	if len(memberIDs) == 0 || selfID == "" {
+		return nil
+	}
+	sortedIDs := slices.Clone(memberIDs)
+	slices.Sort(sortedIDs)
+
+	assigned := make([]uint16, 0, vBucketNumber/len(sortedIDs)+1)
+	var scratch [128]byte
+	for vb := range vBucketNumber {
+		vbID := uint16(vb)
+		bestID := sortedIDs[0]
+		bestScore := hrwScore(bestID, vbID, scratch[:0])
+		for _, id := range sortedIDs[1:] {
+			score := hrwScore(id, vbID, scratch[:0])
+			if score > bestScore {
+				bestScore = score
+				bestID = id
+			}
+		}
+		if bestID == selfID {
+			assigned = append(assigned, vbID)
+		}
+	}
+	return assigned
+}
+
 type VBucketDiscoveryMetric struct {
 	Type                 string
+	AssignmentStrategy   string
 	TotalMembers         int
 	MemberNumber         int
 	VBucketCount         int
@@ -74,17 +117,25 @@ func (s *vBucketDiscovery) Get() []uint16 {
 		return nil
 	}
 
+	effectiveStrategy := s.assignmentStrategy
+	if receivedInfo.AssignmentStrategy != "" {
+		effectiveStrategy = receivedInfo.AssignmentStrategy
+	}
+
 	var readyToStreamVBuckets []uint16
-	if receivedInfo.TotalMembers > s.vBucketNumber {
+	switch {
+	case effectiveStrategy == config.VBucketAssignmentConsistent && len(receivedInfo.MemberIDs) > 0 && receivedInfo.MemberID != "":
+		readyToStreamVBuckets = assignVBucketsHRW(s.vBucketNumber, receivedInfo.MemberID, receivedInfo.MemberIDs)
+	case receivedInfo.TotalMembers > s.vBucketNumber:
 		// Avoid allocating TotalMembers chunks when members exceed vBucket count.
 		if receivedInfo.MemberNumber <= s.vBucketNumber {
 			readyToStreamVBuckets = []uint16{uint16(receivedInfo.MemberNumber - 1)}
 		} else {
 			readyToStreamVBuckets = []uint16{}
 		}
-	} else if s.assignmentStrategy == config.VBucketAssignmentConsistent {
+	case effectiveStrategy == config.VBucketAssignmentConsistent:
 		readyToStreamVBuckets = assignVBucketsConsistent(s.vBucketNumber, receivedInfo.MemberNumber, receivedInfo.TotalMembers)
-	} else {
+	default:
 		vBuckets := make([]uint16, s.vBucketNumber)
 		for i := range s.vBucketNumber {
 			vBuckets[i] = uint16(i)
@@ -104,6 +155,7 @@ func (s *vBucketDiscovery) Get() []uint16 {
 
 	logger.Log.Info(
 		"vbucket range assigned",
+		"strategy", effectiveStrategy,
 		"memberNumber", receivedInfo.MemberNumber,
 		"totalMembers", receivedInfo.TotalMembers,
 		"count", len(readyToStreamVBuckets),
@@ -113,9 +165,14 @@ func (s *vBucketDiscovery) Get() []uint16 {
 
 	s.mu.Lock()
 	s.lastAppliedInfo = &membership.Model{
-		MemberNumber: receivedInfo.MemberNumber,
-		TotalMembers: receivedInfo.TotalMembers,
+		MemberNumber:       receivedInfo.MemberNumber,
+		TotalMembers:       receivedInfo.TotalMembers,
+		MemberID:           receivedInfo.MemberID,
+		MemberIDs:          slices.Clone(receivedInfo.MemberIDs),
+		Epoch:              receivedInfo.Epoch,
+		AssignmentStrategy: effectiveStrategy,
 	}
+	s.vBucketDiscoveryMetric.AssignmentStrategy = effectiveStrategy
 	s.vBucketDiscoveryMetric.TotalMembers = receivedInfo.TotalMembers
 	s.vBucketDiscoveryMetric.MemberNumber = receivedInfo.MemberNumber
 	s.vBucketDiscoveryMetric.AssignedVBucketCount = len(readyToStreamVBuckets)
@@ -124,6 +181,37 @@ func (s *vBucketDiscovery) Get() []uint16 {
 	s.mu.Unlock()
 
 	return readyToStreamVBuckets
+}
+
+func (s *vBucketDiscovery) CurrentEpoch() uint64 {
+	if current := s.membership.GetInfo(); current != nil && current.Epoch != 0 {
+		return current.Epoch
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastAppliedInfo != nil {
+		return s.lastAppliedInfo.Epoch
+	}
+	return 0
+}
+
+func (s *vBucketDiscovery) SetRebalanceCoordinator(coord membership.RebalanceCoordinator) {
+	s.mu.Lock()
+	s.coordinator = coord
+	s.mu.Unlock()
+}
+
+func (s *vBucketDiscovery) RebalanceCoordinator() membership.RebalanceCoordinator {
+	s.mu.RLock()
+	coord := s.coordinator
+	s.mu.RUnlock()
+	if coord != nil {
+		return coord
+	}
+	if mCoord, ok := s.membership.(membership.RebalanceCoordinator); ok {
+		return mCoord
+	}
+	return nil
 }
 
 // HasPendingMembershipChange reports whether membership changed after the last Get() call.
@@ -141,7 +229,16 @@ func (s *vBucketDiscovery) HasPendingMembershipChange() bool {
 	return current.IsChanged(last)
 }
 
+func (s *vBucketDiscovery) Closed() <-chan struct{} {
+	return s.closedCh
+}
+
 func (s *vBucketDiscovery) Close() {
+	s.closeOnce.Do(func() {
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
+	})
 	s.membership.Close()
 	logger.Log.Debug("vbucket discovery closed")
 }
@@ -186,18 +283,17 @@ func NewVBucketDiscovery(client couchbase.Client,
 
 	logger.Log.Debug("vbucket discovery opened", "membershipType", cfg.Dcp.Group.Membership.Type)
 
-	strategy := strings.TrimSpace(cfg.Dcp.Group.Membership.AssignmentStrategy)
-	if strategy == "" {
-		strategy = config.VBucketAssignmentRange
-	}
+	strategy := cfg.EffectiveAssignmentStrategy()
 
 	return &vBucketDiscovery{
 		vBucketNumber:      vBucketNumber,
 		membership:         ms,
+		closedCh:           make(chan struct{}),
 		assignmentStrategy: strategy,
 		vBucketDiscoveryMetric: &VBucketDiscoveryMetric{
-			VBucketCount: vBucketNumber,
-			Type:         cfg.Dcp.Group.Membership.Type,
+			VBucketCount:       vBucketNumber,
+			Type:               cfg.Dcp.Group.Membership.Type,
+			AssignmentStrategy: strategy,
 		},
 	}
 }

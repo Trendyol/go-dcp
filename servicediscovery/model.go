@@ -26,9 +26,10 @@ type Rebalance struct {
 }
 
 type Service struct {
-	Client          Client
-	Name            string
-	ClusterJoinTime int64
+	Client             Client
+	Name               string
+	AssignmentStrategy string
+	ClusterJoinTime    int64
 }
 
 type ServiceBy func(s1, s2 *Service) bool

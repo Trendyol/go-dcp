@@ -65,6 +65,10 @@ type systemEventHandlerSetter interface {
 	SetSystemEventHandler(handler models.SystemEventHandler)
 }
 
+type rebalanceCoordinatorSetter interface {
+	SetRebalanceCoordinator(coord membership.RebalanceCoordinator)
+}
+
 type dcp struct {
 	bus                EventBus.Bus
 	stream             stream.Stream
@@ -187,6 +191,11 @@ func (s *dcp) initMetadata(vBuckets int) {
 func (s *dcp) startOptionalServices(st stream.Stream, vbd stream.VBucketDiscovery) {
 	if s.config.LeaderElection.Enabled {
 		s.serviceDiscovery = servicediscovery.NewServiceDiscovery(s.config, s.bus)
+		if coord, ok := s.serviceDiscovery.(membership.RebalanceCoordinator); ok {
+			if setter, ok := vbd.(rebalanceCoordinatorSetter); ok {
+				setter.SetRebalanceCoordinator(coord)
+			}
+		}
 		s.serviceDiscovery.StartHeartbeat()
 		s.serviceDiscovery.StartMonitor()
 
@@ -400,6 +409,21 @@ func (s *dcp) close() {
 			}
 		}
 
+		if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
+			logger.Log.Debug("unsubscribe skipped", "error", err)
+		}
+		s.bus.WaitAsync()
+
+		// Close streams and flush checkpoints before closing membership or leader election
+		// so peers that detect graceful deregistration resume from committed checkpoints.
+		if st != nil {
+			if stopper, ok := st.(permanentStreamStopper); ok {
+				stopper.StopPermanently(closeWithCancel)
+			} else {
+				st.Close(closeWithCancel)
+			}
+		}
+
 		if s.config.LeaderElection.Enabled {
 			if s.leaderElection != nil {
 				s.leaderElection.Stop()
@@ -409,21 +433,6 @@ func (s *dcp) close() {
 				s.serviceDiscovery.StopHeartbeat()
 				s.serviceDiscovery.RemoveAll()
 				s.serviceDiscovery.RemoveLeader()
-			}
-		}
-
-		if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
-			logger.Log.Debug("unsubscribe skipped", "error", err)
-		}
-		s.bus.WaitAsync()
-
-		// Close streams and flush checkpoints before closing membership so peers that
-		// immediately detect graceful deregistration resume from committed checkpoints.
-		if st != nil {
-			if stopper, ok := st.(permanentStreamStopper); ok {
-				stopper.StopPermanently(closeWithCancel)
-			} else {
-				st.Close(closeWithCancel)
 			}
 		}
 

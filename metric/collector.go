@@ -54,6 +54,7 @@ type metricCollector struct {
 	totalMembers         *prometheus.Desc
 	memberNumber         *prometheus.Desc
 	membershipType       *prometheus.Desc
+	assignmentStrategy   *prometheus.Desc
 	vBucketCount         *prometheus.Desc
 	assignedVBucketCount *prometheus.Desc
 	vBucketRangeStart    *prometheus.Desc
@@ -113,6 +114,7 @@ func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
 		s.totalMembers,
 		s.memberNumber,
 		s.membershipType,
+		s.assignmentStrategy,
 		s.vBucketCount,
 		s.assignedVBucketCount,
 		s.vBucketRangeStart,
@@ -320,6 +322,9 @@ func (s *metricCollector) collectDiscovery(ch chan<- prometheus.Metric) {
 		emitConstMetric(ch, s.totalMembers, prometheus.GaugeValue, float64(vbdMetric.TotalMembers))
 		emitConstMetric(ch, s.memberNumber, prometheus.GaugeValue, float64(vbdMetric.MemberNumber))
 		emitConstMetric(ch, s.membershipType, prometheus.GaugeValue, 1, vbdMetric.Type)
+		if vbdMetric.AssignmentStrategy != "" {
+			emitConstMetric(ch, s.assignmentStrategy, prometheus.GaugeValue, 1, vbdMetric.AssignmentStrategy)
+		}
 		emitConstMetric(ch, s.vBucketCount, prometheus.GaugeValue, float64(vbdMetric.VBucketCount))
 		emitConstMetric(ch, s.assignedVBucketCount, prometheus.GaugeValue, float64(vbdMetric.AssignedVBucketCount))
 		emitConstMetric(ch, s.vBucketRangeStart, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeStart))
@@ -426,6 +431,7 @@ func NewMetricCollectorWithLabels(
 		totalMembers:          desc("total_members", "current", "Total members"),
 		memberNumber:          desc("member_number", "current", "Member number"),
 		membershipType:        desc("membership_type", "current", "Membership type", "type"),
+		assignmentStrategy:    desc("vbucket_assignment_strategy", "current", "Effective vBucket assignment strategy", "strategy"),
 		vBucketCount:          desc("vbucket_count", "current", "Total bucket vBucket count"),
 		assignedVBucketCount:  desc("assigned_vbucket_count", "current", "Number of vBuckets assigned to this member"),
 		vBucketRangeStart:     desc("vbucket_range_start", "current", "VBucket range start"),

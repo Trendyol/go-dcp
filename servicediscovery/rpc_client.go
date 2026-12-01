@@ -62,22 +62,32 @@ func WithClientServiceDiscovery(sd ServiceDiscovery) ClientOption {
 	}
 }
 
+// WithClientAssignmentStrategy advertises this follower's configured vBucket
+// assignment strategy during Register so the leader can negotiate a cluster-wide
+// strategy across mixed-version rolling upgrades.
+func WithClientAssignmentStrategy(strategy string) ClientOption {
+	return func(c *client) {
+		c.assignmentStrategy = strategy
+	}
+}
+
 type client struct {
-	conn             *grpc.ClientConn
-	session          *bidiSession
-	serviceDiscovery ServiceDiscovery
-	myIdentity       *models.Identity
-	targetIdentity   *models.Identity
-	tlsConfig        *tls.Config
-	tlsOpts          config.RPCTLS
-	port             int
-	dialTimeout      time.Duration
-	callTimeout      time.Duration
-	dialRetryDelay   time.Duration
-	callRetryDelay   time.Duration
-	mu               sync.Mutex
-	connected        bool
-	closed           bool
+	conn               *grpc.ClientConn
+	session            *bidiSession
+	serviceDiscovery   ServiceDiscovery
+	myIdentity         *models.Identity
+	targetIdentity     *models.Identity
+	tlsConfig          *tls.Config
+	tlsOpts            config.RPCTLS
+	assignmentStrategy string
+	port               int
+	dialTimeout        time.Duration
+	callTimeout        time.Duration
+	dialRetryDelay     time.Duration
+	callRetryDelay     time.Duration
+	mu                 sync.Mutex
+	connected          bool
+	closed             bool
 }
 
 func (c *client) resolveTransportCredentials() (credentials.TransportCredentials, error) {
@@ -136,15 +146,23 @@ func (c *client) handleIncomingRequest(_ *bidiSession, req *sessionMessage) *ses
 			}
 		}
 		if c.serviceDiscovery != nil {
-			c.serviceDiscovery.SetInfo(int(req.MemberNumber), int(req.TotalMembers))
+			applyIncomingRebalance(c.serviceDiscovery, c.myIdentity, req)
 		}
 		return &sessionMessage{
 			Kind: messageKindRebalanceResponse,
 			From: c.myIdentity,
 			OK:   true,
 		}
+	case messageKindBarrierReady:
+		if req.Epoch != 0 && c.serviceDiscovery != nil {
+			if notifier, ok := c.serviceDiscovery.(barrierReadyNotifier); ok {
+				notifier.onBarrierReady(req.Epoch)
+			}
+		}
+		return nil
 	case messageKindUnspecified, messageKindPingResponse, messageKindRegisterRequest,
-		messageKindRegisterResponse, messageKindRebalanceResponse, messageKindClose:
+		messageKindRegisterResponse, messageKindRebalanceResponse, messageKindClose,
+		messageKindReleasedReport:
 		return nil
 	default:
 		return nil
@@ -379,9 +397,10 @@ func (c *client) Ping() error {
 func (c *client) Register() error {
 	return c.call(func() *sessionMessage {
 		return &sessionMessage{
-			Kind:     messageKindRegisterRequest,
-			From:     c.myIdentity,
-			Identity: c.myIdentity,
+			Kind:               messageKindRegisterRequest,
+			From:               c.myIdentity,
+			Identity:           c.myIdentity,
+			AssignmentStrategy: c.assignmentStrategy,
 		}
 	}, "Register")
 }
@@ -395,6 +414,40 @@ func (c *client) Rebalance(memberNumber int, totalMembers int) error {
 			TotalMembers: int32(totalMembers),
 		}
 	}, "Rebalance")
+}
+
+func (c *client) RebalanceTopology(
+	memberNumber int,
+	totalMembers int,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) error {
+	return c.call(func() *sessionMessage {
+		return &sessionMessage{
+			Kind:               messageKindRebalanceRequest,
+			From:               c.myIdentity,
+			MemberNumber:       int32(memberNumber),
+			TotalMembers:       int32(totalMembers),
+			MemberIDs:          memberIDs,
+			Epoch:              epoch,
+			AssignmentStrategy: strategy,
+		}
+	}, "Rebalance")
+}
+
+func (c *client) ReportReleased(epoch uint64) error {
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil || sess.isClosed() {
+		return errors.New("rpc client is not connected")
+	}
+	return sess.send(&sessionMessage{
+		Kind:  messageKindReleasedReport,
+		From:  c.myIdentity,
+		Epoch: epoch,
+	})
 }
 
 func NewClient(port int, myIdentity *models.Identity, targetIdentity *models.Identity, opts ...ClientOption) (Client, error) {

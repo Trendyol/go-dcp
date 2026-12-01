@@ -11,24 +11,47 @@ import (
 )
 
 func TestVBucketDiscovery_StaticAndMetric(t *testing.T) {
-	cfg := &config.Dcp{}
-	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
-	cfg.Dcp.Group.Membership.MemberNumber = 2
-	cfg.Dcp.Group.Membership.TotalMembers = 4
+	t.Run("explicit range strategy", func(t *testing.T) {
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentRange
+		cfg.Dcp.Group.Membership.MemberNumber = 2
+		cfg.Dcp.Group.Membership.TotalMembers = 4
 
-	vbd := NewVBucketDiscovery(nil, cfg, 16, EventBus.New())
-	defer vbd.Close()
+		vbd := NewVBucketDiscovery(nil, cfg, 16, EventBus.New())
+		defer vbd.Close()
 
-	vbIDs := vbd.Get()
-	if len(vbIDs) != 4 || vbIDs[0] != 4 || vbIDs[3] != 7 {
-		t.Fatalf("unexpected vbIDs: %v", vbIDs)
-	}
+		vbIDs := vbd.Get()
+		if len(vbIDs) != 4 || vbIDs[0] != 4 || vbIDs[3] != 7 {
+			t.Fatalf("unexpected vbIDs: %v", vbIDs)
+		}
 
-	m := vbd.GetMetric()
-	if m.Type != membership.StaticMembershipType || m.TotalMembers != 4 || m.MemberNumber != 2 ||
-		m.VBucketCount != 16 || m.AssignedVBucketCount != 4 || m.VBucketRangeStart != 4 || m.VBucketRangeEnd != 7 {
-		t.Fatalf("unexpected metric: %+v", m)
-	}
+		m := vbd.GetMetric()
+		if m.Type != membership.StaticMembershipType || m.AssignmentStrategy != config.VBucketAssignmentRange ||
+			m.TotalMembers != 4 || m.MemberNumber != 2 ||
+			m.VBucketCount != 16 || m.AssignedVBucketCount != 4 || m.VBucketRangeStart != 4 || m.VBucketRangeEnd != 7 {
+			t.Fatalf("unexpected metric: %+v", m)
+		}
+	})
+
+	t.Run("default consistent strategy", func(t *testing.T) {
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.MemberNumber = 2
+		cfg.Dcp.Group.Membership.TotalMembers = 4
+
+		vbd := NewVBucketDiscovery(nil, cfg, 16, EventBus.New())
+		defer vbd.Close()
+
+		vbIDs := vbd.Get()
+		if len(vbIDs) == 0 {
+			t.Fatal("expected non-empty consistent vbIDs")
+		}
+		m := vbd.GetMetric()
+		if m.AssignmentStrategy != config.VBucketAssignmentConsistent || m.AssignedVBucketCount != len(vbIDs) {
+			t.Fatalf("unexpected default consistent metric: %+v", m)
+		}
+	})
 }
 
 func TestVBucketDiscovery_DynamicAndHaAndConcurrent(t *testing.T) {
@@ -37,6 +60,7 @@ func TestVBucketDiscovery_DynamicAndHaAndConcurrent(t *testing.T) {
 			bus := EventBus.New()
 			cfg := &config.Dcp{}
 			cfg.Dcp.Group.Membership.Type = mType
+			cfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentRange
 
 			vbd := NewVBucketDiscovery(nil, cfg, 8, bus)
 			defer vbd.Close()
@@ -156,5 +180,97 @@ func TestVBucketDiscovery_ConsistentAssignmentMinimalMovement(t *testing.T) {
 		if o4[vb] != 4 && o3[vb] != o4[vb] {
 			t.Fatalf("vb %d on surviving member %d moved to %d on scale down 4->3", vb, o4[vb], o3[vb])
 		}
+	}
+}
+
+func TestVBucketDiscovery_HRWAssignmentAndLeaderCrashZeroChurn(t *testing.T) {
+	const numVBs = 1024
+
+	ownerMap := func(memberIDs []string, strategy string) map[uint16]string {
+		owners := make(map[uint16]string, numVBs)
+		for idx, id := range memberIDs {
+			bus := EventBus.New()
+			cfg := &config.Dcp{}
+			cfg.Dcp.Group.Membership.Type = membership.KubernetesHaMembershipType
+			vbd := NewVBucketDiscovery(nil, cfg, numVBs, bus)
+			bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+				MemberNumber:       idx + 1,
+				TotalMembers:       len(memberIDs),
+				MemberID:           id,
+				MemberIDs:          memberIDs,
+				Epoch:              membership.ComputeTopologyEpoch(strategy, memberIDs),
+				AssignmentStrategy: strategy,
+			})
+			bus.WaitAsync()
+
+			ids := vbd.Get()
+			vbd.Close()
+
+			for i, vb := range ids {
+				if i > 0 && vb <= ids[i-1] {
+					t.Fatalf("vbIDs not sorted for %s", id)
+				}
+				if prev, dup := owners[vb]; dup {
+					t.Fatalf("duplicate owner for vb %d: %s and %s", vb, prev, id)
+				}
+				owners[vb] = id
+			}
+		}
+		if len(owners) != numVBs {
+			t.Fatalf("assigned %d vBuckets, want %d", len(owners), numVBs)
+		}
+		return owners
+	}
+
+	initial := []string{"pod-a", "pod-b", "pod-c", "pod-d"}
+	oInitial := ownerMap(initial, config.VBucketAssignmentConsistent)
+
+	// Leader / Member 1 ("pod-a") crashes: surviving pods b, c, d keep 100% of their vBuckets!
+	afterLeaderCrash := []string{"pod-b", "pod-c", "pod-d"}
+	oCrash := ownerMap(afterLeaderCrash, config.VBucketAssignmentConsistent)
+	for vb := range uint16(numVBs) {
+		if oInitial[vb] != "pod-a" && oCrash[vb] != oInitial[vb] {
+			t.Fatalf("HRW survivor churn: vb %d moved %s -> %s when leader pod-a crashed", vb, oInitial[vb], oCrash[vb])
+		}
+	}
+
+	// Scale up by adding "pod-e": 0 vBuckets move between surviving pods a..d.
+	scaledUp := []string{"pod-a", "pod-b", "pod-c", "pod-d", "pod-e"}
+	oScaleUp := ownerMap(scaledUp, config.VBucketAssignmentConsistent)
+	movedToE := 0
+	for vb := range uint16(numVBs) {
+		if oInitial[vb] != oScaleUp[vb] {
+			if oScaleUp[vb] != "pod-e" {
+				t.Fatalf("HRW scale-up churn: vb %d moved %s -> %s instead of pod-e", vb, oInitial[vb], oScaleUp[vb])
+			}
+			movedToE++
+		}
+	}
+	if movedToE < 150 || movedToE > 260 {
+		t.Fatalf("unexpected HRW share for pod-e: %d (want ~205)", movedToE)
+	}
+
+	// Rolling-upgrade fallback: negotiated strategy="range" overrides default consistent.
+	bus := EventBus.New()
+	cfg := &config.Dcp{}
+	cfg.Dcp.Group.Membership.Type = membership.KubernetesHaMembershipType
+	vbd := NewVBucketDiscovery(nil, cfg, 16, bus)
+	defer vbd.Close()
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+		MemberNumber:       2,
+		TotalMembers:       4,
+		MemberID:           "pod-b",
+		MemberIDs:          initial,
+		Epoch:              42,
+		AssignmentStrategy: config.VBucketAssignmentRange,
+	})
+	bus.WaitAsync()
+
+	got := vbd.Get()
+	if len(got) != 4 || got[0] != 4 || got[3] != 7 {
+		t.Fatalf("negotiated range fallback returned %v, want [4 5 6 7]", got)
+	}
+	if m := vbd.GetMetric(); m.AssignmentStrategy != config.VBucketAssignmentRange {
+		t.Fatalf("metric strategy = %q, want range", m.AssignmentStrategy)
 	}
 }

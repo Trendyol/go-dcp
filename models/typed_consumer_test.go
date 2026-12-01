@@ -11,7 +11,7 @@ import (
 )
 
 func buildTestXattrSection(pairs [][2]string) []byte {
-	var out []byte
+	out := make([]byte, 0, len(pairs)*16)
 	for _, p := range pairs {
 		pairLen := uint32(len(p[0]) + 1 + len(p[1]) + 1)
 		out = binary.BigEndian.AppendUint32(out, pairLen)

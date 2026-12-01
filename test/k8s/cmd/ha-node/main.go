@@ -24,13 +24,17 @@ import (
 )
 
 type nodeState struct {
-	PodName       string   `json:"podName"`
-	PodIP         string   `json:"podIP"`
-	Services      []string `json:"services"`
-	RPCPort       int      `json:"rpcPort"`
-	MemberNumber  int      `json:"memberNumber"`
-	TotalMembers  int      `json:"totalMembers"`
-	RPCTLSEnabled bool     `json:"rpcTLSEnabled"`
+	PodName            string   `json:"podName"`
+	PodIP              string   `json:"podIP"`
+	MemberID           string   `json:"memberID"`
+	AssignmentStrategy string   `json:"assignmentStrategy"`
+	Services           []string `json:"services"`
+	MemberIDs          []string `json:"memberIDs"`
+	Epoch              uint64   `json:"epoch"`
+	RPCPort            int      `json:"rpcPort"`
+	MemberNumber       int      `json:"memberNumber"`
+	TotalMembers       int      `json:"totalMembers"`
+	RPCTLSEnabled      bool     `json:"rpcTLSEnabled"`
 }
 
 const configPath = "/app/config.yml"
@@ -105,6 +109,10 @@ func main() {
 		if m != nil {
 			st.MemberNumber = m.MemberNumber
 			st.TotalMembers = m.TotalMembers
+			st.MemberID = m.MemberID
+			st.MemberIDs = m.MemberIDs
+			st.AssignmentStrategy = m.AssignmentStrategy
+			st.Epoch = m.Epoch
 		}
 
 		w.Header().Set("Content-Type", "application/json")

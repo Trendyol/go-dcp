@@ -29,6 +29,7 @@ const (
 	stateChangedReopenDelay = 50 * time.Millisecond
 	resyncCloseTimeout      = 10 * time.Second
 	resyncPendingEndTimeout = 5 * time.Second
+	barrierMarkTimeout      = 5 * time.Second
 )
 
 type Stream interface {
@@ -59,6 +60,18 @@ type checkpointVBSetter interface {
 
 type persistSeqNoUUIDSetter interface {
 	SetPersistSeqNoWithUUID(vbUUID gocbcore.VbUUID, seqNo gocbcore.SeqNo)
+}
+
+type epochProvider interface {
+	CurrentEpoch() uint64
+}
+
+type rebalanceCoordinatorProvider interface {
+	RebalanceCoordinator() membership.RebalanceCoordinator
+}
+
+type discoveryCloseNotifier interface {
+	Closed() <-chan struct{}
 }
 
 type Metric struct {
@@ -305,6 +318,7 @@ type stream struct {
 	collectionRegistry           *couchbase.CollectionRegistry
 	config                       *config.Dcp
 	rebalanceTimer               *time.Timer
+	rebalanceBarrierCancel       context.CancelFunc
 	vbIDRange                    *models.VbIDRange
 	assignedVBs                  []bool
 	dirtyOffsets                 *wrapper.ConcurrentSwissMap[uint16, bool]
@@ -775,6 +789,51 @@ func (s *stream) onStreamOpen(res couchbase.StreamOpenResult) {
 	}
 }
 
+func (s *stream) updateOffsetSlotLocked(
+	vbID uint16,
+	offset *models.Offset,
+	dirty bool,
+	table []vbOffsetSlot,
+	offsets *wrapper.ConcurrentSwissMap[uint16, *models.Offset],
+	observers *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer],
+) (models.EventOffset, bool) {
+	candVal := models.EventOffsetFromOffset(offset)
+	slot := &table[vbID]
+	slot.mu.Lock()
+	if slot.set && s.isStaleOffsetValue(vbID, observers, slot.offset, candVal) {
+		slot.mu.Unlock()
+		return candVal, false
+	}
+	slot.offset = candVal
+	slot.set = true
+	slot.version++
+	slot.syncedVersion = slot.version
+	if dirty {
+		slot.dirty = true
+	}
+	slot.mu.Unlock()
+
+	offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
+		if found && s.isStaleOffset(vbID, observers, current, offset) {
+			return current, false
+		}
+		return offset, true
+	})
+	return candVal, true
+}
+
+func (s *stream) markDirtyOffset(vbID uint16, dirtyOffsets *wrapper.ConcurrentSwissMap[uint16, bool]) {
+	dirtyOffsets.StoreIf(vbID, func(p bool, f bool) (v bool, s bool) {
+		if !f || !p {
+			return true, true
+		}
+		return p, false
+	})
+	if !s.anyDirtyOffset.Load() {
+		s.anyDirtyOffset.Store(true)
+	}
+}
+
 func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 	s.stateMu.RLock()
 	offsets := s.offsets
@@ -791,29 +850,11 @@ func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 	var candVal models.EventOffset
 	updated := false
 	if table != nil && int(vbID) < len(table) && offset != nil {
-		candVal = models.EventOffsetFromOffset(offset)
-		slot := &table[vbID]
-		slot.mu.Lock()
-		if slot.set && s.isStaleOffsetValue(vbID, observers, slot.offset, candVal) {
-			slot.mu.Unlock()
+		candVal, updated = s.updateOffsetSlotLocked(vbID, offset, dirty, table, offsets, observers)
+		if !updated {
 			s.stateMu.RUnlock()
 			return
 		}
-		slot.offset = candVal
-		slot.set = true
-		slot.version++
-		slot.syncedVersion = slot.version
-		if dirty {
-			slot.dirty = true
-		}
-		slot.mu.Unlock()
-		updated = true
-		offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
-			if found && s.isStaleOffset(vbID, observers, current, offset) {
-				return current, false
-			}
-			return offset, true
-		})
 	} else {
 		offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
 			if found && s.isStaleOffset(vbID, observers, current, offset) {
@@ -825,15 +866,7 @@ func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 	}
 
 	if updated && dirty {
-		dirtyOffsets.StoreIf(vbID, func(p bool, f bool) (v bool, s bool) {
-			if !f || !p {
-				return true, true
-			}
-			return p, false
-		})
-		if !s.anyDirtyOffset.Load() {
-			s.anyDirtyOffset.Store(true)
-		}
+		s.markDirtyOffset(vbID, dirtyOffsets)
 	}
 	s.stateMu.RUnlock()
 
@@ -1588,6 +1621,12 @@ func (s *stream) waitBeforeStateChangedReopen(ctx context.Context, endErr error,
 	}
 }
 
+func (s *stream) isReopenAborted(ctx context.Context, vbID uint16, lifecycle *streamLifecycle) bool {
+	return s.closed.Load() ||
+		(lifecycle != nil && (lifecycle.isClosing() || lifecycle.isVBRemoved(vbID))) ||
+		ctx.Err() != nil
+}
+
 func (s *stream) reopenStream(vbID uint16, endErr error, lifecycle *streamLifecycle) {
 	if lifecycle != nil {
 		vbMu := lifecycle.vbLock(vbID)
@@ -1614,7 +1653,7 @@ func (s *stream) reopenStream(vbID uint16, endErr error, lifecycle *streamLifecy
 	}
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		if s.closed.Load() || (lifecycle != nil && (lifecycle.isClosing() || lifecycle.isVBRemoved(vbID))) || ctx.Err() != nil {
+		if s.isReopenAborted(ctx, vbID, lifecycle) {
 			logger.Log.Debug("re-open stream aborted because stream is closing", "vbID", vbID)
 			return
 		}
@@ -1630,7 +1669,7 @@ func (s *stream) reopenStream(vbID uint16, endErr error, lifecycle *streamLifecy
 			return
 		}
 
-		if s.closed.Load() || (lifecycle != nil && (lifecycle.isClosing() || lifecycle.isVBRemoved(vbID))) || ctx.Err() != nil {
+		if s.isReopenAborted(ctx, vbID, lifecycle) {
 			logger.Log.Debug("re-open stream aborted because stream is closing", "vbID", vbID, "error", err)
 			return
 		}
@@ -1745,7 +1784,7 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 func (s *stream) Open() {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	s.openLocked()
+	s.openLocked(true)
 }
 
 func (s *stream) newEventDispatcherForVBuckets(vbCount int) *eventDispatcher {
@@ -1875,7 +1914,46 @@ func (s *stream) buildObservers(
 	return observers
 }
 
-func (s *stream) openLocked() {
+func (s *stream) resolveRollbackDisabled() bool {
+	// Determine rollback mitigation disable state BEFORE constructing observers so
+	// ephemeral buckets never block inside observer.waitRollbackMitigation.
+	rollbackDisabled := s.isRollbackMitigationDisabled()
+	if !rollbackDisabled && s.bucketInfo != nil && s.bucketInfo.IsEphemeral() {
+		logger.Log.Info("rollback mitigation is disabled for ephemeral bucket")
+		s.rollbackMitigationDisabled.Store(true)
+		return true
+	}
+	return rollbackDisabled
+}
+
+func (s *stream) startRollbackMitigationLocked(vbIDs []uint16, rollbackDisabled bool) {
+	if rollbackDisabled || len(vbIDs) == 0 {
+		return
+	}
+	rm := couchbase.NewRollbackMitigation(s.client, s.config, vbIDs, s.dispatchPersistSeqNo)
+	if setter, ok := rm.(couchbase.PersistSeqNoValueDispatcherSetter); ok {
+		setter.SetPersistSeqNoValueDispatcher(s.dispatchPersistSeqNoValue)
+	}
+	s.stateMu.Lock()
+	s.rollbackMitigation = rm
+	s.stateMu.Unlock()
+	rm.Start()
+}
+
+func (s *stream) openAssignedStreamsLocked(vbIDs []uint16, lifecycle *streamLifecycle) {
+	if len(vbIDs) == 0 {
+		return
+	}
+	if s.collectionRegistry != nil && !s.collectionRegistry.HasActiveTargets() {
+		logger.Log.Warn("no active subscribed collections or scope remaining; skipping stream open")
+		lifecycle.activeStreams.Store(0)
+		s.activeStreams.Store(0)
+		return
+	}
+	s.openAllStreams(vbIDs, lifecycle)
+}
+
+func (s *stream) openLocked(waitBarrier bool) {
 	if s.closed.Load() {
 		return
 	}
@@ -1893,6 +1971,13 @@ func (s *stream) openLocked() {
 		return
 	}
 
+	if waitBarrier {
+		s.coordinateInitialOpen()
+		if s.closed.Load() || s.isDiscoveryClosed() {
+			return
+		}
+	}
+
 	vbIDRange := vbRangeFromSlice(vbIDs)
 	assignedVBs := makeAssignedVBSet(vBuckets, vbIDs)
 
@@ -1904,15 +1989,7 @@ func (s *stream) openLocked() {
 	cp := NewCheckpoint(s, vbIDs, s.client, s.metadata, s.config, latestSeqNoInitializer)
 	offsets, dirtyOffsets, anyDirtyOffset := cp.Load()
 
-	// Determine rollback mitigation disable state BEFORE constructing observers so
-	// ephemeral buckets never block inside observer.waitRollbackMitigation.
-	rollbackDisabled := s.isRollbackMitigationDisabled()
-	if !rollbackDisabled && s.bucketInfo != nil && s.bucketInfo.IsEphemeral() {
-		logger.Log.Info("rollback mitigation is disabled for ephemeral bucket")
-		s.rollbackMitigationDisabled.Store(true)
-		rollbackDisabled = true
-	}
-
+	rollbackDisabled := s.resolveRollbackDisabled()
 	eventDisp := s.newEventDispatcherForVBuckets(len(vbIDs))
 	observers := s.buildObservers(vBuckets, offsets, rollbackDisabled, lifecycle, eventDisp)
 
@@ -1945,26 +2022,8 @@ func (s *stream) openLocked() {
 	s.eventDispatcher = eventDisp
 	s.stateMu.Unlock()
 
-	if !rollbackDisabled && len(vbIDs) > 0 {
-		rm := couchbase.NewRollbackMitigation(s.client, s.config, vbIDs, s.dispatchPersistSeqNo)
-		if setter, ok := rm.(couchbase.PersistSeqNoValueDispatcherSetter); ok {
-			setter.SetPersistSeqNoValueDispatcher(s.dispatchPersistSeqNoValue)
-		}
-		s.stateMu.Lock()
-		s.rollbackMitigation = rm
-		s.stateMu.Unlock()
-		rm.Start()
-	}
-
-	if len(vbIDs) > 0 {
-		if s.collectionRegistry != nil && !s.collectionRegistry.HasActiveTargets() {
-			logger.Log.Warn("no active subscribed collections or scope remaining; skipping stream open")
-			lifecycle.activeStreams.Store(0)
-			s.activeStreams.Store(0)
-		} else {
-			s.openAllStreams(vbIDs, lifecycle)
-		}
-	}
+	s.startRollbackMitigationLocked(vbIDs, rollbackDisabled)
+	s.openAssignedStreamsLocked(vbIDs, lifecycle)
 
 	if s.closed.Load() || lifecycle.isClosing() {
 		go s.wait(lifecycle)
@@ -2277,7 +2336,86 @@ func (s *stream) acquireAddedVBucketsLocked(added, desired []uint16) {
 	logger.Log.Info("incremental rebalance acquired vbuckets", "added", len(added), "total", len(desired))
 }
 
-func (s *stream) releaseForRebalance() {
+func (s *stream) currentMembershipEpoch() uint64 {
+	if p, ok := s.vBucketDiscovery.(epochProvider); ok {
+		return p.CurrentEpoch()
+	}
+	return 0
+}
+
+func (s *stream) rebalanceCoordinator() membership.RebalanceCoordinator {
+	if p, ok := s.vBucketDiscovery.(rebalanceCoordinatorProvider); ok {
+		return p.RebalanceCoordinator()
+	}
+	return nil
+}
+
+func (s *stream) isDiscoveryClosed() bool {
+	if n, ok := s.vBucketDiscovery.(discoveryCloseNotifier); ok {
+		if ch := n.Closed(); ch != nil {
+			select {
+			case <-ch:
+				return true
+			default:
+			}
+		}
+	}
+	return false
+}
+
+func (s *stream) newBarrierContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	var vbdClosed <-chan struct{}
+	if n, ok := s.vBucketDiscovery.(discoveryCloseNotifier); ok {
+		vbdClosed = n.Closed()
+	}
+	closedCh := s.closedCh
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+		case <-closedCh:
+			cancel()
+		case <-vbdClosed:
+			cancel()
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-done
+	}
+}
+
+func (s *stream) coordinateInitialOpen() {
+	coord := s.rebalanceCoordinator()
+	epoch := s.currentMembershipEpoch()
+	if coord == nil || epoch == 0 {
+		return
+	}
+
+	markCtx, markCancel := s.newBarrierContext(barrierMarkTimeout)
+	if err := coord.MarkReleased(markCtx, epoch); err != nil {
+		logger.Log.Warn("failed to mark initial open released epoch", "epoch", epoch, "error", err)
+	}
+	markCancel()
+
+	delay := s.rebalanceDelay()
+	if delay <= 0 {
+		return
+	}
+	if m := s.vBucketDiscovery.GetMetric(); m != nil && m.TotalMembers <= 1 {
+		return
+	}
+
+	waitCtx, waitCancel := s.newBarrierContext(delay)
+	defer waitCancel()
+	if coord.WaitAllReleased(waitCtx, epoch) {
+		logger.Log.Info("initial rebalance barrier satisfied", "epoch", epoch)
+	}
+}
+
+func (s *stream) releaseForRebalance() uint64 {
 	if !s.canIncrementalRebalanceLocked() {
 		s.stateMu.RLock()
 		lifecycle := s.lifecycle
@@ -2316,8 +2454,19 @@ func (s *stream) releaseForRebalance() {
 		}
 		s.closeLocked(false)
 	}
+	epoch := s.currentMembershipEpoch()
 	s.opMu.Unlock()
+
+	if coord := s.rebalanceCoordinator(); coord != nil && epoch != 0 && !s.closed.Load() {
+		markCtx, markCancel := s.newBarrierContext(barrierMarkTimeout)
+		if err := coord.MarkReleased(markCtx, epoch); err != nil {
+			logger.Log.Warn("failed to mark rebalance released epoch", "epoch", epoch, "error", err)
+		}
+		markCancel()
+	}
+
 	s.eventHandler.AfterRebalanceStart()
+	return epoch
 }
 
 func (s *stream) reconcileForRebalance() {
@@ -2328,7 +2477,7 @@ func (s *stream) reconcileForRebalance() {
 		return
 	}
 	if !s.canIncrementalRebalanceLocked() {
-		s.openLocked()
+		s.openLocked(false)
 		return
 	}
 
@@ -2350,7 +2499,7 @@ func (s *stream) reconcileForRebalance() {
 			lifecycle.markClosing()
 		}
 		s.closeLocked(false)
-		s.openLocked()
+		s.openLocked(false)
 		return
 	}
 	if len(removed) > 0 {
@@ -2378,7 +2527,14 @@ func (s *stream) tryReschedulePendingRebalance() bool {
 	}
 
 	delay := s.rebalanceDelay()
-	if s.rebalanceTimer != nil && s.rebalanceTimer.Stop() {
+	switch {
+	case s.rebalanceBarrierCancel != nil:
+		s.rebalancePending = true
+		cancel := s.rebalanceBarrierCancel
+		s.rebalanceBarrierCancel = nil
+		cancel()
+		logger.Log.Info("coordinated rebalance barrier canceled for updated topology")
+	case s.rebalanceTimer != nil && s.rebalanceTimer.Stop():
 		if s.IsOpen() {
 			s.rebalanceTimer = nil
 			logger.Log.Info("incremental rebalance timer stopped for updated release")
@@ -2386,7 +2542,7 @@ func (s *stream) tryReschedulePendingRebalance() bool {
 		}
 		s.rebalanceTimer.Reset(delay)
 		logger.Log.Info("latest rebalance time is resetted")
-	} else {
+	default:
 		// Timer already fired or rebalance is currently opening; coalesce into one follow-up pass.
 		s.rebalancePending = true
 		logger.Log.Info("rebalance already in progress, coalescing follow-up rebalance")
@@ -2404,7 +2560,7 @@ func (s *stream) Rebalance() {
 	}
 
 	logger.Log.Info("rebalance starting")
-	s.releaseForRebalance()
+	epoch := s.releaseForRebalance()
 
 	s.rebalanceStateMu.Lock()
 	if s.closed.Load() {
@@ -2412,21 +2568,114 @@ func (s *stream) Rebalance() {
 		s.rebalancing.Store(false)
 		s.rebalancePending = false
 		s.rebalanceTimer = nil
+		s.rebalanceBarrierCancel = nil
 		s.rebalanceStateMu.Unlock()
 		s.rebalanceWg.Done()
 		return
 	}
 
 	delay := s.rebalanceDelay()
-	// Any Rebalance() that arrived during releaseForRebalance() is already covered by this timer.
+	// Any Rebalance() that arrived during releaseForRebalance() is already covered by this wait/timer.
 	s.rebalancePending = false
-	s.rebalanceTimer = time.AfterFunc(delay, s.rebalance)
-	if delay == 0 {
-		logger.Log.Info("rebalance delay is disabled on dynamic membership")
+	coord := s.rebalanceCoordinator()
+	if coord != nil && epoch != 0 && delay > 0 {
+		logger.Log.Info("rebalance waiting on peer release barrier", "epoch", epoch, "maxDelay", delay)
+		go s.runCoordinatedRebalance(coord, epoch, delay)
 	} else {
-		logger.Log.Info("rebalance will start", "delay", delay)
+		s.rebalanceTimer = time.AfterFunc(delay, s.rebalance)
+		if delay == 0 {
+			logger.Log.Info("rebalance delay is disabled on dynamic membership")
+		} else {
+			logger.Log.Info("rebalance will start", "delay", delay)
+		}
 	}
 	s.rebalanceStateMu.Unlock()
+}
+
+func (s *stream) waitForRebalanceBarrier(
+	coord membership.RebalanceCoordinator,
+	epoch uint64,
+	delay time.Duration,
+) (proceed bool, superseded bool) {
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), delay)
+
+	s.rebalanceStateMu.Lock()
+	if s.closed.Load() {
+		s.rebalanceStateMu.Unlock()
+		waitCancel()
+		return false, false
+	}
+	if s.rebalancePending {
+		s.rebalanceStateMu.Unlock()
+		waitCancel()
+		return true, true
+	}
+	s.rebalanceBarrierCancel = waitCancel
+	s.rebalanceStateMu.Unlock()
+
+	satisfied := coord.WaitAllReleased(waitCtx, epoch)
+
+	s.rebalanceStateMu.Lock()
+	s.rebalanceBarrierCancel = nil
+	closed := s.closed.Load()
+	pending := s.rebalancePending
+	s.rebalanceStateMu.Unlock()
+	waitCancel()
+
+	if closed {
+		return false, false
+	}
+	if pending {
+		return true, true
+	}
+	if !satisfied {
+		if curEpoch := s.currentMembershipEpoch(); curEpoch != 0 && curEpoch != epoch {
+			return true, true
+		}
+	}
+	if satisfied {
+		logger.Log.Info("rebalance barrier satisfied", "epoch", epoch)
+	} else {
+		logger.Log.Info("rebalance barrier wait reached delay ceiling", "epoch", epoch, "delay", delay)
+	}
+	return true, false
+}
+
+func (s *stream) waitBarrierLoop(coord membership.RebalanceCoordinator, epoch uint64, delay time.Duration) bool {
+	for {
+		proceed, superseded := s.waitForRebalanceBarrier(coord, epoch, delay)
+		if !proceed {
+			return false
+		}
+		if !superseded {
+			return true
+		}
+
+		s.rebalanceStateMu.Lock()
+		if s.closed.Load() {
+			s.rebalanceStateMu.Unlock()
+			return false
+		}
+		s.rebalancePending = false
+		s.rebalanceStartNano.Store(time.Now().UnixNano())
+		s.rebalanceStateMu.Unlock()
+
+		epoch = s.releaseForRebalance()
+		delay = s.rebalanceDelay()
+		if epoch == 0 || delay <= 0 {
+			return !s.closed.Load()
+		}
+	}
+}
+
+func (s *stream) runCoordinatedRebalance(coord membership.RebalanceCoordinator, epoch uint64, delay time.Duration) {
+	defer s.rebalanceWg.Done()
+
+	if !s.waitBarrierLoop(coord, epoch, delay) {
+		s.clearRebalanceState()
+		return
+	}
+	s.rebalanceLoop()
 }
 
 func (s *stream) waitDelayOrClosed(delay time.Duration) bool {
@@ -2449,16 +2698,20 @@ func (s *stream) clearRebalanceState() {
 	s.rebalancing.Store(false)
 	s.rebalancePending = false
 	s.rebalanceTimer = nil
+	s.rebalanceBarrierCancel = nil
 	s.rebalanceStateMu.Unlock()
 }
 
-func (s *stream) closeForFollowUpRebalance() {
-	s.releaseForRebalance()
+func (s *stream) closeForFollowUpRebalance() uint64 {
+	return s.releaseForRebalance()
 }
 
 func (s *stream) rebalance() {
 	defer s.rebalanceWg.Done()
+	s.rebalanceLoop()
+}
 
+func (s *stream) rebalanceLoop() {
 	for {
 		if s.closed.Load() {
 			s.clearRebalanceState()
@@ -2492,6 +2745,7 @@ func (s *stream) rebalance() {
 			s.rebalancing.Store(false)
 			s.rebalancePending = false
 			s.rebalanceTimer = nil
+			s.rebalanceBarrierCancel = nil
 			s.rebalanceStateMu.Unlock()
 			return
 		}
@@ -2499,9 +2753,14 @@ func (s *stream) rebalance() {
 		s.rebalanceStartNano.Store(time.Now().UnixNano())
 		s.rebalanceStateMu.Unlock()
 
-		s.closeForFollowUpRebalance()
-
-		if !s.waitDelayOrClosed(s.rebalanceDelay()) {
+		followEpoch := s.closeForFollowUpRebalance()
+		followDelay := s.rebalanceDelay()
+		if coord := s.rebalanceCoordinator(); coord != nil && followEpoch != 0 && followDelay > 0 {
+			if !s.waitBarrierLoop(coord, followEpoch, followDelay) {
+				s.clearRebalanceState()
+				return
+			}
+		} else if !s.waitDelayOrClosed(followDelay) {
 			s.clearRebalanceState()
 			return
 		}
@@ -2736,6 +2995,10 @@ func (s *stream) cancelPendingRebalance() {
 	})
 
 	var stoppedPendingTimer bool
+	if s.rebalanceBarrierCancel != nil {
+		s.rebalanceBarrierCancel()
+		s.rebalanceBarrierCancel = nil
+	}
 	if s.rebalanceTimer != nil {
 		stoppedPendingTimer = s.rebalanceTimer.Stop()
 		s.rebalanceTimer = nil
@@ -2771,6 +3034,26 @@ func (s *stream) Close(closeWithCancel bool) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.closeLocked(false)
+}
+
+func (s *stream) resetStreamStateLocked(
+	vBuckets int,
+	observers *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer],
+	cp Checkpoint,
+) {
+	s.stateMu.Lock()
+	s.snapshotObserversLocked(observers)
+	s.snapshotCheckpointLocked(cp)
+	s.observers = nil
+	s.checkpoint = nil
+	s.checkpointSaveFn = nil
+	s.vbIDRange = nil
+	s.assignedVBs = nil
+	s.anyDirtyOffset.Store(false)
+	s.offsets = wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
+	s.offsetTable = nil
+	s.dirtyOffsets = wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
+	s.stateMu.Unlock()
 }
 
 func (s *stream) closeLocked(closeWithCancel bool) {
@@ -2841,19 +3124,7 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 		dispatcher.stop()
 	}
 
-	s.stateMu.Lock()
-	s.snapshotObserversLocked(observers)
-	s.snapshotCheckpointLocked(cp)
-	s.observers = nil
-	s.checkpoint = nil
-	s.checkpointSaveFn = nil
-	s.vbIDRange = nil
-	s.assignedVBs = nil
-	s.anyDirtyOffset.Store(false)
-	s.offsets = wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
-	s.offsetTable = nil
-	s.dirtyOffsets = wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
-	s.stateMu.Unlock()
+	s.resetStreamStateLocked(vBuckets, observers, cp)
 
 	logger.Log.Info("stream stopped")
 	s.eventHandler.AfterStreamStop()

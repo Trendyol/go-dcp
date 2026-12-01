@@ -1,8 +1,10 @@
 package servicediscovery
 
 import (
+	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -541,4 +543,223 @@ func TestServiceDiscovery_ConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	sd.StopHeartbeat()
 	sd.StopMonitor()
+}
+
+func TestServiceDiscovery_KubernetesHARollingUpgradeAndBarrier(t *testing.T) {
+	port := getFreePort(t)
+
+	leaderBus := EventBus.New()
+	leaderModels := make(chan *membership.Model, 8)
+	_ = leaderBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		leaderModels <- m
+	})
+	leaderCfg := &config.Dcp{}
+	leaderCfg.ApplyDefaults()
+	leaderSD := NewServiceDiscovery(leaderCfg, leaderBus).(*serviceDiscovery)
+	leaderSD.SetSelfIdentity("pod-leader")
+	leaderSD.BeLeader()
+
+	leaderID := &models.Identity{IP: "127.0.0.1", Name: "pod-leader", ClusterJoinTime: 1}
+	srv := NewServer(port, leaderID, leaderSD)
+	srv.Listen()
+	defer srv.Shutdown()
+
+	// 1. Register a legacy follower (empty strategy) and a new follower ("consistent").
+	legacyBus := EventBus.New()
+	legacyModels := make(chan *membership.Model, 8)
+	_ = legacyBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		legacyModels <- m
+	})
+	legacySD := NewServiceDiscovery(&config.Dcp{}, legacyBus).(*serviceDiscovery)
+	legacyID := &models.Identity{IP: "127.0.0.1", Name: "pod-legacy", ClusterJoinTime: 2}
+	legacyClient, err := NewClient(port, legacyID, leaderID, WithClientServiceDiscovery(legacySD))
+	if err != nil {
+		t.Fatalf("legacy NewClient failed: %v", err)
+	}
+	legacySD.AssignLeader(NewService(legacyClient, leaderID.Name, leaderID.ClusterJoinTime))
+	if err := legacyClient.Register(); err != nil {
+		t.Fatalf("legacy Register failed: %v", err)
+	}
+
+	f1Bus := EventBus.New()
+	f1Models := make(chan *membership.Model, 8)
+	_ = f1Bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		f1Models <- m
+	})
+	f1Cfg := &config.Dcp{}
+	f1Cfg.ApplyDefaults()
+	f1SD := NewServiceDiscovery(f1Cfg, f1Bus).(*serviceDiscovery)
+	f1ID := &models.Identity{IP: "127.0.0.1", Name: "pod-f1", ClusterJoinTime: 3}
+	f1Client, err := NewClient(
+		port, f1ID, leaderID,
+		WithClientServiceDiscovery(f1SD),
+		WithClientAssignmentStrategy(config.VBucketAssignmentConsistent),
+	)
+	if err != nil {
+		t.Fatalf("f1 NewClient failed: %v", err)
+	}
+	defer func() { _ = f1Client.Close() }()
+	f1SD.AssignLeader(NewService(f1Client, leaderID.Name, leaderID.ClusterJoinTime))
+	if err := f1Client.Register(); err != nil {
+		t.Fatalf("f1 Register failed: %v", err)
+	}
+
+	leaderSD.monitorStep()
+
+	var mLeader, mF1 *membership.Model
+	select {
+	case mLeader = <-leaderModels:
+	case <-time.After(time.Second):
+		t.Fatal("leader did not publish mixed-version model")
+	}
+	select {
+	case mF1 = <-f1Models:
+	case <-time.After(time.Second):
+		t.Fatal("f1 did not receive mixed-version model")
+	}
+	if mLeader.AssignmentStrategy != config.VBucketAssignmentRange || mF1.AssignmentStrategy != config.VBucketAssignmentRange {
+		t.Fatalf("mixed cluster must negotiate range: leader=%+v f1=%+v", mLeader, mF1)
+	}
+	if !slices.Equal(mLeader.MemberIDs, []string{"pod-f1", "pod-leader", "pod-legacy"}) {
+		t.Fatalf("unexpected mixed MemberIDs: %v", mLeader.MemberIDs)
+	}
+
+	// Barrier must NOT early-clear while legacy follower is present.
+	_ = leaderSD.MarkReleased(context.Background(), mLeader.Epoch)
+	_ = f1SD.MarkReleased(context.Background(), mF1.Epoch)
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	if leaderSD.WaitAllReleased(shortCtx, mLeader.Epoch) {
+		shortCancel()
+		t.Fatal("leader barrier must not clear early when legacy peer is present")
+	}
+	shortCancel()
+
+	// 2. Replace legacy follower with upgraded follower pod-f2 ("consistent").
+	_ = legacyClient.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !slices.Contains(leaderSD.GetAll(), "pod-legacy") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Run monitorStep at 2 members [pod-leader, pod-f1] so next step is pure scale-up -> 3 members.
+	leaderSD.monitorStep()
+	<-leaderModels
+	<-f1Models
+
+	f2Bus := EventBus.New()
+	f2Models := make(chan *membership.Model, 8)
+	_ = f2Bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		f2Models <- m
+	})
+	f2Cfg := &config.Dcp{}
+	f2Cfg.ApplyDefaults()
+	f2SD := NewServiceDiscovery(f2Cfg, f2Bus).(*serviceDiscovery)
+	f2ID := &models.Identity{IP: "127.0.0.1", Name: "pod-f2", ClusterJoinTime: 4}
+	f2Client, err := NewClient(
+		port, f2ID, leaderID,
+		WithClientServiceDiscovery(f2SD),
+		WithClientAssignmentStrategy(config.VBucketAssignmentConsistent),
+	)
+	if err != nil {
+		t.Fatalf("f2 NewClient failed: %v", err)
+	}
+	defer func() { _ = f2Client.Close() }()
+	f2SD.AssignLeader(NewService(f2Client, leaderID.Name, leaderID.ClusterJoinTime))
+	if err := f2Client.Register(); err != nil {
+		t.Fatalf("f2 Register failed: %v", err)
+	}
+
+	leaderSD.monitorStep()
+
+	var mL3, mF13, mF23 *membership.Model
+	select {
+	case mL3 = <-leaderModels:
+	case <-time.After(time.Second):
+		t.Fatal("leader did not publish consistent 3-member model")
+	}
+	select {
+	case mF13 = <-f1Models:
+	case <-time.After(time.Second):
+		t.Fatal("f1 did not receive consistent 3-member model")
+	}
+	select {
+	case mF23 = <-f2Models:
+	case <-time.After(time.Second):
+		t.Fatal("f2 did not receive consistent 3-member model")
+	}
+	wantIDs := []string{"pod-f1", "pod-f2", "pod-leader"}
+	for name, m := range map[string]*membership.Model{"leader": mL3, "f1": mF13, "f2": mF23} {
+		if m.AssignmentStrategy != config.VBucketAssignmentConsistent || m.Epoch == 0 || !slices.Equal(m.MemberIDs, wantIDs) {
+			t.Fatalf("%s received unexpected model: %+v", name, m)
+		}
+	}
+	if mL3.Epoch != mF13.Epoch || mL3.Epoch != mF23.Epoch {
+		t.Fatalf("epoch mismatch across cluster: leader=%d f1=%d f2=%d", mL3.Epoch, mF13.Epoch, mF23.Epoch)
+	}
+
+	// All 3 peers mark released and wait on barrier -> must clear in milliseconds!
+	start := time.Now()
+	var wg sync.WaitGroup
+	results := make([]bool, 3)
+	for i, sd := range []*serviceDiscovery{leaderSD, f1SD, f2SD} {
+		wg.Add(1)
+		go func(idx int, s *serviceDiscovery) {
+			defer wg.Done()
+			if idx == 2 {
+				time.Sleep(20 * time.Millisecond)
+			}
+			_ = s.MarkReleased(context.Background(), mL3.Epoch)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			results[idx] = s.WaitAllReleased(ctx, mL3.Epoch)
+		}(i, sd)
+	}
+	wg.Wait()
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("member %d did not clear gRPC release barrier", i)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("gRPC release barrier took too long: %s", elapsed)
+	}
+
+	// 3. Departure [leader, f1, f2] -> [leader, f1]: barrier must hold delay ceiling.
+	_ = f2Client.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !slices.Contains(leaderSD.GetAll(), "pod-f2") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	leaderSD.monitorStep()
+	mDep := <-leaderModels
+	<-f1Models
+	_ = leaderSD.MarkReleased(context.Background(), mDep.Epoch)
+	_ = f1SD.MarkReleased(context.Background(), mDep.Epoch)
+	depCtx, depCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	if leaderSD.WaitAllReleased(depCtx, mDep.Epoch) {
+		depCancel()
+		t.Fatal("leader barrier must hold delay ceiling on peer departure")
+	}
+	depCancel()
+
+	// 4. Legacy leader sending Rebalance without strategy -> new follower falls back to "range".
+	f1Svc, _ := leaderSD.services.Load("pod-f1")
+	if err := f1Svc.Client.Rebalance(2, 4); err != nil {
+		t.Fatalf("legacy Rebalance RPC failed: %v", err)
+	}
+	select {
+	case mLegacy := <-f1Models:
+		if mLegacy.AssignmentStrategy != config.VBucketAssignmentRange || mLegacy.Epoch != 0 {
+			t.Fatalf("expected fallback to range from legacy leader, got %+v", mLegacy)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for legacy leader Rebalance model")
+	}
+
+	leaderSD.RemoveAll()
 }

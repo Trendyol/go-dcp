@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -143,14 +144,17 @@ func TestGRPCCodec_RoundTripAndErrors(t *testing.T) {
 	}
 
 	orig := &sessionMessage{
-		RequestID:    42,
-		Kind:         messageKindRebalanceRequest,
-		From:         &models.Identity{IP: "10.0.0.1", Name: "leader", ClusterJoinTime: 1234567},
-		Identity:     &models.Identity{IP: "10.0.0.2", Name: "follower", ClusterJoinTime: 7654321},
-		MemberNumber: 2,
-		TotalMembers: 5,
-		OK:           true,
-		Error:        "sample-error",
+		RequestID:          42,
+		Kind:               messageKindRebalanceRequest,
+		From:               &models.Identity{IP: "10.0.0.1", Name: "leader", ClusterJoinTime: 1234567},
+		Identity:           &models.Identity{IP: "10.0.0.2", Name: "follower", ClusterJoinTime: 7654321},
+		MemberNumber:       2,
+		TotalMembers:       5,
+		OK:                 true,
+		Error:              "sample-error",
+		MemberIDs:          []string{"pod-a", "pod-b", "pod-c"},
+		Epoch:              9876543210,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
 	}
 	bs, err := c.Marshal(orig)
 	if err != nil {
@@ -170,8 +174,13 @@ func TestGRPCCodec_RoundTripAndErrors(t *testing.T) {
 		!decoded.From.Equal(orig.From) || decoded.From.ClusterJoinTime != orig.From.ClusterJoinTime ||
 		!decoded.Identity.Equal(orig.Identity) || decoded.Identity.ClusterJoinTime != orig.Identity.ClusterJoinTime ||
 		decoded.MemberNumber != orig.MemberNumber || decoded.TotalMembers != orig.TotalMembers ||
-		decoded.OK != orig.OK || decoded.Error != orig.Error {
+		decoded.OK != orig.OK || decoded.Error != orig.Error ||
+		!slices.Equal(decoded.MemberIDs, orig.MemberIDs) ||
+		decoded.Epoch != orig.Epoch || decoded.AssignmentStrategy != orig.AssignmentStrategy {
 		t.Fatalf("decoded mismatch: got %+v, want %+v", decoded, *orig)
+	}
+	if messageKindReleasedReport.isResponse() || messageKindBarrierReady.isResponse() {
+		t.Fatal("notification message kinds must not be marked as responses")
 	}
 
 	if _, err := c.Marshal("wrong-type"); err == nil {

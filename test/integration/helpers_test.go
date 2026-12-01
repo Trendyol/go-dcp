@@ -367,22 +367,28 @@ func writeDocsWithOptions(
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-
-			err := couchbase.CreateDocument(
-				ctx,
-				client.GetAgent(),
-				scope,
-				collection,
-				[]byte(k),
-				[]byte(payload),
-				0,
-				expirySec,
-			)
-			if err != nil {
-				errCh <- fmt.Errorf("set %s: %w", k, err)
+			var err error
+			for attempt := range 3 {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err = couchbase.CreateDocument(
+					ctx,
+					client.GetAgent(),
+					scope,
+					collection,
+					[]byte(k),
+					[]byte(payload),
+					0,
+					expirySec,
+				)
+				cancel()
+				if err == nil {
+					return
+				}
+				if attempt < 2 {
+					time.Sleep(time.Second)
+				}
 			}
+			errCh <- fmt.Errorf("set %s: %w", k, err)
 		}(key)
 	}
 	wg.Wait()

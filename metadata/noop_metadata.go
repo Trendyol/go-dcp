@@ -15,6 +15,10 @@ type noopMetadata struct {
 	vBuckets int
 }
 
+func (s *noopMetadata) SupportsDirtyOnlySave() bool {
+	return true
+}
+
 func (s *noopMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error {
 	return nil
 }

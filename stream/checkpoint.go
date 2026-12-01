@@ -70,39 +70,67 @@ func (s *checkpoint) currentBucketUUID() string {
 	return s.bucketUUID
 }
 
+func (s *checkpoint) supportsDirtyOnlySave() bool {
+	if dirtyMeta, ok := s.metadata.(metadata.DirtyOnlyMetadata); ok {
+		return dirtyMeta.SupportsDirtyOnlySave()
+	}
+	return false
+}
+
+func buildCheckpointDocument(off *models.Offset, bucketUUID string) *models.CheckpointDocument {
+	var startSeqNo, endSeqNo uint64
+	if off.SnapshotMarker != nil {
+		startSeqNo = off.StartSeqNo
+		endSeqNo = off.EndSeqNo
+	}
+
+	return &models.CheckpointDocument{
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID: uint64(off.VbUUID),
+			SeqNo:  off.SeqNo,
+			Snapshot: &models.CheckpointDocumentSnapshot{
+				StartSeqNo: startSeqNo,
+				EndSeqNo:   endSeqNo,
+			},
+		},
+		BucketUUID: bucketUUID,
+	}
+}
+
 func (s *checkpoint) buildCheckpointDump(
 	offsets *wrapper.ConcurrentSwissMap[uint16, *models.Offset],
 	dirtyOffsetsDump map[uint16]bool,
 	bucketUUID string,
+	dirtyOnly bool,
 ) (map[uint16]*models.CheckpointDocument, map[uint16]savedOffset) {
-	checkpointDump := map[uint16]*models.CheckpointDocument{}
-	savedOffsets := map[uint16]savedOffset{}
+	if dirtyOnly {
+		checkpointDump := make(map[uint16]*models.CheckpointDocument, len(dirtyOffsetsDump))
+		savedOffsets := make(map[uint16]savedOffset, len(dirtyOffsetsDump))
+		for vbID, dirt := range dirtyOffsetsDump {
+			if !dirt {
+				continue
+			}
+			off, ok := offsets.Load(vbID)
+			if !ok || off == nil {
+				continue
+			}
+			checkpointDump[vbID] = buildCheckpointDocument(off, bucketUUID)
+			savedOffsets[vbID] = savedOffset{vbUUID: off.VbUUID, seqNo: off.SeqNo}
+		}
+		return checkpointDump, savedOffsets
+	}
+
+	checkpointDump := make(map[uint16]*models.CheckpointDocument, offsets.Count())
+	savedOffsets := make(map[uint16]savedOffset, len(dirtyOffsetsDump))
 
 	offsets.Range(func(vbID uint16, off *models.Offset) bool {
 		if off == nil {
 			return true
 		}
-		var startSeqNo, endSeqNo uint64
-		if off.SnapshotMarker != nil {
-			startSeqNo = off.StartSeqNo
-			endSeqNo = off.EndSeqNo
-		}
-
-		checkpointDump[vbID] = &models.CheckpointDocument{
-			Checkpoint: &models.CheckpointDocumentCheckpoint{
-				VbUUID: uint64(off.VbUUID),
-				SeqNo:  off.SeqNo,
-				Snapshot: &models.CheckpointDocumentSnapshot{
-					StartSeqNo: startSeqNo,
-					EndSeqNo:   endSeqNo,
-				},
-			},
-			BucketUUID: bucketUUID,
-		}
+		checkpointDump[vbID] = buildCheckpointDocument(off, bucketUUID)
 		if dirtyOffsetsDump[vbID] {
 			savedOffsets[vbID] = savedOffset{vbUUID: off.VbUUID, seqNo: off.SeqNo}
 		}
-
 		return true
 	})
 
@@ -119,13 +147,16 @@ func (s *checkpoint) Save() {
 		return
 	}
 
+	dirtyOnly := s.supportsDirtyOnlySave()
 	dirtyOffsetsDump := map[uint16]bool{}
 	var dirtyOffsetCount int
 	dirtyOffsets.Range(func(vbID uint16, dirt bool) bool {
 		if dirt {
 			dirtyOffsetCount++
+			dirtyOffsetsDump[vbID] = true
+		} else if !dirtyOnly {
+			dirtyOffsetsDump[vbID] = false
 		}
-		dirtyOffsetsDump[vbID] = dirt
 		return true
 	})
 	if dirtyOffsetCount == 0 {
@@ -134,7 +165,7 @@ func (s *checkpoint) Save() {
 	}
 
 	bucketUUID := s.currentBucketUUID()
-	checkpointDump, savedOffsets := s.buildCheckpointDump(offsets, dirtyOffsetsDump, bucketUUID)
+	checkpointDump, savedOffsets := s.buildCheckpointDump(offsets, dirtyOffsetsDump, bucketUUID, dirtyOnly)
 	if len(checkpointDump) == 0 {
 		logger.Log.Trace("no offsets available to save")
 		return

@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/memd"
@@ -185,5 +187,85 @@ func TestCBMetadata_Errors(t *testing.T) {
 	}
 	if d1, _ := loaded.Load(1); !d1.Corrupted {
 		t.Fatalf("expected null JSON vb 1 to be marked Corrupted=true, got %+v", d1)
+	}
+}
+
+func TestCBMetadata_BoundedConcurrencyAndDirtyOnlyMarker(t *testing.T) {
+	restoreDocOps(t)
+
+	const (
+		totalVBs = 64
+		limit    = 6
+	)
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type: config.MetadataTypeCouchbase,
+			Config: map[string]string{
+				config.CouchbaseMetadataMaxConcurrencyConfig: "6",
+			},
+		},
+		Checkpoint: config.Checkpoint{Timeout: 5 * time.Second},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "grp"}},
+	}
+	mc := &mockClient{GetNumVBucketsFunc: func() int { return totalVBs }}
+	meta := NewCBMetadata(mc, cfg)
+
+	dirtyCap, ok := meta.(metadata.DirtyOnlyMetadata)
+	if !ok || !dirtyCap.SupportsDirtyOnlySave() {
+		t.Fatal("expected cbMetadata to implement DirtyOnlyMetadata with SupportsDirtyOnlySave()=true")
+	}
+
+	var curSave, peakSave atomic.Int32
+	upsertXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string, _ []byte, _ uint32) error {
+		c := curSave.Add(1)
+		defer curSave.Add(-1)
+		for {
+			prev := peakSave.Load()
+			if c <= prev || peakSave.CompareAndSwap(prev, c) {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+		return nil
+	}
+
+	state := make(map[uint16]*models.CheckpointDocument, totalVBs)
+	dirty := make(map[uint16]bool, totalVBs)
+	vbIDs := make([]uint16, totalVBs)
+	for vb := range uint16(totalVBs) {
+		state[vb] = models.NewEmptyCheckpointDocument("b1")
+		dirty[vb] = true
+		vbIDs[vb] = vb
+	}
+	if err := meta.Save(state, dirty, "b1"); err != nil {
+		t.Fatalf("bounded Save failed: %v", err)
+	}
+	if got := peakSave.Load(); got > limit {
+		t.Fatalf("Save exceeded maxConcurrency=%d: peak=%d", limit, got)
+	}
+
+	var curLoad, peakLoad atomic.Int32
+	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string) ([]byte, error) {
+		c := curLoad.Add(1)
+		defer curLoad.Add(-1)
+		for {
+			prev := peakLoad.Load()
+			if c <= prev || peakLoad.CompareAndSwap(prev, c) {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+		return nil, &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
+	}
+
+	loaded, _, err := meta.Load(vbIDs, "b1")
+	if err != nil {
+		t.Fatalf("bounded Load failed: %v", err)
+	}
+	if loaded.Count() != totalVBs {
+		t.Fatalf("expected %d loaded docs, got %d", totalVBs, loaded.Count())
+	}
+	if got := peakLoad.Load(); got > limit {
+		t.Fatalf("Load exceeded maxConcurrency=%d: peak=%d", limit, got)
 	}
 }

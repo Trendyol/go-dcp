@@ -20,11 +20,25 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const defaultMetadataMaxConcurrency = 64
+
 type cbMetadata struct {
 	client         Client
 	config         *config.Dcp
 	scopeName      string
 	collectionName string
+	maxConc        int
+}
+
+func (s *cbMetadata) SupportsDirtyOnlySave() bool {
+	return true
+}
+
+func (s *cbMetadata) maxConcurrency() int {
+	if s.maxConc > 0 {
+		return s.maxConc
+	}
+	return defaultMetadataMaxConcurrency
 }
 
 func (s *cbMetadata) checkpointTimeout() time.Duration {
@@ -39,10 +53,11 @@ func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffs
 	defer cancel()
 
 	eg, ctx := errgroup.WithContext(ctx)
+	eg.SetLimit(s.maxConcurrency())
 
-	for vbID := range state {
+	for vbID, doc := range state {
 		if dirtyOffsets[vbID] {
-			eg.Go(s.saveVBucketCheckpoint(ctx, vbID, state[vbID]))
+			eg.Go(s.saveVBucketCheckpoint(ctx, vbID, doc))
 		}
 	}
 	return eg.Wait()
@@ -90,20 +105,16 @@ func (s *cbMetadata) Load(
 	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
 	defer cancel()
 
-	wg := &sync.WaitGroup{}
-	wg.Add(len(vbIds))
-
 	var exist atomic.Bool
-	var loadErrMu sync.Mutex
-	var loadErr error
+	eg, loadCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(s.maxConcurrency())
 
 	for _, vbID := range vbIds {
-		go func(vbID uint16) {
-			defer wg.Done()
+		vb := vbID
+		eg.Go(func() error {
+			id := getCheckpointID(vb, s.config.Dcp.Group.Name)
 
-			id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
-
-			data, err := getXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
+			data, err := getXattrsFn(loadCtx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
 
 			var doc *models.CheckpointDocument
 
@@ -113,7 +124,7 @@ func (s *cbMetadata) Load(
 				if err != nil || doc == nil || doc.Checkpoint == nil || doc.Checkpoint.Snapshot == nil {
 					doc = models.NewEmptyCheckpointDocument(bucketUUID)
 					doc.Corrupted = true
-					logger.Log.Warn("corrupted checkpoint", "vbID", vbID, "key", string(id), "error", err)
+					logger.Log.Warn("corrupted checkpoint", "vbID", vb, "key", string(id), "error", err)
 					err = nil
 				} else {
 					exist.Store(true)
@@ -123,22 +134,17 @@ func (s *cbMetadata) Load(
 			}
 
 			if err == nil || isCheckpointNotFoundErr(err) {
-				state.Store(vbID, doc)
-			} else {
-				logger.Log.Error("error while load checkpoint", "vbID", vbID, "error", err)
-				loadErrMu.Lock()
-				if loadErr == nil {
-					loadErr = err
-				}
-				loadErrMu.Unlock()
+				state.Store(vb, doc)
+				return nil
 			}
-		}(vbID)
+
+			logger.Log.Error("error while load checkpoint", "vbID", vb, "error", err)
+			return err
+		})
 	}
 
-	wg.Wait()
-
-	if loadErr != nil {
-		return nil, false, loadErr
+	if err := eg.Wait(); err != nil {
+		return nil, false, err
 	}
 
 	return state, exist.Load(), nil
@@ -148,15 +154,28 @@ func (s *cbMetadata) Clear(vbIds []uint16) error {
 	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
 	defer cancel()
 
-	var errs []error
-	for _, vbID := range vbIds {
-		id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
+	eg := &errgroup.Group{}
+	eg.SetLimit(s.maxConcurrency())
 
-		err := deleteDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)
-		if err != nil && !isCheckpointNotFoundErr(err) {
-			errs = append(errs, err)
-		}
+	for _, vbID := range vbIds {
+		vb := vbID
+		eg.Go(func() error {
+			id := getCheckpointID(vb, s.config.Dcp.Group.Name)
+
+			err := deleteDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)
+			if err != nil && !isCheckpointNotFoundErr(err) {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+			return nil
+		})
 	}
+	_ = eg.Wait()
 
 	return errors.Join(errs...)
 }
@@ -175,6 +194,7 @@ func NewCBMetadata(client Client, config *config.Dcp) metadata.Metadata {
 		config:         config,
 		scopeName:      couchbaseMetadataConfig.Scope,
 		collectionName: couchbaseMetadataConfig.Collection,
+		maxConc:        couchbaseMetadataConfig.MaxConcurrency,
 	}
 }
 

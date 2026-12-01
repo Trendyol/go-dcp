@@ -567,16 +567,23 @@ func TestGetCouchbaseMetadata_AllOverridesAndPanics(t *testing.T) {
 				CouchbaseMetadataConnectionTimeoutConfig:    "20s",
 				CouchbaseMetadataSecureConnectionConfig:     "true",
 				CouchbaseMetadataRootCAPathConfig:           "/tmp/ca.pem",
+				CouchbaseMetadataMaxConcurrencyConfig:       "16",
 			},
 		},
 	}
 	m := cfg.GetCouchbaseMetadata()
 	if len(m.Hosts) != 2 || m.Username != "u" || m.Password != "p" || m.Bucket != "b" ||
-		m.Scope != "s" || m.Collection != "c" || m.MaxQueueSize != 4096 ||
+		m.Scope != "s" || m.Collection != "c" || m.MaxQueueSize != 4096 || m.MaxConcurrency != 16 ||
 		m.ConnectionBufferSize != 10*1024*1024 || m.ConnectionTimeout != 20*time.Second ||
 		!m.SecureConnection || m.RootCAPath != "/tmp/ca.pem" {
 		t.Fatalf("unexpected couchbase metadata: %+v", m)
 	}
+
+	assertPanics(t, func() {
+		(&Dcp{Metadata: Metadata{Config: map[string]string{
+			CouchbaseMetadataMaxConcurrencyConfig: "0",
+		}}}).GetCouchbaseMetadata()
+	})
 
 	assertPanics(t, func() {
 		(&Dcp{Metadata: Metadata{Config: map[string]string{

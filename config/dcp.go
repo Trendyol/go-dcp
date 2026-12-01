@@ -34,6 +34,7 @@ const (
 	CouchbaseMetadataConnectionTimeoutConfig        = "connectionTimeout"
 	CouchbaseMetadataSecureConnectionConfig         = "secureConnection"
 	CouchbaseMetadataRootCAPathConfig               = "rootCAPath"
+	CouchbaseMetadataMaxConcurrencyConfig           = "maxConcurrency"
 	CheckpointTypeAuto                              = "auto"
 	CouchbaseMembershipExpirySecondsConfig          = "expirySeconds"
 	CouchbaseMembershipHeartbeatIntervalConfig      = "heartbeatInterval"
@@ -500,6 +501,7 @@ type CouchbaseMetadata struct {
 	RootCAPath           string        `yaml:"rootCAPath"`
 	Hosts                []string      `yaml:"hosts"`
 	MaxQueueSize         int           `yaml:"maxQueueSize"`
+	MaxConcurrency       int           `yaml:"maxConcurrency"`
 	ConnectionBufferSize uint          `yaml:"connectionBufferSize"`
 	ConnectionTimeout    time.Duration `yaml:"connectionTimeout"`
 	SecureConnection     bool          `yaml:"secureConnection"`
@@ -551,6 +553,7 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 		Scope:                DefaultScopeName,
 		Collection:           DefaultCollectionName,
 		MaxQueueSize:         2048,
+		MaxConcurrency:       64,
 		ConnectionBufferSize: 5242880, // 5 MB
 		ConnectionTimeout:    time.Minute,
 		SecureConnection:     c.SecureConnection,
@@ -561,6 +564,18 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 
 	if maxQueueSize, ok := c.Metadata.Config[CouchbaseMetadataMaxQueueSizeConfig]; ok {
 		couchbaseMetadata.MaxQueueSize = helpers.ResolveUnionIntOrStringValue(maxQueueSize)
+	}
+
+	if maxConc, ok := c.Metadata.Config[CouchbaseMetadataMaxConcurrencyConfig]; ok {
+		v, err := strconv.Atoi(strings.TrimSpace(maxConc))
+		if err != nil || v <= 0 {
+			if err == nil {
+				err = fmt.Errorf("metadata maxConcurrency must be positive: %s", maxConc)
+			}
+			logger.Log.Error("error while parse metadata maxConcurrency", "error", err)
+			panic(err)
+		}
+		couchbaseMetadata.MaxConcurrency = v
 	}
 
 	if connectionBufferSize, ok := c.Metadata.Config[CouchbaseMetadataConnectionBufferSizeConfig]; ok {

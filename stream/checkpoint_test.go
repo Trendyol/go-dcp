@@ -643,3 +643,53 @@ func TestCheckpoint_MultiEntryFailoverLogUsesHeadIndexZero(t *testing.T) {
 		}
 	})
 }
+
+type dirtyOnlyCheckpointMetadata struct {
+	fakeCheckpointMetadata
+}
+
+func (m *dirtyOnlyCheckpointMetadata) SupportsDirtyOnlySave() bool { return true }
+
+func TestCheckpoint_DirtyOnlyMetadataSkipsCleanOffsets(t *testing.T) {
+	const totalVBs = 64
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](totalVBs)
+	dirtyOffsets := wrapper.CreateConcurrentSwissMap[uint16, bool](totalVBs)
+	vbIDs := make([]uint16, totalVBs)
+	for vb := range uint16(totalVBs) {
+		vbIDs[vb] = vb
+		offsets.Store(vb, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: uint64(vb + 10)},
+			VbUUID:         100,
+			SeqNo:          uint64(vb + 10),
+		})
+		dirtyOffsets.Store(vb, vb == 3 || vb == 41)
+	}
+
+	cfg := &config.Dcp{Checkpoint: config.Checkpoint{Type: CheckpointTypeAuto}}
+
+	// DirtyOnlyMetadata receives ONLY the 2 dirty vBuckets.
+	dirtyMeta := &dirtyOnlyCheckpointMetadata{}
+	dirtyStream := &fakeCheckpointStream{offsets: offsets, dirtyOffsets: dirtyOffsets, anyDirty: true}
+	dirtyCP := NewCheckpoint(dirtyStream, vbIDs, &fakeCheckpointClient{numVBuckets: totalVBs}, dirtyMeta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+	dirtyCP.Save()
+
+	if len(dirtyMeta.savedDump) != 2 {
+		t.Fatalf("expected dirty-only dump len=2, got %d", len(dirtyMeta.savedDump))
+	}
+	if dirtyMeta.savedDump[3] == nil || dirtyMeta.savedDump[41] == nil {
+		t.Fatalf("expected vBuckets 3 and 41 in dirty-only dump, got %+v", dirtyMeta.savedDump)
+	}
+	if len(dirtyMeta.savedDirty) != 2 || !dirtyMeta.savedDirty[3] || !dirtyMeta.savedDirty[41] {
+		t.Fatalf("expected dirty map to contain only dirty vBuckets, got %+v", dirtyMeta.savedDirty)
+	}
+
+	// Full-state metadata (e.g. fileMetadata) still receives all 64 vBuckets.
+	fullMeta := &fakeCheckpointMetadata{}
+	fullStream := &fakeCheckpointStream{offsets: offsets, dirtyOffsets: dirtyOffsets, anyDirty: true}
+	fullCP := NewCheckpoint(fullStream, vbIDs, &fakeCheckpointClient{numVBuckets: totalVBs}, fullMeta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+	fullCP.Save()
+
+	if len(fullMeta.savedDump) != totalVBs {
+		t.Fatalf("expected full-state dump len=%d, got %d", totalVBs, len(fullMeta.savedDump))
+	}
+}

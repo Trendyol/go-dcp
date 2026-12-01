@@ -10,13 +10,29 @@ In the [previous chapter](08_observer_.md), we explored how each vBucket stream 
 
 ## How VBucket Partitioning Works
 
-Given `vBucketNumber` (e.g., `1024`) and `(MemberNumber, TotalMembers)`:
+`stream/vbucket_discovery.go` supports two partitioning strategies via `dcp.group.membership.assignmentStrategy`:
 
-`stream/vbucket_discovery.go` divides `[0, 1, ..., vBucketNumber-1]` into `TotalMembers` contiguous chunks via `helpers.ChunkSlice`, and assigns chunk `MemberNumber - 1` to this instance:
+1.  **`consistent` (Default):**
+    *   **Identity-based Rendezvous Hashing (HRW) on `couchbase` & `kubernetesHa`:** When the membership provider publishes stable `MemberIDs`, each vBucket is hashed against every active member ID via `xxhash64` (`assignVBucketsHRW`) and assigned to the highest-scoring member. Adding, removing, or crashing **any** member (including Member #1 / the elected leader) moves only that member's `~1/N` share — surviving members keep **100%** of their open vBuckets with zero churn.
+    *   **Jump Consistent Hash on `static`, `kubernetesStatefulSet`, and `dynamic`:** When only `(MemberNumber, TotalMembers)` are available, vBuckets are assigned via Lamping & Veach's jump consistent hash (`assignVBucketsConsistent`), moving only `~1/(N+1)` vBuckets on scale-up/down.
+2.  **`range`:**
+    Divides `[0, 1, ..., vBucketNumber-1]` into `TotalMembers` contiguous chunks via `helpers.ChunkSlice` and assigns chunk `MemberNumber - 1` (e.g. for 4 members: `0..255`, `256..511`, `512..767`, `768..1023`).
 
-*   1 member: Member #1 gets `0..1023`
-*   2 members: Member #1 gets `0..511`, Member #2 gets `512..1023`
-*   4 members: `0..255`, `256..511`, `512..767`, `768..1023`
+### Rolling-Upgrade Negotiation (`range` ↔ `consistent`)
+
+On coordinated memberships (`couchbase` and `kubernetesHa`), pods automatically negotiate a single cluster-wide assignment strategy so rolling upgrades and rollbacks never overlap or drop vBuckets:
+
+*   **`couchbase`:** Each instance writes its configured `assignmentStrategy` into its entry inside `_connector:cbgo:<group>:instance:members`. If **any** live peer reports a strategy other than `consistent` (including `""` from older pods without the field), all pods negotiate `range`; once all live pods advertise `consistent`, the cluster transitions together to HRW `consistent`.
+*   **`kubernetesHa`:** Followers advertise `assignment_strategy` in `RegisterRequest`, and the leader negotiates `consistent` only when the leader and all registered followers advertise `consistent` (broadcasting `(member_ids, epoch, assignment_strategy)` in `RebalanceRequest`). If an older leader omits `assignment_strategy`, new followers automatically fall back to `range`.
+*   **`static` / `kubernetesStatefulSet` / `dynamic`:** These modes have no peer-to-peer coordination. Pin `assignmentStrategy: range` during rolling upgrades from older versions, or recreate pods together when changing strategies.
+
+### Two-Phase Peer Release Barrier (`membership.RebalanceCoordinator`)
+
+On `couchbase` and `kubernetesHa`, incremental rebalancing uses an internal release-before-acquire barrier bounded by `rebalanceDelay`:
+
+*   **`couchbase`:** Each instance updates its `<uuid>.releasedEpoch` sub-document field after Phase 1 closes removed vBuckets and flushes checkpoints; `WaitAllReleased` wakes on document CAS changes (with a `200ms` poll ceiling).
+*   **`kubernetesHa`:** Followers send one-way `MESSAGE_KIND_RELEASED_REPORT(epoch)` notifications to the leader over the existing gRPC bidi stream, and the leader broadcasts `MESSAGE_KIND_BARRIER_READY(epoch)` once the leader and all live followers confirm release.
+*   **Safety rules:** On scale-up and strategy flips (where all previous members remain active), the barrier clears in milliseconds instead of waiting the full `rebalanceDelay`. Whenever any legacy peer (`""`) is present or a member departed (`HasDepartedMember`), peers hold the full `rebalanceDelay` ceiling before acquiring the departed member's vBuckets.
 
 ## Membership Types
 
@@ -24,7 +40,7 @@ Configure membership under `dcp.group.membership` (defaults to `type: couchbase`
 
 ### 1. `couchbase` (Default)
 
-Instances coordinate dynamically using a **single** Couchbase metadata document (`_connector:cbgo:<group>:instance:members`) updated with atomic sub-document operations (`couchbase/membership.go`). Each instance writes and refreshes its entry via sub-document `DictSet`, watches the document CAS at `watchInterval` (auto-defaulting to `min(monitorInterval, 1s)`) with a CAS-skip fast path, prunes expired peers via lock-free sub-document deletes (avoiding CAS storms across concurrent heartbeats and peers), and deregisters itself cleanly on `Close()` after stream checkpoints are flushed. Requires Couchbase metadata connectivity (note: checkpoints themselves can still use `couchbase`, `file`, or `noop` metadata).
+Instances coordinate dynamically using a **single** Couchbase metadata document (`_connector:cbgo:<group>:instance:members`) updated with atomic sub-document operations (`couchbase/membership.go`). Each instance writes its entry (including `assignmentStrategy` and `releasedEpoch`) via sub-document `DictSet`, watches the document CAS at `watchInterval` (auto-defaulting to `min(monitorInterval, 1s)`) with a CAS-skip fast path, negotiates `consistent` vs `range` across all live entries, coordinates two-phase release barriers via `<uuid>.releasedEpoch`, prunes expired peers via lock-free sub-document deletes (avoiding CAS storms across concurrent heartbeats and peers), and deregisters itself cleanly on `Close()` after stream checkpoints are flushed. Requires Couchbase metadata connectivity (note: checkpoints themselves can still use `couchbase`, `file`, or `noop` metadata).
 
 ```yaml
 dcp:
@@ -32,7 +48,8 @@ dcp:
     name: auto-scaling-group
     membership:
       type: couchbase
-      rebalanceDelay: 5s
+      assignmentStrategy: consistent      # "consistent" (default: HRW) or "range"
+      rebalanceDelay: 5s                  # Max barrier wait / safety ceiling on departure or legacy peers
       config:
         expirySeconds: "120"              # Retained for config compatibility (default: 120)
         heartbeatInterval: "5s"           # Heartbeat update interval (default: 5s)
@@ -93,7 +110,7 @@ dcp:
 
 ### 5. `kubernetesHa`
 
-High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). Uses Kubernetes `Lease` leader election together with an internal gRPC bi-directional streaming service discovery server (`leaderElection.rpc.port`, default `8081`, with optional TLS/mTLS via `leaderElection.rpc.tls`) so followers register over a persistent bi-directional stream and the elected leader pushes heartbeat pings and membership rebalance updates back over the same stream. Reads `POD_NAME` and `POD_NAMESPACE` (falling back to hostname and in-cluster namespace).
+High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). Uses Kubernetes `Lease` leader election together with an internal gRPC bi-directional streaming service discovery server (`leaderElection.rpc.port`, default `8081`, with optional TLS/mTLS via `leaderElection.rpc.tls`) so followers register over a persistent bi-directional stream (advertising their `assignment_strategy`), the elected leader negotiates strategy, computes the topology `epoch`, and pushes `(member_number, total_members, member_ids, epoch, assignment_strategy)` plus `BARRIER_READY` notifications back over the same stream while followers report `RELEASED_REPORT(epoch)`. Reads `POD_NAME` and `POD_NAMESPACE` (falling back to hostname and in-cluster namespace).
 
 ```yaml
 dcp:
@@ -138,28 +155,29 @@ sequenceDiagram
     DcpClient->>Stream: Open()
     Stream->>VbDiscovery: Get()
     VbDiscovery->>Membership: GetInfo()
-    Membership-->>VbDiscovery: Model{MemberNumber, TotalMembers}
-    Note over VbDiscovery: Chunks [0..vBuckets-1] into TotalMembers slices & updates metrics
+    Membership-->>VbDiscovery: Model{MemberNumber, TotalMembers, MemberID, MemberIDs, Epoch, AssignmentStrategy}
+    Note over VbDiscovery: Computes HRW / Jump Consistent Hash / Range partition & updates metrics
     VbDiscovery-->>Stream: Assigned vbIDs
-    Stream->>Stream: Load checkpoints & open streams for assigned vbIDs
+    Stream->>Stream: Coordinate initial release barrier (when joining multi-member cluster), load checkpoints & open streams
 
-    opt Membership changes (scale out/in or PUT /membership/info)
+    opt Membership changes (scale out/in, strategy flip, or PUT /membership/info)
         Membership->>Bus: Publish(MembershipChanged, newModel)
         Bus-->>DcpClient: membershipChangedListener(newModel)
         DcpClient->>Stream: Rebalance()
-        Note over Stream: Waits rebalanceDelay, saves dirty offsets, closes old stream generation, opens new vbIDs
+        Note over Stream: Phase 1: close removed vBs, flush checkpoints, MarkReleased(epoch)
+        Note over Stream: Phase 2: WaitAllReleased(epoch) bounded by rebalanceDelay, then open added vBs (unchanged vBs stay open)
     end
 ```
 
 Key implementation details:
 
-*   **`Membership` interface (`membership/membership.go`):** Exposes `GetInfo() *Model` and `Close()`.
-*   **`VBucketDiscovery` (`stream/vbucket_discovery.go`):** Calls `membership.GetInfo()`, slices the vBucket list, and updates Prometheus discovery metrics (`cbgo_total_members_current`, `cbgo_member_number_current`, `cbgo_membership_type_current`, `cbgo_vbucket_count_current`, `cbgo_assigned_vbucket_count_current`, `cbgo_vbucket_range_start_current`, `cbgo_vbucket_range_end_current`) plus Couchbase membership health counters (`cbgo_membership_dead_pruned_total`, `cbgo_membership_self_reregister_total`, `cbgo_membership_error_total`).
-*   **Safe rebalancing (`stream/stream.go`):** When `Rebalance()` runs, `go-dcp` flushes dirty checkpoints, shuts down the previous stream generation (invalidating stale stream-end callbacks via `streamLifecycle`), queries `vBucketDiscovery.Get()` for the new slice, loads checkpoints for the newly assigned vBuckets, and opens the new streams.
+*   **`Membership` & `RebalanceCoordinator` interfaces (`membership/membership.go`):** `Membership` exposes `GetInfo() *Model` and `Close()`. `couchbase` and `kubernetesHa` (`servicediscovery`) additionally implement `RebalanceCoordinator` (`MarkReleased(ctx, epoch)` / `WaitAllReleased(ctx, epoch)`).
+*   **`VBucketDiscovery` (`stream/vbucket_discovery.go`):** Calls `membership.GetInfo()`, computes the HRW / Jump Consistent Hash / Range vBucket set, and updates Prometheus discovery metrics (`cbgo_total_members_current`, `cbgo_member_number_current`, `cbgo_membership_type_current`, `cbgo_vbucket_assignment_strategy_current`, `cbgo_vbucket_count_current`, `cbgo_assigned_vbucket_count_current`, `cbgo_vbucket_range_start_current`, `cbgo_vbucket_range_end_current`) plus Couchbase membership health counters (`cbgo_membership_dead_pruned_total`, `cbgo_membership_self_reregister_total`, `cbgo_membership_error_total`).
+*   **Safe incremental rebalancing (`stream/stream.go`):** When `Rebalance()` runs, `go-dcp` diffs current vs desired vBuckets, closes only departing vBuckets, flushes dirty checkpoints, marks `releasedEpoch`, waits for peers to release (bounded by `rebalanceDelay`), and opens only newly acquired vBuckets while keeping unchanged vBuckets streaming with zero pause. On full-teardown rebalances (e.g., Couchbase `< 5.5.0` or 0 kept vBuckets), `streamLifecycle` generation isolation prevents stale stream-end callbacks from interfering with the new streams.
 
 ## Conclusion
 
-**Membership / VBucket Discovery** lets you scale `go-dcp` horizontally across static, externally orchestrated (`dynamic`), Couchbase-coordinated (`couchbase`), or Kubernetes-native (`kubernetesStatefulSet`, `kubernetesHa`) deployments with automatic vBucket partitioning and rebalancing.
+**Membership / VBucket Discovery** lets you scale `go-dcp` horizontally across static, externally orchestrated (`dynamic`), Couchbase-coordinated (`couchbase`), or Kubernetes-native (`kubernetesStatefulSet`, `kubernetesHa`) deployments with identity-based consistent vBucket partitioning, rolling-upgrade negotiation, and two-phase incremental rebalancing.
 
 In the final chapter, let's look at the built-in HTTP **API** and Prometheus metrics.
 

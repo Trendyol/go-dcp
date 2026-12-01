@@ -5,8 +5,8 @@ In the [previous chapter](07_rollback_mitigation_.md), we saw how **Rollback Mit
 Think of the `Observer` as a dedicated quality-control and prep station on each vBucket's processing line:
 
 1.  Receives raw `gocbcore` DCP callbacks (`SnapshotMarker`, `Mutation`, `Deletion`, `Expiration`, `SeqNoAdvanced`, collection/scope events, `OSOSnapshot`, and `End`).
-2.  Applies per-vBucket gating: checks shutdown state, waits for rollback mitigation persistence (`waitRollbackMitigation`), applies optional catchup filtering (`needCatchup`), and enforces `dcp.listener.skipUntil`.
-3.  Verifies snapshot boundaries (`IsInSnapshotMarker`), tracks **Out-of-Sequence-Order (OSO) snapshots** (`OSOSnapshotStart` / `OSOSnapshotEnd`) — allowing out-of-order backfill items without a preceding `SnapshotMarker`, recording the maximum seen sequence number (`X`) across items and trailing `SeqNoAdvanced` events, and emitting the finalized resumable offset `[X, X]` only on `OSOSnapshotEnd` — decodes Snappy/XATTR framing via `decodeDcpPayload` (`couchbase/xattr.go`) — decompressing first if `DatatypeFlagCompressed` is set and splitting `Xattrs` from clean document body `Value` if `DatatypeFlagXattrs` is set (zero-alloc fast path when neither flag is set) — and wraps raw `gocbcore` events into `go-dcp` models with `Offset`, `Xattrs`, resolved `CollectionName`, and `EventTime`.
+2.  Applies per-vBucket gating: checks shutdown state, waits for rollback mitigation persistence (`waitRollbackMitigation`), applies optional catchup filtering (`needCatchup`), enforces `dcp.listener.skipUntil` and `checkpoint.startTime` seek filtering (advancing checkpoints silently past skipped history when `checkpoint.autoReset: timestamp`), and enforces finite-mode `dcp.endTime` bounds (dropping post-`endTime` events and invoking `EndTimeReachedHandler` to close the vBucket early).
+3.  Verifies snapshot boundaries (`IsInSnapshotMarker`), tracks **Out-of-Sequence-Order (OSO) snapshots** (`OSOSnapshotStart` / `OSOSnapshotEnd`) — allowing out-of-order backfill items without a preceding `SnapshotMarker`, recording the maximum seen sequence number (`X`) across items and trailing `SeqNoAdvanced` events, and emitting the finalized resumable offset `[X, X]` only on `OSOSnapshotEnd` — decodes Snappy/XATTR framing via `decodeDcpPayload` (`couchbase/xattr.go`) — decompressing first if `DatatypeFlagCompressed` is set and splitting `Xattrs` from clean document body `Value` if `DatatypeFlagXattrs` is set (zero-alloc fast path when neither flag is set, and body omitted on the wire when `dcp.config.noValue: true`) — and delivers either boxed `models.ListenerArgs` or zero-allocation stack-allocated `TypedEventHandlers` (`MutationEvent` / `DeletionEvent` / `ExpirationEvent` with pooled Snappy buffers when prefetch is enabled) to the [Stream](05_stream_.md).
 4.  Optionally opens a tracing span and forwards `models.ListenerArgs` to the [Stream](05_stream_.md).
 5.  Maintains lock-free atomic event counters (`TotalMutations`, `TotalDeletions`, `TotalExpirations`) exposed via Prometheus metrics.
 
@@ -105,16 +105,16 @@ The Prometheus collector scrapes every active observer to emit `cbgo_mutation_to
 
 ## Observer vs. Consumer / Listener
 
-| Feature          | Observer (Internal)                                               | Consumer / Listener (User-Defined)            |
-| :--------------- | :---------------------------------------------------------------- | :-------------------------------------------- |
-| **Implemented By** | `go-dcp` library (`couchbase/observer.go`)                      | Your application code                         |
-| **Scope**        | One instance per assigned vBucket stream                          | One instance/function for the client          |
-| **Input**        | Raw `gocbcore` DCP callbacks                                      | `models.ListenerContext`                      |
-| **Role**         | Persistence gating, filtering, wrapping, atomic per-vBucket stats | Business logic + `ctx.Ack()` / `ctx.Commit()` |
+| Feature          | Observer (Internal)                                               | Consumer / Listener / TypedConsumer (User-Defined)                        |
+| :--------------- | :---------------------------------------------------------------- | :------------------------------------------------------------------------ |
+| **Implemented By** | `go-dcp` library (`couchbase/observer.go`)                      | Your application code                                                     |
+| **Scope**        | One instance per assigned vBucket stream                          | One instance/function for the client                                      |
+| **Input**        | Raw `gocbcore` DCP callbacks                                      | `models.ListenerContext` or typed `MutationEvent`/`DeletionEvent`/`ExpirationEvent` |
+| **Role**         | Persistence gating, filtering, decoding, wrapping, per-vBucket stats | Business logic + `ctx.Ack()` / `AckToken` / `Commit()`                    |
 
 ## Conclusion
 
-The **Observer** bridges raw `gocbcore` per-vBucket DCP callbacks and the `Stream` layer, handling persistence gating, `SkipUntil` filtering, snapshot verification, failover branch tracking, and per-vBucket metrics.
+The **Observer** bridges raw `gocbcore` per-vBucket DCP callbacks and the `Stream` layer, handling persistence gating, `SkipUntil` / `startTime` / `endTime` filtering, Snappy/XATTR decoding, zero-allocation typed event dispatch, snapshot verification, failover branch tracking, and per-vBucket metrics.
 
 Next, let's see how multiple `go-dcp` instances divide vBuckets across a group using **Membership / VBucket Discovery**.
 

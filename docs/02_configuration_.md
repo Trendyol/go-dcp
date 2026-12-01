@@ -13,7 +13,7 @@ The **Configuration** (`config.Dcp`) is the blueprint that tells the `Dcp Client
 
 ## Providing Configuration
 
-All `go-dcp` constructors — `dcp.NewDcp`, `dcp.NewDcpWithLogger`, and `dcp.NewExtendedDcp` — accept `cfg any` in any of three forms:
+All `go-dcp` constructors — `dcp.NewDcp`, `dcp.NewDcpWithLogger`, `dcp.NewExtendedDcp`, `dcp.NewTypedDcp`, and `dcp.NewTypedDcpWithLogger` — accept `cfg any` in any of three forms:
 
 1.  **YAML File Path (`string`):** e.g. `dcp.NewDcp("config.yml", listener)`. Supports `${ENV_VAR}` placeholder substitution inside YAML scalar values.
 2.  **Go Struct (`*config.Dcp` or `config.Dcp`):** e.g. `dcp.NewDcp(cfg, listener)` — useful when building config programmatically.
@@ -25,10 +25,10 @@ All `go-dcp` constructors — `dcp.NewDcp`, `dcp.NewDcpWithLogger`, and `dcp.New
 | :---------------------- | :----------------------------------------------------------------------------------------------------- |
 | **Connection**          | `hosts`, `username`, `password`, `connectionTimeout`, `connectionBufferSize`, `maxQueueSize`, `maxIdemponentCallAttempts`, `secureConnection`, `rootCAPath` |
 | **Data Filtering**      | `bucketName`, `scopeName`, `collectionNames`, `dcp.listener.skipUntil`                                 |
-| **DCP Stream Settings** | `dcp.mode` (`infinite`/`finite`), `dcp.bufferSize`, `dcp.prefetch.*` (`enabled`, `bufferSize`, `workers`), `dcp.connectionBufferSize`, `dcp.connectionTimeout`, `dcp.maxQueueSize`, `dcp.config.priority` (`low`/`medium`/`high`), `dcp.config.disableChangeStreams`, `dcp.config.includeXattrs`, `dcp.config.disableCompression`, `dcp.config.enableOSOBackfill` |
-| **Checkpointing**       | `checkpoint.type` (`auto`/`manual`), `checkpoint.autoReset` (`earliest`/`latest`), `checkpoint.interval`, `checkpoint.timeout` |
-| **Metadata Storage**    | `metadata.type` (`couchbase`/`file`/`noop`), `metadata.readOnly`, `metadata.config`                    |
-| **Membership / Group**  | `dcp.group.name`, `dcp.group.membership.type`, `memberNumber`, `totalMembers`, `rebalanceDelay`, `config`, `leaderElection.*` |
+| **DCP Stream Settings** | `dcp.mode` (`infinite`/`finite`), `dcp.endTime`, `dcp.bufferSize`, `dcp.prefetch.*` (`enabled`, `bufferSize`, `workers`), `dcp.connectionBufferSize`, `dcp.connectionTimeout`, `dcp.maxQueueSize`, `dcp.config.priority` (`low`/`medium`/`high`), `dcp.config.disableChangeStreams`, `dcp.config.includeXattrs`, `dcp.config.noValue`, `dcp.config.disableCompression`, `dcp.config.enableOSOBackfill` |
+| **Checkpointing**       | `checkpoint.type` (`auto`/`manual`), `checkpoint.autoReset` (`earliest`/`latest`/`timestamp`/`offsets`), `checkpoint.startTime`, `checkpoint.initialOffsets`, `checkpoint.interval`, `checkpoint.timeout`, `checkpoint.rollbackToZeroWhenCorrupted` |
+| **Metadata Storage**    | `metadata.type` (`couchbase`/`file`/`noop`), `metadata.readOnly`, `metadata.config` (incl. `maxConcurrency`) |
+| **Membership / Group**  | `dcp.group.name`, `dcp.group.membership.type`, `assignmentStrategy` (`consistent`/`range`), `memberNumber`, `totalMembers`, `rebalanceDelay`, `config`, `leaderElection.*` (incl. `rpc.tls.*`) |
 | **Rollback Mitigation** | `rollbackMitigation.disabled`, `rollbackMitigation.interval`, `rollbackMitigation.configWatchInterval` |
 | **Health Checks**       | `healthCheck.disabled`, `healthCheck.interval`, `healthCheck.timeout`                                  |
 | **API & Metrics**       | `api.disabled`, `api.port`, `metric.path`, `metric.labels`, `debug`                                    |
@@ -167,10 +167,10 @@ sequenceDiagram
 
 Key behaviors to note:
 
-*   **Defaults (`ApplyDefaults`):** Missing fields receive safe defaults — e.g. `metadata.type: couchbase`, `dcp.group.membership.type: couchbase`, `api.disabled: false` (port `8080`), `rollbackMitigation.disabled: false` (`interval: 1s`, `configWatchInterval: 10s`), `checkpoint.type: auto` (`interval: 1m`, `autoReset: earliest`), `dcp.bufferSize: 16mb`, `dcp.config.priority: low`, `logging.level: info`.
-*   **Validation (`Validate`):** Returns an error before connecting if `totalMembers` is outside `1..4096`, `memberNumber` is outside `1..totalMembers`, or `api.port` / `leaderElection.rpc.port` is outside `0..65535`.
+*   **Defaults (`ApplyDefaults`):** Missing fields receive safe defaults — e.g. `metadata.type: couchbase` (`maxConcurrency: 64`), `dcp.group.membership.type: couchbase`, `dcp.group.membership.assignmentStrategy: consistent`, `dcp.group.membership.rebalanceDelay: 5s`, `api.disabled: false` (port `8080`), `rollbackMitigation.disabled: false` (`interval: 1s`, `configWatchInterval: 10s`), `checkpoint.type: auto` (`interval: 1m`, `autoReset: earliest`), `dcp.bufferSize: 16mb`, `dcp.config.priority: low`, `logging.level: info`.
+*   **Validation (`Validate`):** Returns an error before connecting if `totalMembers` is outside `1..4096`, `memberNumber` is outside `1..totalMembers`, `assignmentStrategy` is invalid, `checkpoint.autoReset` / `startTime` / `initialOffsets` or `dcp.endTime` bounds are invalid, `dcp.prefetch.*` / `leaderElection.rpc.tls.*` / `metric.labels` are misconfigured, or `api.port` / `leaderElection.rpc.port` is outside `0..65535`.
 *   **Safe logging:** When printing the active configuration at startup, `go-dcp` masks `password`, any credentials embedded in `hosts` URLs, and sensitive keys (`password`, `secret`, `token`, `apiKey`, `credential`, `private_key`, `auth`, etc.) inside `metadata.config`, `dcp.group.membership.config`, and `leaderElection.config`.
-*   **Custom logging:** `go-dcp` uses `zerolog`. If you install a custom logger with `dcp.NewDcpWithLogger` or `logger.Set`, `logging.level` will not overwrite your logger.
+*   **Custom logging:** `go-dcp` uses Go's standard library `log/slog`. If you install a custom `*slog.Logger` with `dcp.NewDcpWithLogger`, `dcp.NewTypedDcpWithLogger`, or `logger.Set`, `logging.level` will not overwrite your logger.
 
 ## Conclusion
 

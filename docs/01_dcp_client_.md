@@ -24,7 +24,7 @@ package main
 
 import (
 	"github.com/Trendyol/go-dcp"
-	"github.com/Trendyol/go-dcp/logger" // Structured logging (zerolog)
+	"github.com/Trendyol/go-dcp/logger" // Structured logging (log/slog)
 	"github.com/Trendyol/go-dcp/models" // Event types
 )
 
@@ -60,11 +60,13 @@ func main() {
 
 ### Constructors and Client Methods
 
-`go-dcp` provides three constructors:
+`go-dcp` provides five constructors:
 
 *   `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` and a `models.Listener` function.
-*   `dcp.NewDcpWithLogger(cfg, listener, zerologLogger)` — installs a custom `zerolog.Logger` before creating the client.
+*   `dcp.NewDcpWithLogger(cfg, listener, slogLogger)` — installs a custom standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
 *   `dcp.NewExtendedDcp(cfg, consumer)` — accepts a full `models.Consumer` implementation (`ConsumeEvent` + `TrackOffset`).
+*   `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with value-embedded events, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker`).
+*   `dcp.NewTypedDcpWithLogger(cfg, typedConsumer, slogLogger)` — combines `NewTypedDcp` with a custom standard library `*slog.Logger`.
 
 The returned `dcp.Dcp` interface provides lifecycle and extension hooks:
 
@@ -87,8 +89,8 @@ type Dcp interface {
 *   `WaitUntilReady()` returns a channel that is closed once metadata, membership, API, health checks, and initial stream opening have started.
 *   `Commit()` flushes dirty acknowledged offsets immediately (useful with `checkpoint.type: manual` or before shutdown).
 *   `SetMetadata(...)`, `SetMetricCollectors(...)`, `SetEventHandler(...)`, and `SetSystemEventHandler(...)` let you plug in custom checkpoint storage, extra Prometheus collectors, rebalance/stream lifecycle hooks, or cluster-deduplicated scope/collection schema event hooks before calling `Start()`.
-*   `Start()` blocks until interrupted by `SIGINT`/`SIGTERM`, explicitly stopped via `Close()`, or automatically completed when `dcp.mode: finite` finishes draining all assigned vBuckets.
-*   `Close()` is idempotent and cleanly shuts down streams, commits pending offsets, stops rollback mitigation/healthcheck/membership/API, and closes Couchbase connections.
+*   `Start()` blocks until interrupted by `SIGINT`/`SIGTERM`, explicitly stopped via `Close()`, or automatically completed when `dcp.mode: finite` finishes draining all assigned vBuckets (or reaches `dcp.endTime`).
+*   `Close()` is idempotent and cleanly shuts down streams and flushes checkpoints before closing membership/leader election, stopping rollback mitigation/healthcheck/API, and closing Couchbase connections.
 
 ## Behind the Scenes
 
@@ -108,8 +110,8 @@ sequenceDiagram
     CBCli->>CBSrv: Establish KV / Metadata connections
     CBSrv-->>CBCli: Connected
     DcpClient->>CBSrv: Fetch cluster version & bucket info (HTTP)
-    DcpClient->>CBCli: DcpConnect(useExpiryOpcode, useChangeStreams)
-    CBCli->>CBSrv: Establish DCP connection
+    DcpClient->>CBCli: DcpConnectWithOptions(expiryOpcode, changeStreams, osoBackfill)
+    CBCli->>CBSrv: Establish DCP connection (flags: deleteTimes, xattrs, noValue)
     CBSrv-->>CBCli: DCP Ready
     DcpClient-->>App: Return Dcp instance
 

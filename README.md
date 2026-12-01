@@ -88,11 +88,10 @@ go get github.com/Trendyol/go-dcp
 
 You can construct a client with:
 - `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` with a `models.Listener` callback.
-- `dcp.NewDcpWithLogger(cfg, listener, zerologLogger)` — installs a custom `zerolog.Logger` before creating the client.
-- `dcp.NewDcpWithSlog(cfg, listener, slogLogger)` — installs a standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
+- `dcp.NewDcpWithLogger(cfg, listener, slogLogger)` — installs a custom standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
 - `dcp.NewExtendedDcp(cfg, consumer)` — uses a full `models.Consumer` (`ConsumeEvent` + `TrackOffset`).
 - `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with value-embedded events, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker` for deferred `AckToken` acks).
-- `dcp.NewTypedDcpWithSlog(cfg, typedConsumer, slogLogger)` — combines `NewTypedDcp` with a standard library `*slog.Logger`.
+- `dcp.NewTypedDcpWithLogger(cfg, typedConsumer, slogLogger)` — combines `NewTypedDcp` with a custom standard library `*slog.Logger`.
 
 #### Zero-Allocation `TypedConsumer` Example
 
@@ -106,7 +105,7 @@ func (myConsumer) OnMutation(ev *models.MutationEvent) bool {
 func (myConsumer) OnDeletion(ev *models.DeletionEvent) bool     { return true }
 func (myConsumer) OnExpiration(ev *models.ExpirationEvent) bool { return true }
 
-connector, err := dcp.NewTypedDcpWithSlog("config.yml", myConsumer{}, slog.Default())
+connector, err := dcp.NewTypedDcpWithLogger("config.yml", myConsumer{}, slog.Default())
 ```
 
 See [examples/typed/main.go](examples/typed/main.go) for a complete runnable example.
@@ -182,7 +181,7 @@ See [examples/typed/main.go](examples/typed/main.go) for a complete runnable exa
 | `api.port`                               |        int        |    no    |    8080    | HTTP API listen port (`0..65535`). Multiple `go-dcp` instances in the same process configured with the same port share a single HTTP server and `/metrics` endpoint.                                                                          |
 | `metric.path`                            |      string       |    no    |  /metrics  | Prometheus metrics endpoint path.                                                                                                                                                                                                             |
 | `metric.labels`                          | map[string]string |    no    |  *not set  | Optional custom Prometheus constant labels attached to every metric of this instance (valid Prometheus label names, not starting with `__`). Merged with default `bucket` and `group` labels.                                                 |
-| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`, `error`) using `zerolog`. Ignored if a custom logger is installed via `NewDcpWithLogger`, `NewDcpWithSlog`, `NewTypedDcpWithSlog`, `logger.Set`, or `logger.SetSlog`.                        |
+| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`, `error`) using standard library `log/slog` JSON output. Ignored if a custom `*slog.Logger` is installed via `NewDcpWithLogger`, `NewTypedDcpWithLogger`, or `logger.Set`.                        |
 
 ### Environment Variables
 
@@ -280,7 +279,7 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 | Date taking effect | Version | Change                                                                                 | How to check        |
 |--------------------|---------|----------------------------------------------------------------------------------------|---------------------|
 | December 14, 2023  | v1.1.19 | dcp.config.[DisableExpiryOpcode,DisableStreamEndByClient, EnableChangeStreams] removed | Review your configs |
-| Unreleased         | next    | `dcp.group.membership.assignmentStrategy` defaults to `consistent` (HRW on `couchbase`/`kubernetesHa`, Jump Consistent Hash on `static`/`kubernetesStatefulSet`/`dynamic`). `couchbase` and `kubernetesHa` auto-negotiate `range` during rolling upgrades from older pods; set `assignmentStrategy: range` explicitly if rolling-upgrading `static`/`kubernetesStatefulSet`/`dynamic` clusters without a simultaneous rollout. | Review `dcp.group.membership.assignmentStrategy` |
+| Unreleased         | next    | Replaced `zerolog` with Go standard library `log/slog`: `logger.Set`, `logger.New`, `logger.ParseLevel`, `dcp.NewDcpWithLogger`, and `dcp.NewTypedDcpWithLogger` now use `*slog.Logger` / `slog.Level`. | Migrate custom `zerolog.Logger` usages to `*slog.Logger` |
 
 ### Examples
 
@@ -313,10 +312,6 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
   kind load docker-image go-dcp-k8s-ha-test:local --name go-dcp-ha
   KUBECONFIG=/tmp/kind-kubeconfig K8S_REQUIRE_CLUSTER=true go test -v -race -tags=k8s_integration -count=1 -timeout=10m ./test/k8s
   kind delete cluster --name go-dcp-ha
-  ```
-- **Downstream compatibility test (`go-dcp-redis`):**
-  ```sh
-  cd test/compatibility/go-dcp-redis && go test -race -v ./...
   ```
 
 ## Grafana Metric Dashboard

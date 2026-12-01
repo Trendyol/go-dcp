@@ -87,7 +87,7 @@ func listener(ctx *models.ListenerContext) {
 Useful fields available on `DcpMutation`, `DcpDeletion`, and `DcpExpiration`:
 
 *   `Key ([]byte)` — document ID.
-*   `Value ([]byte)` — clean decompressed document body (on mutations; nil/empty on deletions or xattr-only documents). Even when `dcp.config.includeXattrs: true`, XATTR binary framing is stripped so `Value` always contains only the body.
+*   `Value ([]byte)` — clean decompressed document body (on mutations; nil/empty on deletions, xattr-only documents, or when `dcp.config.noValue: true` key-only mode is enabled). Even when `dcp.config.includeXattrs: true`, XATTR binary framing is stripped so `Value` always contains only the body.
 *   `Xattrs (map[string][]byte)` & `HasXattrs() bool` (on `models.DcpMutation` and `models.DcpDeletion`) — parsed Couchbase Extended Attributes (user and system XATTRs) when `dcp.config.includeXattrs: true`; `nil` otherwise.
 *   `VbID (uint16)`, `SeqNo (uint64)`, `Cas (uint64)`, `RevNo (uint64)`.
 *   `ScopeName (string)` and `CollectionName (string)` — live-resolved Couchbase scope and collection names (dynamically updated as collections/scopes are created or dropped, even when streaming with `collectionNames: ["*"]` or `scopeName: "*"`).
@@ -132,6 +132,27 @@ defer connector.Close()
 connector.Start()
 ```
 
+## Zero-Allocation `TypedConsumer` Fast Path
+
+For high-throughput connectors where heap allocations per DCP event matter, implement `models.TypedConsumer` and register it with `dcp.NewTypedDcp` or `dcp.NewTypedDcpWithLogger`:
+
+```go
+type TypedConsumer interface {
+	OnMutation(event *MutationEvent) bool
+	OnDeletion(event *DeletionEvent) bool
+	OnExpiration(event *ExpirationEvent) bool
+}
+```
+
+Key design details:
+
+*   **Zero-allocation synchronous ack:** Return `true` from `OnMutation` / `OnDeletion` / `OnExpiration` to acknowledge the event immediately with `0 allocs/op` (no `ListenerContext`, `Offset` pointer, or closure allocation).
+*   **Deferred async ack (`AckToken`):** Optionally implement `models.AcknowledgerAware` (`SetAcknowledger(models.EventAcknowledger)`) to receive an acknowledger handle. Capture `tok := event.AckToken()` (a small value type), return `false`, and later call `ack.Ack(&tok)` (and `ack.Commit()` when needed) after flushing your batch.
+*   **Borrowed slices & zero-alloc XATTR iteration:** `event.Key`, `event.Value`, and slices yielded to `event.ForEachXattr(func(key, val []byte) bool)` are borrowed and valid only until the callback returns; copy bytes if retaining them asynchronously.
+*   **Value-type offset tracking:** Optionally implement `models.OffsetTracker` (`TrackOffset(vbID uint16, offset models.EventOffset)`) for allocation-free offset notifications.
+
+See [examples/typed/main.go](../examples/typed/main.go) for a complete runnable example.
+
 ## Lifecycle Hooks with `models.EventHandler` and `models.SystemEventHandler`
 
 If your application needs to react to stream or rebalance transitions (for example, flushing buffers before a rebalance stops streams), implement `models.EventHandler` and register it with `connector.SetEventHandler(handler)` before `connector.Start()`:
@@ -173,19 +194,18 @@ sequenceDiagram
     Note over Stream: Advances vBucket offset, invokes TrackOffset, marks vBucket dirty
 ```
 
-## Listener vs. Consumer: Quick Comparison
+## Listener vs. Consumer vs. TypedConsumer: Quick Comparison
 
-| Feature          | `Listener` Function (`func(*models.ListenerContext)`) | `Consumer` Interface (`models.Consumer`)                |
-| :--------------- | :---------------------------------------------------- | :------------------------------------------------------ |
-| **Constructor**  | `dcp.NewDcp` / `dcp.NewDcpWithLogger`                 | `dcp.NewExtendedDcp`                                    |
-| **Simplicity**   | Single callback function                              | Struct type implementing two methods                    |
-| **State Mgmt**   | Closure / external state                              | Encapsulated fields on your struct                      |
-| **Event Handling** | `listener(ctx)`                                     | `ConsumeEvent(ctx)`                                     |
-| **Offset Mgmt**  | Via `ctx.Ack()` / `ctx.Commit()`                      | `ctx.Ack()` / `ctx.Commit()` + `TrackOffset(vbID, off)` |
+| Feature          | `Listener` Function (`func(*models.ListenerContext)`) | `Consumer` Interface (`models.Consumer`)                | `TypedConsumer` (`models.TypedConsumer`)                                |
+| :--------------- | :---------------------------------------------------- | :------------------------------------------------------ | :---------------------------------------------------------------------- |
+| **Constructor**  | `dcp.NewDcp` / `dcp.NewDcpWithLogger`                 | `dcp.NewExtendedDcp`                                    | `dcp.NewTypedDcp` / `dcp.NewTypedDcpWithLogger`                         |
+| **Simplicity**   | Single callback function                              | Struct type implementing two methods                    | Typed callbacks (`OnMutation` / `OnDeletion` / `OnExpiration`)          |
+| **Allocations**  | Standard (`ListenerContext` + boxed event)            | Standard (`ListenerContext` + boxed event)              | Zero-allocation hot path (stack-embedded events & `ForEachXattr`)       |
+| **Ack / Commit** | `ctx.Ack()` / `ctx.Commit()`                          | `ctx.Ack()` / `ctx.Commit()` + `TrackOffset(vbID, off)` | Return `true` (sync) or `ev.AckToken()` + `EventAcknowledger` (async)   |
 
 ## Conclusion
 
-In this chapter, you learned how `go-dcp` delivers events to your `Listener` or `Consumer`, what fields `ListenerContext` and event structs expose, why `ctx.Ack()` (and `ctx.Commit()` in manual mode) drives checkpointing, and how `EventHandler` hooks into stream and rebalance lifecycles.
+In this chapter, you learned how `go-dcp` delivers events to your `Listener`, `Consumer`, or zero-allocation `TypedConsumer`, what fields event structs expose, how `ctx.Ack()` / `AckToken` drive checkpointing, and how `EventHandler` and `SystemEventHandler` hook into stream, rebalance, and schema lifecycles.
 
 Next, let's look at how `go-dcp` communicates with Couchbase under the hood.
 

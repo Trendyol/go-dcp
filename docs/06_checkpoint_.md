@@ -18,7 +18,7 @@ For every vBucket, `models.CheckpointDocument` stores:
 Checkpoint storage is configured at the **top-level `metadata` section** of your YAML config (separate from `checkpoint`), supporting three built-in backends plus custom implementations via `connector.SetMetadata(...)`:
 
 1.  **`couchbase` (Default, Recommended for production & multi-instance groups):**
-    Stores each vBucket checkpoint in Couchbase Extended Attributes (Xattrs) under keys formatted as `_connector:cbgo:<groupName>:checkpoint:<vbID>`. Can store metadata in the same bucket or a dedicated bucket/cluster.
+    Stores each vBucket checkpoint in Couchbase Extended Attributes (Xattrs) under keys formatted as `_connector:cbgo:<groupName>:checkpoint:<vbID>`. Can store metadata in the same bucket or a dedicated bucket/cluster. Concurrent KV ops are bounded by `metadata.config.maxConcurrency` (default `64` via `errgroup.SetLimit`), and saves implement `metadata.DirtyOnlyMetadata` so `Checkpoint.Save()` allocates and writes documents **only for dirty vBuckets**.
 2.  **`file`:**
     Persists checkpoints to a single local JSON file specified by `metadata.config.fileName`. Writes are atomic (temp file in the same directory -> `0600` permissions -> `fsync` -> `os.Rename`) so a crash mid-write never corrupts the checkpoint file. Suitable for single-instance deployments.
 3.  **`noop`:**
@@ -31,7 +31,12 @@ You can also set `metadata.readOnly: true` to load existing checkpoints without 
 ```yaml
 checkpoint:
   type: auto                         # "auto" or "manual" (default: auto)
-  autoReset: earliest                # "earliest" or "latest" when no checkpoint exists (default: earliest)
+  autoReset: earliest                # "earliest", "latest", "timestamp", or "offsets" when no checkpoint exists (default: earliest)
+  # startTime: "2026-01-01T00:00:00Z" # Required when autoReset is "timestamp" (RFC3339)
+  # initialOffsets:                   # Required when autoReset is "offsets"
+  #   0:
+  #     seqNo: 100
+  #     vbUUID: 0                     # Optional; auto-resolved from failover logs if omitted
   interval: 1m                       # Auto-save interval (default: 1m)
   timeout: 1m                        # Timeout for metadata load/save/clear operations (default: 1m)
   rollbackToZeroWhenCorrupted: false # Roll all assigned vBuckets back to 0 and repair storage if any checkpoint is corrupted (default: false)
@@ -49,6 +54,7 @@ metadata:
     # password: "meta-password"
     # connectionBufferSize: "5mb"
     # maxQueueSize: "2048"
+    # maxConcurrency: "64"
     # connectionTimeout: "1m"
     # secureConnection: "false"
     # rootCAPath: "/path/to/ca.pem"
@@ -119,6 +125,8 @@ When `Stream.Open()` starts, `Checkpoint.Load()` runs automatically:
     *   **`BucketUUID` mismatch** (e.g., bucket was flushed or recreated): Logs a warning and resets to an empty checkpoint document.
     *   **Empty checkpoint + `checkpoint.autoReset: latest`:** Fetches the vBucket's failover log and initializes the starting offset to the server's current `SeqNo` (and `failOverLogs[0].VbUUID`), marking non-zero seqNos dirty so they get persisted.
     *   **Empty checkpoint + `checkpoint.autoReset: earliest` (default):** Starts from `SeqNo: 0`.
+    *   **Empty checkpoint + `checkpoint.autoReset: timestamp`:** Starts from `SeqNo: 0` and configures the observer to skip events earlier than `checkpoint.startTime` while still advancing checkpoints so subsequent restarts do not rescan skipped history.
+    *   **Empty checkpoint + `checkpoint.autoReset: offsets`:** Seeds each vBucket from `checkpoint.initialOffsets[vbID]` (`seqNo`, optional `vbUUID`, `startSeqNo`, `endSeqNo`); if `vbUUID` is omitted for a non-zero `seqNo`, it is automatically resolved from Couchbase failover logs, and initial offsets are marked dirty so they persist.
     *   **Saved `SeqNo > currentSeqNo`** (e.g., after a hard failover on the server): Logs a warning and defers to Couchbase DCP rollback during `OpenStream` (also clamping `LatestSeqNo >= SeqNo` in finite mode so Couchbase performs rollback cleanly instead of rejecting with `ENGINE_ERANGE`).
     *   **`checkpoint.rollbackToZeroWhenCorrupted: true`:** If any assigned vBucket checkpoint is corrupted (unparseable JSON, missing fields, `BucketUUID` mismatch, `SeqNo > currentSeqNo`, invalid snapshot bounds, or `SeqNo > 0` with `VbUUID == 0`), rolls **all** assigned vBuckets back to `SeqNo: 0` (even when `autoReset: latest`) and persists clean zero checkpoints to repair storage so subsequent restarts do not re-trigger rollback loops. Transient network/I/O load errors still fail rather than rolling back.
 
@@ -134,7 +142,7 @@ sequenceDiagram
     Metadata-->>Checkpoint: Saved CheckpointDocuments
     Checkpoint->>CBCli: GetVBucketSeqNos(false)
     CBCli-->>Checkpoint: Current high seqNos
-    Note over Checkpoint: Validates BucketUUID, applies autoReset (earliest/latest), handles seqNo > latest
+    Note over Checkpoint: Validates BucketUUID, applies autoReset (earliest/latest/timestamp/offsets), handles seqNo > latest
     Checkpoint-->>Stream: Starting offsets & dirty map
     Stream->>CBCli: OpenStream(vbID, collectionIDs, offset, observer)
 ```
@@ -150,11 +158,17 @@ type Metadata interface {
 	Load(vbIds []uint16, bucketUUID string) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error)
 	Clear(vbIds []uint16) error
 }
+
+// Optional interface: return true if Save only inspects dirty vBuckets,
+// allowing Checkpoint.Save() to allocate CheckpointDocuments for dirty vBuckets only.
+type DirtyOnlyMetadata interface {
+	SaveDirtyOnly() bool
+}
 ```
 
 ## Conclusion
 
-Checkpointing provides durable, restart-safe progress tracking with `couchbase`, atomic `file`, `noop`, or custom backends, automatic `BucketUUID` reset on bucket flush, `earliest`/`latest` bootstrap behavior, and race-free dirty offset tracking.
+Checkpointing provides durable, restart-safe progress tracking with bounded-concurrency dirty-only `couchbase`, atomic `file`, `noop`, or custom backends, automatic `BucketUUID` reset on bucket flush, `earliest`/`latest`/`timestamp`/`offsets` bootstrap modes, and race-free dirty offset tracking.
 
 Next, let's look at how `go-dcp` protects your consumer from Couchbase vBucket rollbacks during node failovers.
 

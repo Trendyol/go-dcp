@@ -245,11 +245,117 @@ type streamEndNotSupportedData struct {
 	ending atomic.Bool
 }
 
+func (s *stream) isStaleOffset(
+	vbID uint16,
+	observers *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer],
+	current *models.Offset,
+	candidate *models.Offset,
+) bool {
+	if current == nil || candidate == nil {
+		return false
+	}
+	if current.VbUUID == candidate.VbUUID {
+		return current.SeqNo > candidate.SeqNo
+	}
+	if current.SeqNo <= candidate.SeqNo {
+		return false
+	}
+	if observers != nil {
+		if obs, ok := observers.Load(vbID); ok && obs != nil {
+			if checker, ok := obs.(couchbase.OffsetOrderChecker); ok {
+				return checker.IsStaleOffset(current.VbUUID, current.SeqNo, candidate.VbUUID, candidate.SeqNo)
+			}
+		}
+	}
+	return false
+}
+
+func buildOpenedOffset(current *models.Offset, found bool, res couchbase.StreamOpenResult) (*models.Offset, bool) {
+	if res.RolledBack {
+		var latestSeqNo uint64
+		if found && current != nil {
+			latestSeqNo = current.LatestSeqNo
+		}
+		return &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: uint64(res.SeqNo), EndSeqNo: uint64(res.SeqNo)},
+			VbUUID:         res.VbUUID,
+			SeqNo:          uint64(res.SeqNo),
+			LatestSeqNo:    latestSeqNo,
+		}, true
+	}
+
+	// Populate in-memory VbUUID for empty (0, 0) initial offsets so idle vBuckets
+	// don't stay at VbUUID=0 before their first event arrives.
+	if found && current != nil && current.VbUUID == 0 && current.SeqNo == 0 && res.VbUUID != 0 {
+		snap := &models.SnapshotMarker{}
+		if current.SnapshotMarker != nil {
+			snap.StartSeqNo = current.StartSeqNo
+			snap.EndSeqNo = current.EndSeqNo
+		}
+		return &models.Offset{
+			SnapshotMarker: snap,
+			VbUUID:         res.VbUUID,
+			SeqNo:          0,
+			LatestSeqNo:    current.LatestSeqNo,
+		}, false
+	}
+	return nil, false
+}
+
+func (s *stream) onStreamOpen(res couchbase.StreamOpenResult) {
+	s.stateMu.RLock()
+	vbIDRange := s.vbIDRange
+	offsets := s.offsets
+	dirtyOffsets := s.dirtyOffsets
+	s.stateMu.RUnlock()
+
+	if vbIDRange == nil || offsets == nil || dirtyOffsets == nil || !vbIDRange.In(res.VbID) {
+		return
+	}
+
+	var updatedOffset *models.Offset
+	markDirty := false
+
+	offsets.StoreIf(res.VbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
+		next, dirty := buildOpenedOffset(current, found, res)
+		if next == nil {
+			return current, false
+		}
+		updatedOffset = next
+		markDirty = dirty
+		return next, true
+	})
+
+	if updatedOffset == nil {
+		return
+	}
+	if s.consumer != nil {
+		s.consumer.TrackOffset(res.VbID, updatedOffset)
+	}
+	if !markDirty {
+		return
+	}
+
+	dirtyOffsets.StoreIf(res.VbID, func(p bool, f bool) (bool, bool) {
+		if !f || !p {
+			return true, true
+		}
+		return p, false
+	})
+
+	s.stateMu.Lock()
+	if s.dirtyOffsets == dirtyOffsets {
+		s.anyDirtyOffset = true
+	}
+	s.stateMu.Unlock()
+}
+
 func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 	s.stateMu.RLock()
 	vbIDRange := s.vbIDRange
 	offsets := s.offsets
 	dirtyOffsets := s.dirtyOffsets
+	observers := s.observers
 	s.stateMu.RUnlock()
 
 	if vbIDRange == nil || offsets == nil || dirtyOffsets == nil || !vbIDRange.In(vbID) {
@@ -259,7 +365,7 @@ func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 
 	updated := false
 	offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
-		if found && current != nil && current.VbUUID == offset.VbUUID && current.SeqNo > offset.SeqNo {
+		if found && s.isStaleOffset(vbID, observers, current, offset) {
 			return current, false
 		}
 		updated = true
@@ -721,6 +827,9 @@ func (s *stream) openLocked() {
 		)
 		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
 			setter.SetCollectionRegistry(s.collectionRegistry)
+		}
+		if openSetter, ok := obs.(couchbase.StreamOpenHandlerSetter); ok {
+			openSetter.SetStreamOpenHandler(s.onStreamOpen)
 		}
 		if baseSetter, ok := obs.(couchbase.ObserverMetricBaseSetter); ok {
 			s.stateMu.RLock()

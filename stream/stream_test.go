@@ -1258,3 +1258,73 @@ func TestStream_CountersMonotonicAcrossRebalance(t *testing.T) {
 		t.Fatalf("checkpoint counters did not accumulate across rebalance: %+v", cm)
 	}
 }
+
+func TestStream_OnStreamOpenSyncsVbUUIDAndRollbackOffsets(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	meta := &fakeCheckpointMetadata{
+		loadState: wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2),
+	}
+	meta.loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+	meta.loadState.Store(1, models.NewEmptyCheckpointDocument(""))
+	st.metadata = meta
+	st.Open()
+	defer st.Close(true)
+
+	// 1. Non-rollback open populates empty (0, 0) offset's VbUUID without marking dirty.
+	st.onStreamOpen(couchbase.StreamOpenResult{VbID: 0, VbUUID: 111, SeqNo: 0, RolledBack: false})
+	if off, _ := st.offsets.Load(0); off.VbUUID != 111 || off.SeqNo != 0 {
+		t.Fatalf("expected VbUUID=111 SeqNo=0 after initial open, got %+v", off)
+	}
+	if _, _, anyDirty := st.GetOffsets(); anyDirty {
+		t.Fatal("non-rollback initial open on earliest must not mark dirty")
+	}
+
+	// 2. Advance vb 0 to (VbUUID=111, SeqNo=500), then simulate same-VbUUID rollback to SeqNo=300.
+	st.setOffset(0, &models.Offset{SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 500}, VbUUID: 111, SeqNo: 500}, true)
+	st.Save()
+	st.onStreamOpen(couchbase.StreamOpenResult{VbID: 0, VbUUID: 111, SeqNo: 300, RolledBack: true})
+	if off, _ := st.offsets.Load(0); off.VbUUID != 111 || off.SeqNo != 300 || off.StartSeqNo != 300 || off.EndSeqNo != 300 {
+		t.Fatalf("expected rollback reset to (111, 300), got %+v", off)
+	}
+	// Rollback must mark dirty and persist even if no further events arrive.
+	st.Save()
+	if saved := meta.savedDump[0]; saved == nil || saved.Checkpoint.SeqNo != 300 || saved.Checkpoint.VbUUID != 111 {
+		t.Fatalf("expected persisted post-rollback checkpoint (111, 300), got %+v", saved)
+	}
+	// Post-rollback events (301 < old 500) on same VbUUID must advance normally.
+	st.setOffset(0, &models.Offset{SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 301, EndSeqNo: 350}, VbUUID: 111, SeqNo: 301}, true)
+	if off, _ := st.offsets.Load(0); off.SeqNo != 301 {
+		t.Fatalf("expected post-rollback seqNo 301 to advance, got %+v", off)
+	}
+}
+
+func TestStream_AsyncOutOfOrderAckAcrossFailoverEpochDoesNotRegress(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	var held []*models.ListenerContext
+	st.consumer = &asyncTestConsumer{onEvent: func(ctx *models.ListenerContext) { held = append(held, ctx) }}
+	st.Open()
+	defer st.Close(true)
+
+	obs0, _ := st.observers.Load(0)
+	obs0.SetVbUUID(200)
+	obs0.(couchbase.FailoverLogAware).SetFailoverLog([]gocbcore.FailoverEntry{
+		{VbUUID: 200, SeqNo: 500},
+		{VbUUID: 100, SeqNo: 0},
+	})
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 600})
+	nowCas := uint64(time.Now().UnixNano())
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 499, Cas: nowCas, Key: []byte("old-epoch")})
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 500, Cas: nowCas, Key: []byte("new-epoch")})
+
+	if len(held) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(held))
+	}
+	// Ack newer epoch (200, 500) first, then older ancestor epoch (100, 499).
+	held[1].Ack()
+	held[0].Ack()
+
+	off, _ := st.offsets.Load(0)
+	if off.VbUUID != 200 || off.SeqNo != 500 {
+		t.Fatalf("out-of-order Ack across failover epochs regressed offset: got %+v, want (200, 500)", off)
+	}
+}

@@ -247,6 +247,35 @@ func TestClient_HardeningHelpers(t *testing.T) {
 	}
 }
 
+func TestSelectVbUUIDForSeqNo(t *testing.T) {
+	multiLogs := []gocbcore.FailoverEntry{
+		{VbUUID: 30, SeqNo: 80},
+		{VbUUID: 20, SeqNo: 50},
+		{VbUUID: 10, SeqNo: 0},
+	}
+	if got := SelectVbUUIDForSeqNo(nil, 10); got != 0 {
+		t.Fatalf("SelectVbUUIDForSeqNo(nil, 10) = %d, want 0", got)
+	}
+	for _, tc := range []struct {
+		seq  gocbcore.SeqNo
+		want gocbcore.VbUUID
+	}{
+		{0, 10},
+		{49, 10},
+		{50, 20},
+		{79, 20},
+		{80, 30},
+		{500, 30},
+	} {
+		if got := SelectVbUUIDForSeqNo(multiLogs, tc.seq); got != tc.want {
+			t.Fatalf("SelectVbUUIDForSeqNo(seq=%d) = %d, want %d", tc.seq, got, tc.want)
+		}
+	}
+	if got := SelectVbUUIDForSeqNo([]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 100}}, 50); got != 20 {
+		t.Fatalf("truncated SelectVbUUIDForSeqNo(50) = %d, want 20", got)
+	}
+}
+
 func TestClient_SanitizeAndIPv6Resolution(t *testing.T) {
 	// sanitizeHostsForLog masks credentials with '@' in username/password and leaves query '@' intact.
 	sanitized := sanitizeHostsForLog([]string{

@@ -59,9 +59,21 @@ type checkpoint struct {
 	corruptedReset        atomic.Int64
 }
 
+func (s *checkpoint) currentBucketUUID() string {
+	if s.client != nil {
+		if snapshot, err := s.client.GetDcpAgentConfigSnapshot(); err == nil && snapshot != nil {
+			if uuid := snapshot.BucketUUID(); uuid != "" {
+				return uuid
+			}
+		}
+	}
+	return s.bucketUUID
+}
+
 func (s *checkpoint) buildCheckpointDump(
 	offsets *wrapper.ConcurrentSwissMap[uint16, *models.Offset],
 	dirtyOffsetsDump map[uint16]bool,
+	bucketUUID string,
 ) (map[uint16]*models.CheckpointDocument, map[uint16]savedOffset) {
 	checkpointDump := map[uint16]*models.CheckpointDocument{}
 	savedOffsets := map[uint16]savedOffset{}
@@ -85,7 +97,7 @@ func (s *checkpoint) buildCheckpointDump(
 					EndSeqNo:   endSeqNo,
 				},
 			},
-			BucketUUID: s.bucketUUID,
+			BucketUUID: bucketUUID,
 		}
 		if dirtyOffsetsDump[vbID] {
 			savedOffsets[vbID] = savedOffset{vbUUID: off.VbUUID, seqNo: off.SeqNo}
@@ -121,14 +133,15 @@ func (s *checkpoint) Save() {
 		return
 	}
 
-	checkpointDump, savedOffsets := s.buildCheckpointDump(offsets, dirtyOffsetsDump)
+	bucketUUID := s.currentBucketUUID()
+	checkpointDump, savedOffsets := s.buildCheckpointDump(offsets, dirtyOffsetsDump, bucketUUID)
 	if len(checkpointDump) == 0 {
 		logger.Log.Trace("no offsets available to save")
 		return
 	}
 
 	start := time.Now()
-	err := s.metadata.Save(checkpointDump, dirtyOffsetsDump, s.bucketUUID)
+	err := s.metadata.Save(checkpointDump, dirtyOffsetsDump, bucketUUID)
 	s.offsetWriteLatency.Store(time.Since(start).Milliseconds())
 
 	if err == nil {
@@ -215,8 +228,12 @@ func (s *checkpoint) resolveZeroVbUUIDs() map[uint16]gocbcore.VbUUID {
 			if err != nil || len(logs) == 0 {
 				return
 			}
+			vbUUID := couchbase.SelectVbUUIDForSeqNo(logs, 0)
+			if vbUUID == 0 {
+				vbUUID = logs[0].VbUUID
+			}
 			mu.Lock()
-			result[vb] = logs[0].VbUUID
+			result[vb] = vbUUID
 			mu.Unlock()
 		}(vbID)
 	}
@@ -238,10 +255,11 @@ func (s *checkpoint) rollbackAllToZero(
 	// subsequent restarts (which would cause autoReset=latest to skip offline writes).
 	zeroVbUUIDs := s.resolveZeroVbUUIDs()
 
+	bucketUUID := s.currentBucketUUID()
 	for _, vbID := range s.vbIds {
 		currentSeqNo, _ := seqNoMap.Load(vbID)
 		vbUUID := zeroVbUUIDs[vbID]
-		zeroDoc := models.NewEmptyCheckpointDocument(s.bucketUUID)
+		zeroDoc := models.NewEmptyCheckpointDocument(bucketUUID)
 		zeroDoc.Checkpoint.VbUUID = uint64(vbUUID)
 
 		offsets.Store(vbID, &models.Offset{
@@ -259,7 +277,7 @@ func (s *checkpoint) rollbackAllToZero(
 
 	anyDirtyOffset := false
 	if len(resetDump) > 0 && s.metadata != nil {
-		if err := s.metadata.Save(resetDump, resetDirty, s.bucketUUID); err != nil {
+		if err := s.metadata.Save(resetDump, resetDirty, bucketUUID); err != nil {
 			logger.Log.Error("error while persisting rolled-back zero checkpoints", "error", err)
 			for _, vbID := range s.vbIds {
 				dirtyOffsets.Store(vbID, true)
@@ -352,11 +370,6 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 				)
 			}
 
-			if currentSeqNo != 0 {
-				dirtyOffsets.Store(vbID, true)
-				anyDirtyOffset = true
-			}
-
 			failOverLogs, err := s.client.GetFailOverLogs(vbID)
 			if err != nil {
 				logger.Log.Error("error while get failOver logs when initialize latest", "error", err)
@@ -369,6 +382,16 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 				return false
 			}
 
+			vbUUID := couchbase.SelectVbUUIDForSeqNo(failOverLogs, gocbcore.SeqNo(currentSeqNo))
+			if vbUUID == 0 {
+				vbUUID = failOverLogs[0].VbUUID
+			}
+
+			if currentSeqNo != 0 || vbUUID != 0 {
+				dirtyOffsets.Store(vbID, true)
+				anyDirtyOffset = true
+			}
+
 			latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
 
 			offsets.Store(vbID, &models.Offset{
@@ -376,7 +399,7 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 					StartSeqNo: currentSeqNo,
 					EndSeqNo:   currentSeqNo,
 				},
-				VbUUID:      failOverLogs[0].VbUUID,
+				VbUUID:      vbUUID,
 				SeqNo:       currentSeqNo,
 				LatestSeqNo: latestOffsetSeqNo,
 			})

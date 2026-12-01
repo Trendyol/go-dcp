@@ -232,6 +232,9 @@ func TestCheckpoint_LoadLatest(t *testing.T) {
 	if d, _ := dirty.Load(1); !d {
 		t.Fatal("expected vb 1 to be marked dirty")
 	}
+	if d, _ := dirty.Load(2); !d {
+		t.Fatal("expected vb 2 (seqNo=0 with VbUUID=88) to be marked dirty so VbUUID is persisted")
+	}
 	if o0, _ := offsets.Load(0); o0.SeqNo != 5 || o0.LatestSeqNo != 20 {
 		t.Fatalf("unexpected vb 0 offset: %+v", o0)
 	}
@@ -512,4 +515,58 @@ func TestCheckpoint_RollbackToZeroWhenCorrupted_StorageErrorAndSaveRetry(t *test
 			meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
 		cp.Load()
 	})
+}
+
+func TestCheckpoint_AutoResetLatestPersistsZeroSeqNoVbUUIDAcrossRestart(t *testing.T) {
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{AutoReset: CheckpointAutoResetTypeLatest},
+	}
+
+	// First startup: vb 0 is empty (seqNo=0), failover log has VbUUID=88.
+	seqNos1 := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+	seqNos1.Store(0, 0)
+	dump1 := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+	dump1.Store(0, models.NewEmptyCheckpointDocument("b1"))
+
+	fc1 := &fakeCheckpointClient{
+		numVBuckets:  1,
+		seqNos:       seqNos1,
+		failoverLogs: map[uint16][]gocbcore.FailoverEntry{0: {{VbUUID: 88, SeqNo: 0}}},
+	}
+	meta1 := &fakeCheckpointMetadata{loadState: dump1, loadExist: false}
+	fs := &fakeCheckpointStream{}
+	cp1 := NewCheckpoint(fs, []uint16{0}, fc1, meta1, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+	cp1.bucketUUID = "b1"
+
+	offsets1, dirty1, anyDirty1 := cp1.Load()
+	if !anyDirty1 {
+		t.Fatal("expected anyDirty=true so empty vBucket's VbUUID is persisted")
+	}
+	fs.offsets, fs.dirtyOffsets, fs.anyDirty = offsets1, dirty1, anyDirty1
+	cp1.Save()
+
+	saved := meta1.savedDump[0]
+	if saved == nil || saved.Checkpoint.VbUUID != 88 || saved.Checkpoint.SeqNo != 0 || saved.BucketUUID != "b1" {
+		t.Fatalf("expected persisted (VbUUID=88, SeqNo=0, BucketUUID=b1), got %+v", saved)
+	}
+
+	// Offline writes advance server seqNo to 50. Restart must resume from seqNo=0, NOT skip to 50.
+	seqNos2 := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+	seqNos2.Store(0, 50)
+	dump2 := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+	dump2.Store(0, saved)
+
+	fc2 := &fakeCheckpointClient{
+		numVBuckets:  1,
+		seqNos:       seqNos2,
+		failoverLogs: map[uint16][]gocbcore.FailoverEntry{0: {{VbUUID: 88, SeqNo: 0}}},
+	}
+	cp2 := NewCheckpoint(nil, []uint16{0}, fc2, &fakeCheckpointMetadata{loadState: dump2, loadExist: true},
+		cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+	cp2.bucketUUID = "b1"
+
+	offsets2, _, _ := cp2.Load()
+	if o0, _ := offsets2.Load(0); o0.SeqNo != 0 || o0.VbUUID != 88 {
+		t.Fatalf("restart skipped offline writes on previously empty vBucket: got %+v, want SeqNo=0 VbUUID=88", o0)
+	}
 }

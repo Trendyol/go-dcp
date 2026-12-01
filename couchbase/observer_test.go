@@ -575,3 +575,68 @@ func TestObserver_OSOSnapshot_BranchInvalidationDropsEndOffset(t *testing.T) {
 		}
 	}
 }
+
+func TestObserver_FailoverLogVbUUIDResolutionAndOrder(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	var offsets []*models.Offset
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		switch ev := args.Event.(type) {
+		case models.DcpMutation:
+			offsets = append(offsets, ev.Offset)
+		case models.DcpDeletion:
+			offsets = append(offsets, ev.Offset)
+		case models.DcpExpiration:
+			offsets = append(offsets, ev.Offset)
+		case models.DcpSeqNoAdvanced:
+			offsets = append(offsets, ev.Offset)
+		case models.InternalDcpOSOSnapshot:
+			if ev.Offset != nil {
+				offsets = append(offsets, ev.Offset)
+			}
+		}
+	}, func(models.DcpStreamEndContext) {})
+
+	entries := []gocbcore.FailoverEntry{
+		{VbUUID: 300, SeqNo: 800},
+		{VbUUID: 200, SeqNo: 500},
+		{VbUUID: 100, SeqNo: 0},
+	}
+	obs.SetVbUUID(300)
+	obs.SetFailoverLog(entries)
+
+	nowCas := uint64(time.Now().UnixNano())
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 1000})
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 100, Cas: nowCas})
+	obs.Deletion(gocbcore.DcpDeletion{SeqNo: 500, Cas: nowCas})
+	obs.Expiration(gocbcore.DcpExpiration{SeqNo: 900, Cas: nowCas})
+	obs.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{SeqNo: 499})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 600, Cas: nowCas})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{SnapshotType: models.OSOSnapshotEnd})
+
+	wantUUIDs := []gocbcore.VbUUID{100, 200, 300, 100, 200, 200}
+	if len(offsets) != len(wantUUIDs) {
+		t.Fatalf("expected %d offsets, got %d", len(wantUUIDs), len(offsets))
+	}
+	for i, want := range wantUUIDs {
+		if offsets[i].VbUUID != want {
+			t.Fatalf("offset[%d] (seq=%d) VbUUID = %d, want %d", i, offsets[i].SeqNo, offsets[i].VbUUID, want)
+		}
+	}
+
+	if !obs.IsStaleOffset(200, 500, 100, 499) {
+		t.Fatal("expected older ancestor epoch (100, 499) to be treated as stale relative to (200, 500)")
+	}
+	if obs.IsStaleOffset(100, 499, 200, 500) {
+		t.Fatal("forward epoch transition (100, 499) -> (200, 500) must not be treated as stale")
+	}
+	if obs.IsStaleOffset(200, 500, 999, 5) {
+		t.Fatal("diverged rollback branch (999, 5) must not be treated as stale")
+	}
+
+	// Direct SetVbUUID to a new branch clears previous failover log so vbUUIDForSeqNo tracks the new branch.
+	obs.SetVbUUID(400)
+	if got := obs.vbUUIDForSeqNo(10); got != 400 {
+		t.Fatalf("vbUUIDForSeqNo after SetVbUUID(400) = %d, want 400", got)
+	}
+}

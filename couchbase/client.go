@@ -824,6 +824,21 @@ func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) 
 	return outcome.entries, outcome.err
 }
 
+// SelectVbUUIDForSeqNo selects the VbUUID from a Couchbase failover log (newest-first)
+// that owns seqNo, i.e., the newest entry with entry.SeqNo <= seqNo.
+// Returns 0 if failOverLogs is empty, or the oldest entry's VbUUID if the log is truncated.
+func SelectVbUUIDForSeqNo(failOverLogs []gocbcore.FailoverEntry, seqNo gocbcore.SeqNo) gocbcore.VbUUID {
+	if len(failOverLogs) == 0 {
+		return 0
+	}
+	for _, entry := range failOverLogs {
+		if seqNo >= entry.SeqNo {
+			return entry.VbUUID
+		}
+	}
+	return failOverLogs[len(failOverLogs)-1].VbUUID
+}
+
 func selectRollbackVbUUID(failOverLogs []gocbcore.FailoverEntry, rollbackSeqNo gocbcore.SeqNo) (gocbcore.VbUUID, gocbcore.SeqNo) {
 	var targetUUID gocbcore.VbUUID
 	found := false
@@ -843,6 +858,22 @@ func selectRollbackVbUUID(failOverLogs []gocbcore.FailoverEntry, rollbackSeqNo g
 	return targetUUID, rollbackSeqNo
 }
 
+type StreamOpenResult struct {
+	VbID        uint16
+	VbUUID      gocbcore.VbUUID
+	SeqNo       gocbcore.SeqNo
+	RolledBack  bool
+	FailoverLog []gocbcore.FailoverEntry
+}
+
+type StreamOpenAware interface {
+	OnStreamOpen(result StreamOpenResult)
+}
+
+type FailoverLogAware interface {
+	SetFailoverLog(entries []gocbcore.FailoverEntry)
+}
+
 type failoverAncestorRetirer interface {
 	retireFailoverAncestors(ancestors []gocbcore.FailoverEntry)
 }
@@ -856,6 +887,7 @@ func (s *client) openStreamAttempt(
 	snapEnd gocbcore.SeqNo,
 	observer Observer,
 	openStreamOptions gocbcore.OpenStreamOptions,
+	rolledBack bool,
 ) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -882,6 +914,22 @@ func (s *client) openStreamAttempt(
 						retirer.retireFailoverAncestors(entries[1:])
 					}
 					observer.SetVbUUID(entries[0].VbUUID)
+					if flAware, ok := observer.(FailoverLogAware); ok {
+						flAware.SetFailoverLog(entries)
+					}
+					if openAware, ok := observer.(StreamOpenAware); ok {
+						resolvedUUID := SelectVbUUIDForSeqNo(entries, seqNo)
+						if resolvedUUID == 0 {
+							resolvedUUID = entries[0].VbUUID
+						}
+						openAware.OnStreamOpen(StreamOpenResult{
+							VbID:        vbID,
+							VbUUID:      resolvedUUID,
+							SeqNo:       seqNo,
+							RolledBack:  rolledBack,
+							FailoverLog: entries,
+						})
+					}
 				}
 			}
 
@@ -955,7 +1003,9 @@ func (s *client) openStreamWithRollback(vbID uint16,
 		}
 
 		targetUUID, effectiveSeqNo := selectRollbackVbUUID(failOverLogs, currentRollbackSeqNo)
-		err = s.openStreamAttempt(vbID, targetUUID, effectiveSeqNo, latestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions)
+		err = s.openStreamAttempt(
+			vbID, targetUUID, effectiveSeqNo, latestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions, true,
+		)
 		if err == nil {
 			return nil
 		}
@@ -1001,6 +1051,7 @@ func (s *client) openStreamWithOptions(
 		gocbcore.SeqNo(endSeqNo),
 		observer,
 		openStreamOptions,
+		false,
 	)
 	if err != nil {
 		var rollbackErr gocbcore.DCPRollbackError

@@ -744,3 +744,56 @@ func TestCheckpoint_ExplicitOffsetsSeek(t *testing.T) {
 		t.Fatal("expected unconfigured vb 2 not to be dirty")
 	}
 }
+
+func TestCheckpoint_RollbackAllToZeroPreservesKeptVBucketsOnFullStateMetadata(t *testing.T) {
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{
+			Type:                        CheckpointTypeAuto,
+			AutoReset:                   config.CheckpointAutoResetEarliest,
+			RollbackToZeroWhenCorrupted: true,
+		},
+	}
+
+	// Simulate existing kept vBucket 0 already held by stream while added vBucket 1 has corrupted checkpoint.
+	existingOffsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2)
+	existingOffsets.Store(0, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 10, EndSeqNo: 20},
+		VbUUID:         777,
+		SeqNo:          15,
+	})
+	existingDirty := wrapper.CreateConcurrentSwissMap[uint16, bool](2)
+	fs := &fakeCheckpointStream{offsets: existingOffsets, dirtyOffsets: existingDirty}
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqNos.Store(0, 100)
+	seqNos.Store(1, 5) // lower than corrupted checkpoint seqNo 50
+
+	loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+	loadState.Store(1, &models.CheckpointDocument{
+		BucketUUID: "b1",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   888,
+			SeqNo:    50, // corrupted: > server seqNo 5
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 0, EndSeqNo: 50},
+		},
+	})
+
+	meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+	client := &fakeCheckpointClient{numVBuckets: 2, seqNos: seqNos}
+
+	addedCP := NewCheckpoint(fs, []uint16{1}, client, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+	addedCP.Load()
+
+	meta.mu.Lock()
+	saved := meta.savedDump
+	meta.mu.Unlock()
+	if saved == nil {
+		t.Fatal("expected rollbackAllToZero to save reset dump")
+	}
+	if doc0, ok := saved[0]; !ok || doc0 == nil || doc0.Checkpoint.SeqNo != 15 || doc0.Checkpoint.VbUUID != 777 {
+		t.Fatalf("expected kept vb 0 checkpoint to be preserved in full-state metadata save, got %+v", doc0)
+	}
+	if doc1, ok := saved[1]; !ok || doc1 == nil || doc1.Checkpoint.SeqNo != 0 {
+		t.Fatalf("expected corrupted vb 1 to be reset to seqNo 0, got %+v", doc1)
+	}
+}

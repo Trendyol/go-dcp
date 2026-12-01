@@ -34,6 +34,7 @@ type dispatchItem struct {
 	snappyBuf     *[]byte
 	bytes         int64
 	deleteTime    uint32
+	vbID          uint16
 	kind          dispatchItemKind
 	inOSOSnapshot bool
 }
@@ -117,14 +118,55 @@ func (r *dispatchRing) clear() (int, int64) {
 	return droppedEvents, droppedBytes
 }
 
+func (r *dispatchRing) purgeVBuckets(removed map[uint16]bool) (int, int64) {
+	if r.count == 0 || len(removed) == 0 {
+		return 0, 0
+	}
+	kept := make([]dispatchItem, 0, r.count)
+	var droppedEvents int
+	var droppedBytes int64
+	for i := range r.count {
+		idx := (r.head + i) % len(r.buf)
+		item := r.buf[idx]
+		r.buf[idx] = dispatchItem{}
+		if removed[item.vbID] {
+			if item.kind != dispatchKindEnd {
+				droppedEvents++
+			}
+			droppedBytes += item.bytes
+			if item.snappyBuf != nil {
+				couchbase.ReleaseSnappyBuffer(item.snappyBuf)
+			}
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if len(kept) == 0 {
+		r.head = 0
+		r.tail = 0
+		r.count = 0
+		if len(r.buf) > maxIdleDispatchCap {
+			r.buf = nil
+		}
+		return droppedEvents, droppedBytes
+	}
+	copy(r.buf, kept)
+	r.head = 0
+	r.tail = len(kept) % len(r.buf)
+	r.count = len(kept)
+	return droppedEvents, droppedBytes
+}
+
 type dispatchShard struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	queue   dispatchRing
-	current dispatchItem
-	delBuf  models.DeletionEvent
-	expBuf  models.ExpirationEvent
-	aborted bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      dispatchRing
+	current    dispatchItem
+	delBuf     models.DeletionEvent
+	expBuf     models.ExpirationEvent
+	inFlightVB uint16
+	inFlight   bool
+	aborted    bool
 }
 
 // eventDispatcher decouples gocbcore's per-node DCP reader/processor loop from
@@ -153,6 +195,18 @@ func newEventDispatcher(
 	onEvent func(args models.ListenerArgs),
 	onEnd func(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle),
 ) *eventDispatcher {
+	return newEventDispatcherWithTyped(workers, maxBytes, onEvent, onEnd, nil, nil, nil)
+}
+
+func newEventDispatcherWithTyped(
+	workers int,
+	maxBytes int64,
+	onEvent func(args models.ListenerArgs),
+	onEnd func(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle),
+	onTypedMutation func(ev *models.MutationEvent, inOSOSnapshot bool),
+	onTypedDeletion func(ev *models.DeletionEvent, inOSOSnapshot bool),
+	onTypedExpiration func(ev *models.ExpirationEvent, inOSOSnapshot bool),
+) *eventDispatcher {
 	if workers <= 0 {
 		workers = 1
 	}
@@ -161,10 +215,13 @@ func newEventDispatcher(
 	}
 
 	d := &eventDispatcher{
-		shards:   make([]*dispatchShard, workers),
-		onEvent:  onEvent,
-		onEnd:    onEnd,
-		maxBytes: maxBytes,
+		shards:            make([]*dispatchShard, workers),
+		onEvent:           onEvent,
+		onEnd:             onEnd,
+		onTypedMutation:   onTypedMutation,
+		onTypedDeletion:   onTypedDeletion,
+		onTypedExpiration: onTypedExpiration,
+		maxBytes:          maxBytes,
 	}
 	d.budgetCond = sync.NewCond(&d.budgetMu)
 
@@ -332,7 +389,7 @@ func (d *eventDispatcher) enqueueEvent(args models.ListenerArgs) bool {
 		return false
 	}
 	shard := d.shards[int(vbID)%len(d.shards)]
-	if !d.pushShard(shard, dispatchItem{args: args, bytes: itemBytes, kind: dispatchKindLegacy}) {
+	if !d.pushShard(shard, dispatchItem{args: args, bytes: itemBytes, vbID: vbID, kind: dispatchKindLegacy}) {
 		d.releaseBytes(itemBytes)
 		return false
 	}
@@ -354,6 +411,7 @@ func (d *eventDispatcher) enqueueTypedMutation(ev *models.MutationEvent, inOSOSn
 		typed:         *ev,
 		snappyBuf:     snappyBuf,
 		bytes:         itemBytes,
+		vbID:          ev.VbID,
 		kind:          dispatchKindTypedMutation,
 		inOSOSnapshot: inOSOSnapshot,
 	}
@@ -395,6 +453,7 @@ func (d *eventDispatcher) enqueueTypedDeletion(ev *models.DeletionEvent, inOSOSn
 		deleteTime:    ev.DeleteTime,
 		snappyBuf:     snappyBuf,
 		bytes:         itemBytes,
+		vbID:          ev.VbID,
 		kind:          dispatchKindTypedDeletion,
 		inOSOSnapshot: inOSOSnapshot,
 	}
@@ -433,6 +492,7 @@ func (d *eventDispatcher) enqueueTypedExpiration(ev *models.ExpirationEvent, inO
 		},
 		deleteTime:    ev.DeleteTime,
 		bytes:         itemBytes,
+		vbID:          ev.VbID,
 		kind:          dispatchKindTypedExpiration,
 		inOSOSnapshot: inOSOSnapshot,
 	}
@@ -453,6 +513,7 @@ func (d *eventDispatcher) enqueueEnd(ctx models.DcpStreamEndContext, lifecycle *
 	return d.pushShard(shard, dispatchItem{
 		endCtx:    ctx,
 		lifecycle: lifecycle,
+		vbID:      ctx.Event.VbID,
 		kind:      dispatchKindEnd,
 	})
 }
@@ -469,12 +530,19 @@ func (d *eventDispatcher) workerLoop(shard *dispatchShard) {
 			return
 		}
 		shard.current = shard.queue.pop()
+		shard.inFlight = true
+		shard.inFlightVB = shard.current.vbID
 		if shard.current.kind != dispatchKindEnd {
 			d.queuedEvents.Add(-1)
 		}
 		shard.mu.Unlock()
 
 		d.processShardCurrent(shard)
+
+		shard.mu.Lock()
+		shard.inFlight = false
+		shard.cond.Broadcast()
+		shard.mu.Unlock()
 	}
 }
 
@@ -581,6 +649,56 @@ func (d *eventDispatcher) abort() {
 	}
 	if droppedBytes > 0 {
 		d.releaseBytes(droppedBytes)
+	}
+}
+
+// purgeAndDrainVBuckets drops all unstarted queued items (including stale StreamEnd
+// items) belonging to removed vBuckets, releases their prefetch byte budget and
+// pooled Snappy buffers, and waits for any currently executing callback on those
+// vBuckets to finish so released vBuckets cannot deliver events after checkpoint
+// save / ownership handoff.
+func (d *eventDispatcher) purgeAndDrainVBuckets(removed map[uint16]bool) {
+	if d == nil || len(removed) == 0 {
+		return
+	}
+
+	var droppedEvents int64
+	var droppedBytes int64
+	for _, shard := range d.shards {
+		shard.mu.Lock()
+		cnt, b := shard.queue.purgeVBuckets(removed)
+		droppedEvents += int64(cnt)
+		droppedBytes += b
+		shard.mu.Unlock()
+	}
+	if droppedEvents > 0 {
+		d.queuedEvents.Add(-droppedEvents)
+	}
+	if droppedBytes > 0 {
+		d.releaseBytes(droppedBytes)
+	}
+
+	for _, shard := range d.shards {
+		shard.mu.Lock()
+		for shard.inFlight && removed[shard.inFlightVB] && !shard.aborted {
+			shard.cond.Wait()
+		}
+		shard.mu.Unlock()
+	}
+}
+
+// drainAll waits until all currently queued and in-flight items across all shards
+// have finished processing (or abort() is called).
+func (d *eventDispatcher) drainAll() {
+	if d == nil {
+		return
+	}
+	for _, shard := range d.shards {
+		shard.mu.Lock()
+		for (shard.queue.len() > 0 || shard.inFlight) && !shard.aborted {
+			shard.cond.Wait()
+		}
+		shard.mu.Unlock()
 	}
 }
 

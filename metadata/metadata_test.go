@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -260,4 +261,48 @@ func TestFileMetadata_CorruptedDetection(t *testing.T) {
 	if d1, _ := loaded.Load(1); d1.Corrupted {
 		t.Fatalf("expected missing vb 1 not to be marked Corrupted, got %+v", d1)
 	}
+}
+
+func TestFileMetadata_ConcurrentSaveLoadClear(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "concurrent.json")
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: filePath},
+		},
+	}
+	m := NewFSMetadata(cfg, 4)
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for step := range 20 {
+				state := map[uint16]*models.CheckpointDocument{
+					uint16(id): {
+						BucketUUID: "u",
+						Checkpoint: &models.CheckpointDocumentCheckpoint{
+							VbUUID:   100,
+							SeqNo:    uint64(step + 1),
+							Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 0, EndSeqNo: uint64(step + 1)},
+						},
+					},
+				}
+				if err := m.Save(state, map[uint16]bool{uint16(id): true}, "u"); err != nil {
+					t.Errorf("Save failed: %v", err)
+				}
+				if _, _, err := m.Load([]uint16{0, 1, 2, 3}, "u"); err != nil {
+					t.Errorf("Load failed: %v", err)
+				}
+				if step%7 == 0 {
+					if err := m.Clear([]uint16{0, 1, 2, 3}); err != nil {
+						t.Errorf("Clear failed: %v", err)
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

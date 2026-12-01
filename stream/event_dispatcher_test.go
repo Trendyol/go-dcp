@@ -633,3 +633,90 @@ func TestStream_PrefetchDisabledByDefaultHasZeroOverhead(t *testing.T) {
 		t.Fatalf("expected zero prefetch metrics when disabled, got %+v", m)
 	}
 }
+
+func TestEventDispatcher_PurgeAndDrainVBuckets(t *testing.T) {
+	inFlightStarted := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		seenVB0  []uint64
+		seenVB1  []uint64
+		endedVBs []uint16
+	)
+
+	// Use 1 worker so vb0 and vb1 share the same shard queue, testing selective purge.
+	disp := newEventDispatcher(1, 64*1024, func(args models.ListenerArgs) {
+		m := args.Event.(models.DcpMutation)
+		if m.VbID == 0 && m.SeqNo == 1 {
+			close(inFlightStarted)
+			<-releaseInFlight
+		}
+		mu.Lock()
+		if m.VbID == 0 {
+			seenVB0 = append(seenVB0, m.SeqNo)
+		} else {
+			seenVB1 = append(seenVB1, m.SeqNo)
+		}
+		mu.Unlock()
+	}, func(ctx models.DcpStreamEndContext, _ *streamLifecycle) {
+		mu.Lock()
+		endedVBs = append(endedVBs, ctx.Event.VbID)
+		mu.Unlock()
+	})
+	defer func() {
+		disp.abort()
+		disp.wait()
+	}()
+
+	mkMut := func(vb uint16, seq uint64) models.ListenerArgs {
+		return models.ListenerArgs{
+			Event: models.DcpMutation{
+				DcpMutation: &gocbcore.DcpMutation{VbID: vb, SeqNo: seq, Key: []byte("k"), Value: []byte("v")},
+			},
+		}
+	}
+
+	disp.enqueueEvent(mkMut(0, 1))
+	<-inFlightStarted
+	// Queue more vb0 events, a stale vb0 StreamEnd, and kept vb1 events behind the in-flight vb0 callback.
+	disp.enqueueEvent(mkMut(0, 2))
+	disp.enqueueEvent(mkMut(0, 3))
+	disp.enqueueEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: gocbcore.ErrDCPStreamClosed}, nil)
+	disp.enqueueEvent(mkMut(1, 10))
+	disp.enqueueEvent(mkMut(1, 11))
+
+	purgeDone := make(chan struct{})
+	go func() {
+		defer close(purgeDone)
+		disp.purgeAndDrainVBuckets(map[uint16]bool{0: true})
+	}()
+
+	// purgeAndDrainVBuckets must wait while vb0 seq 1 is still in flight.
+	select {
+	case <-purgeDone:
+		t.Fatal("purgeAndDrainVBuckets returned while in-flight vb0 callback was still executing")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseInFlight)
+	select {
+	case <-purgeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("purgeAndDrainVBuckets did not finish after in-flight vb0 callback completed")
+	}
+
+	// Drain remaining kept vb1 items.
+	disp.drainAll()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenVB0) != 1 || seenVB0[0] != 1 {
+		t.Fatalf("expected only already-in-flight vb0 seq 1 delivered, got %v", seenVB0)
+	}
+	if len(endedVBs) != 0 {
+		t.Fatalf("expected stale vb0 StreamEnd to be purged, got %v", endedVBs)
+	}
+	if len(seenVB1) != 2 || seenVB1[0] != 10 || seenVB1[1] != 11 {
+		t.Fatalf("expected kept vb1 events [10 11] preserved, got %v", seenVB1)
+	}
+}

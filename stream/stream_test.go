@@ -534,7 +534,7 @@ func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
 		}
 		return nil
 	}
-	st.reopenStream(0, nil, st.lifecycle)
+	st.reopenStreamAt(0, nil, st.lifecycle, 0)
 	if attempts.Load() != 2 {
 		t.Fatalf("expected 2 reopen attempts, got %d", attempts.Load())
 	}
@@ -545,7 +545,7 @@ func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
 	mc.onOpen = func(uint16, couchbase.Observer) error {
 		return errors.New("permanent")
 	}
-	st.reopenStream(0, nil, closingLC)
+	st.reopenStreamAt(0, nil, closingLC, 0)
 
 	// Exhausting all 5 retries while active panics.
 	defer func() {
@@ -553,7 +553,7 @@ func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
 			t.Fatal("expected panic after 5 failed reopen attempts")
 		}
 	}()
-	st.reopenStream(0, nil, st.lifecycle)
+	st.reopenStreamAt(0, nil, st.lifecycle, 0)
 }
 
 type slowCheckpointMetadata struct {
@@ -1390,7 +1390,7 @@ func TestStream_ReopenStreamSurvivesFailoverWindow(t *testing.T) {
 		}
 		return nil
 	}
-	st.reopenStream(0, nil, st.lifecycle)
+	st.reopenStreamAt(0, nil, st.lifecycle, 0)
 	if attempts.Load() != 9 {
 		t.Fatalf("expected reopenStream to succeed on attempt 9, got %d", attempts.Load())
 	}
@@ -1419,7 +1419,7 @@ func TestStream_OpenAndReopenCancelOnLifecycleClose(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		st.reopenStream(0, nil, lc)
+		st.reopenStreamAt(0, nil, lc, 0)
 	}()
 
 	<-started
@@ -2641,4 +2641,345 @@ func TestStream_CoordinatedRebalanceBarrier(t *testing.T) {
 			t.Fatalf("initial Open did not call MarkReleased(%d), got %v", e2, marked)
 		}
 	})
+}
+
+type fnTypedConsumer struct {
+	onMut func(ev *models.MutationEvent) bool
+}
+
+func (c *fnTypedConsumer) OnMutation(ev *models.MutationEvent) bool    { return c.onMut(ev) }
+func (c *fnTypedConsumer) OnDeletion(_ *models.DeletionEvent) bool     { return true }
+func (c *fnTypedConsumer) OnExpiration(_ *models.ExpirationEvent) bool { return true }
+
+type fnLegacyConsumer struct {
+	fn func(ctx *models.ListenerContext)
+}
+
+func (c *fnLegacyConsumer) ConsumeEvent(ctx *models.ListenerContext) { c.fn(ctx) }
+func (c *fnLegacyConsumer) TrackOffset(uint16, *models.Offset)       {}
+
+func newAssignedUnitTestStream(numVBs int) *stream {
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(numVBs))
+	dirty := wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(numVBs))
+	assigned := make([]bool, numVBs)
+	for i := range numVBs {
+		vb := uint16(i)
+		assigned[i] = true
+		offsets.Store(vb, &models.Offset{SnapshotMarker: &models.SnapshotMarker{}})
+		dirty.Store(vb, false)
+	}
+	return &stream{
+		offsets:            offsets,
+		dirtyOffsets:       dirty,
+		assignedVBs:        assigned,
+		pendingAcks:        newPendingAckState(),
+		tracerComponent:    tracing.NewTracerComponent(),
+		processLatencyHist: newLatencyHistogram(ProcessLatencyBucketsSeconds, processLatencyBoundsNs),
+		dcpLatencyHist:     newLatencyHistogram(DcpLatencyBucketsSeconds, dcpLatencyBoundsNs),
+		closedCh:           make(chan struct{}),
+		config:             &config.Dcp{},
+	}
+}
+
+func TestStream_OutOfOrderDeferredAckDoesNotAdvanceCheckpointAheadOfUnacked(t *testing.T) {
+	t.Run("typed consumer out-of-order AckToken preserves contiguous prefix", func(t *testing.T) {
+		var tok1, tok2 models.AckToken
+		tc := &fnTypedConsumer{
+			onMut: func(ev *models.MutationEvent) bool {
+				if ev.SeqNo == 100 {
+					tok1 = ev.AckToken()
+					return false // defer event 1
+				}
+				if ev.SeqNo == 101 {
+					return true // sync ack event 2 while event 1 is still unacked
+				}
+				tok2 = ev.AckToken()
+				return false
+			},
+		}
+
+		st := newAssignedUnitTestStream(4)
+		st.typedConsumer = tc
+		st.offsetTable = initOffsetTable(4, st.offsets, st.dirtyOffsets)
+		ack := &streamAcknowledger{s: st}
+
+		ev1 := &models.MutationEvent{
+			DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 100, Key: []byte("k1"), Value: []byte("v1")},
+			Offset:      models.EventOffset{VbUUID: 10, SeqNo: 100, StartSeqNo: 100, EndSeqNo: 102},
+		}
+		ev2 := &models.MutationEvent{
+			DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 101, Key: []byte("k2"), Value: []byte("v2")},
+			Offset:      models.EventOffset{VbUUID: 10, SeqNo: 101, StartSeqNo: 100, EndSeqNo: 102},
+		}
+		ev3 := &models.MutationEvent{
+			DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 102, Key: []byte("k3"), Value: []byte("v3")},
+			Offset:      models.EventOffset{VbUUID: 10, SeqNo: 102, StartSeqNo: 100, EndSeqNo: 102},
+		}
+
+		st.handleTypedMutation(ev1, false)
+		st.handleTypedMutation(ev2, false)
+		st.handleTypedMutation(ev3, false)
+		ack.Ack(&tok2) // ack event 3 while event 1 is still unacked
+
+		offsets, _, _ := st.GetOffsets()
+		if off, _ := offsets.Load(0); off != nil && off.SeqNo != 0 {
+			t.Fatalf("checkpoint offset advanced to %d while earlier seqNo 100 is unacked", off.SeqNo)
+		}
+
+		// Now ack event 1: contiguous prefix (100, 101, 102) must advance to 102.
+		ack.Ack(&tok1)
+		offsets, _, anyDirty := st.GetOffsets()
+		if off, _ := offsets.Load(0); off == nil || off.SeqNo != 102 || !anyDirty {
+			t.Fatalf("expected offset to advance contiguously to 102 after head ack, got off=%+v dirty=%v", off, anyDirty)
+		}
+	})
+
+	t.Run("legacy consumer out-of-order Ack preserves contiguous prefix", func(t *testing.T) {
+		var ctxs []*models.ListenerContext
+		st := newAssignedUnitTestStream(4)
+		st.consumer = &fnLegacyConsumer{
+			fn: func(ctx *models.ListenerContext) {
+				ctxs = append(ctxs, ctx)
+			},
+		}
+
+		off1 := &models.Offset{SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 10, EndSeqNo: 20}, VbUUID: 5, SeqNo: 10}
+		off2 := &models.Offset{SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 10, EndSeqNo: 20}, VbUUID: 5, SeqNo: 11}
+		st.waitAndForward(models.DcpMutation{DcpMutation: &gocbcore.DcpMutation{VbID: 0, Key: []byte("a")}}, tracing.RequestSpanContext{}, off1, 0, time.Now(), []byte("a"), false)
+		st.waitAndForward(models.DcpMutation{DcpMutation: &gocbcore.DcpMutation{VbID: 0, Key: []byte("b")}}, tracing.RequestSpanContext{}, off2, 0, time.Now(), []byte("b"), false)
+
+		// Ack second event before first.
+		ctxs[1].Ack()
+		offsets, _, _ := st.GetOffsets()
+		if off, _ := offsets.Load(0); off != nil && off.SeqNo != 0 {
+			t.Fatalf("legacy offset advanced to %d while seqNo 10 is unacked", off.SeqNo)
+		}
+
+		// Ack first event -> advances contiguously to 11.
+		ctxs[0].Ack()
+		offsets, _, _ = st.GetOffsets()
+		if off, _ := offsets.Load(0); off == nil || off.SeqNo != 11 {
+			t.Fatalf("expected legacy offset to advance to 11 after head ack, got %+v", off)
+		}
+	})
+}
+
+func TestStream_ListenEndAndCanIncrementalRebalance_NoThreeWayDeadlock(t *testing.T) {
+	st := newAssignedUnitTestStream(4)
+	lifecycle := newStreamLifecycle()
+	lifecycle.activeStreams.Store(4)
+	st.lifecycle = lifecycle
+	st.open = true
+	st.checkpoint = &checkpoint{}
+	st.observers = wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](4)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		// Goroutine 1: repeated canIncrementalRebalanceLocked (stateMu.RLock -> lifecycle.isClosing).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				_ = st.canIncrementalRebalanceLocked()
+			}
+		}()
+		// Goroutine 2: repeated listenEnd (lifecycle.mu -> closeWithCancel).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: nil}, lifecycle)
+			}
+		}()
+		// Goroutine 3: repeated stateMu.Lock writer (e.g., unmarkSavedOffsets).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				st.unmarkSavedOffsets(map[uint16]savedOffset{0: {vbUUID: 1, seqNo: 1}})
+			}
+		}()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("detected deadlock between listenEnd, canIncrementalRebalanceLocked, and stateMu writer")
+	}
+}
+
+func TestStream_UnmarkSavedOffsetsPreservesDirtyOnSameVbUUIDRollback(t *testing.T) {
+	st := newAssignedUnitTestStream(4)
+	st.offsetTable = initOffsetTable(4, st.offsets, st.dirtyOffsets)
+
+	st.setOffsetValue(0, models.EventOffset{VbUUID: 100, SeqNo: 100, StartSeqNo: 100, EndSeqNo: 100}, true)
+	// Simulate rollback to lower seqNo on the SAME VbUUID while checkpoint save of seqNo 100 was in flight.
+	st.onStreamOpen(couchbase.StreamOpenResult{VbID: 0, VbUUID: 100, SeqNo: 50, RolledBack: true})
+
+	st.unmarkSavedOffsets(map[uint16]savedOffset{0: {vbUUID: 100, seqNo: 100}})
+
+	_, dirty, anyDirty := st.GetOffsets()
+	d0, _ := dirty.Load(0)
+	if !d0 || !anyDirty {
+		t.Fatalf("expected vb 0 to remain dirty after same-VbUUID rollback (100 -> 50), d0=%v anyDirty=%v", d0, anyDirty)
+	}
+}
+
+func TestStream_StaleReopenGoroutineAbortedAfterRemoveReadd(t *testing.T) {
+	st, client, _ := newFullTestStream(couchbase.SrvVer720, nil)
+	st.reopenMaxRetries = 2
+	st.reopenRetryDelay = time.Millisecond
+
+	lifecycle := newStreamLifecycle()
+	st.stateMu.Lock()
+	st.lifecycle = lifecycle
+	st.stateMu.Unlock()
+
+	// Capture generation 0 before remove + re-add.
+	staleGen := uint64(0)
+	lifecycle.markVBRemoved(0)
+	lifecycle.clearVBRemoved(0)
+
+	// Make OpenStream return ErrDocumentExists if erroneously called by stale reopen goroutine.
+	client.openErr = gocbcore.ErrDocumentExists
+
+	// Must abort cleanly without calling OpenStream or panicking.
+	st.reopenStreamAt(0, gocbcore.ErrSocketClosed, lifecycle, staleGen)
+	if client.openCalls.Load() != 0 {
+		t.Fatalf("expected stale reopenStreamAt to abort without calling OpenStream, got %d calls", client.openCalls.Load())
+	}
+}
+
+func TestStream_ReleaseForRebalance_MarksAppliedEpochNotNewerLiveEpoch(t *testing.T) {
+	const numVBs = 4
+	bus := EventBus.New()
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: config.CheckpointAutoResetEarliest},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp: config.ExternalDcp{
+			Group: config.DCPGroup{
+				Membership: config.DCPGroupMembership{
+					Type:               membership.KubernetesHaMembershipType,
+					AssignmentStrategy: config.VBucketAssignmentConsistent,
+					RebalanceDelay:     50 * time.Millisecond,
+				},
+			},
+		},
+	}
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+	baseClient := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+	mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+
+	vbd := NewVBucketDiscovery(mockClient, cfg, numVBs, bus)
+	defer vbd.Close()
+
+	e1 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a"})
+	e2 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+	e3 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b", "pod-c"})
+
+	coord := &fakeRebalanceCoordinator{
+		waitFn: func(_ context.Context, _ uint64) bool { return true },
+	}
+	vbd.(interface {
+		SetRebalanceCoordinator(membership.RebalanceCoordinator)
+	}).SetRebalanceCoordinator(coord)
+
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+		MemberNumber: 1, TotalMembers: 1, MemberID: "pod-a",
+		MemberIDs: []string{"pod-a"}, Epoch: e1, AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	bus.WaitAsync()
+
+	st := NewStream(
+		mockClient, metadata.NewNoopMetadata(cfg, numVBs), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+		vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+	).(*stream)
+	st.Open()
+	defer st.StopPermanently(true)
+
+	// While E2's CloseStream runs, publish E3 into membership so live epoch becomes E3 mid-release.
+	var injectedE3 atomic.Bool
+	mockClient.onClose = func(_ context.Context, _ uint16) error {
+		if injectedE3.CompareAndSwap(false, true) {
+			bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+				MemberNumber: 1, TotalMembers: 3, MemberID: "pod-a",
+				MemberIDs: []string{"pod-a", "pod-b", "pod-c"}, Epoch: e3, AssignmentStrategy: config.VBucketAssignmentConsistent,
+			})
+			bus.WaitAsync()
+		}
+		return nil
+	}
+
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+		MemberNumber: 1, TotalMembers: 2, MemberID: "pod-a",
+		MemberIDs: []string{"pod-a", "pod-b"}, Epoch: e2, AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	bus.WaitAsync()
+
+	gotEpoch := st.releaseForRebalance()
+	if gotEpoch != e2 {
+		t.Fatalf("releaseForRebalance returned epoch %d, want E2 (%d) rather than newer live E3 (%d)", gotEpoch, e2, e3)
+	}
+	coord.mu.Lock()
+	marked := slices.Clone(coord.markedEpochs)
+	coord.mu.Unlock()
+	if slices.Contains(marked, e3) {
+		t.Fatalf("releaseForRebalance must not falsely MarkReleased(E3=%d) while releasing E2, marked=%v", e3, marked)
+	}
+	if !slices.Contains(marked, e2) {
+		t.Fatalf("expected MarkReleased(E2=%d), got %v", e2, marked)
+	}
+}
+
+func TestStream_FiniteModeEndTimeStartupOvershootAndPrefetchDrain(t *testing.T) {
+	// EndTime already passed before startEndTimeTimer is invoked, while hasOpenEndedVBs == true
+	// and an event is queued in eventDispatcher: must drain the event and finish without hanging.
+	endTime := time.Now().Add(-10 * time.Millisecond)
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: config.CheckpointAutoResetEarliest},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp: config.ExternalDcp{
+			Mode:    config.DcpModeFinite,
+			EndTime: &endTime,
+		},
+	}
+
+	var delivered atomic.Int32
+	disp := newEventDispatcher(1, 64*1024, func(args models.ListenerArgs) {
+		time.Sleep(30 * time.Millisecond)
+		delivered.Add(1)
+	}, nil)
+	defer func() {
+		disp.abort()
+		disp.wait()
+	}()
+
+	disp.enqueueEvent(models.ListenerArgs{
+		Event: models.DcpMutation{
+			DcpMutation: &gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("k"), Value: []byte("v")},
+		},
+	})
+
+	lifecycle := newStreamLifecycle()
+	st := &stream{
+		config:          cfg,
+		closedCh:        make(chan struct{}),
+		eventDispatcher: disp,
+	}
+	st.startEndTimeTimer(lifecycle, true)
+
+	select {
+	case <-lifecycle.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startEndTimeTimer hung when EndTime already elapsed with open-ended vBuckets")
+	}
+	if delivered.Load() != 1 {
+		t.Fatalf("expected queued prefetch event to drain before finish, delivered=%d", delivered.Load())
+	}
 }

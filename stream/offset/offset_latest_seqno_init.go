@@ -21,6 +21,18 @@ func NewOffsetLatestSeqNoInit(
 	}
 }
 
+// NewOffsetLatestSeqNoInitAt pins the reference clock for an entire checkpoint
+// Load pass so all vBuckets agree on whether Dcp.EndTime is in the future.
+func NewOffsetLatestSeqNoInitAt(
+	config *config.Dcp,
+	fixedNow time.Time,
+) *OffsetLatestSeqNoInit {
+	return &OffsetLatestSeqNoInit{
+		config: config,
+		nowFn:  func() time.Time { return fixedNow },
+	}
+}
+
 func (l *OffsetLatestSeqNoInit) InitializeLatestSeqNo(vBucketSeqNo uint64) uint64 {
 	if !l.config.IsDcpModeFinite() {
 		return helpers.MaxIntValue

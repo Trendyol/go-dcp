@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/logger"
@@ -16,9 +17,13 @@ import (
 type fileMetadata struct {
 	fileName string
 	vBuckets int
+	mu       sync.Mutex
 }
 
 func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	data, err := sonic.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -64,6 +69,9 @@ func (s *fileMetadata) Load(
 	vbIds []uint16,
 	bucketUUID string,
 ) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	file, err := os.ReadFile(s.fileName)
 
 	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(s.vBuckets))
@@ -104,6 +112,9 @@ func (s *fileMetadata) Load(
 }
 
 func (s *fileMetadata) Clear(_ []uint16) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	err := os.Remove(s.fileName)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

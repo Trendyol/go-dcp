@@ -206,6 +206,27 @@ func (s *vBucketDiscovery) CurrentEpoch() uint64 {
 	return 0
 }
 
+// AppliedEpoch returns the membership epoch of the most recent Get() assignment,
+// avoiding publishing MarkReleased for a newer topology that arrived mid-release.
+func (s *vBucketDiscovery) AppliedEpoch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastAppliedInfo != nil {
+		return s.lastAppliedInfo.Epoch
+	}
+	return 0
+}
+
+// AppliedTotalMembers returns the TotalMembers count from the most recent Get() assignment.
+func (s *vBucketDiscovery) AppliedTotalMembers() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastAppliedInfo != nil {
+		return s.lastAppliedInfo.TotalMembers
+	}
+	return 0
+}
+
 func (s *vBucketDiscovery) SetRebalanceCoordinator(coord membership.RebalanceCoordinator) {
 	s.mu.Lock()
 	s.coordinator = coord

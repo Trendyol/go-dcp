@@ -306,7 +306,26 @@ func (s *checkpoint) rollbackAllToZero(
 
 	anyDirtyOffset := false
 	if len(resetDump) > 0 && s.metadata != nil {
-		if err := s.metadata.Save(resetDump, resetDirty, bucketUUID); err != nil {
+		// On full-state metadata backends (such as fileMetadata), preserve any other
+		// currently assigned vBuckets when resetting a subset during incremental rebalance.
+		if !s.supportsDirtyOnlySave() && s.stream != nil {
+			if existingOffsets, _, _ := s.stream.GetOffsets(); existingOffsets != nil {
+				existingOffsets.Range(func(vbID uint16, off *models.Offset) bool {
+					if off == nil {
+						return true
+					}
+					if _, resetting := resetDump[vbID]; resetting {
+						return true
+					}
+					resetDump[vbID] = buildCheckpointDocument(off, bucketUUID)
+					return true
+				})
+			}
+		}
+		s.saveLock.Lock()
+		err := s.metadata.Save(resetDump, resetDirty, bucketUUID)
+		s.saveLock.Unlock()
+		if err != nil {
 			logger.Log.Error("error while persisting rolled-back zero checkpoints", "error", err)
 			for _, vbID := range s.vbIds {
 				dirtyOffsets.Store(vbID, true)
@@ -537,7 +556,16 @@ func (s *checkpoint) setVBuckets(vbIDs []uint16) {
 	s.loadLock.Unlock()
 }
 
+func (s *checkpoint) runUnderSaveLock(fn func()) {
+	s.saveLock.Lock()
+	defer s.saveLock.Unlock()
+	fn()
+}
+
 func (s *checkpoint) Clear() {
+	s.saveLock.Lock()
+	defer s.saveLock.Unlock()
+
 	s.loadLock.Lock()
 	vbIDs := make([]uint16, len(s.vbIds))
 	copy(vbIDs, s.vbIds)

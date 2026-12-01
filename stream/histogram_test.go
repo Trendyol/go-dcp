@@ -110,3 +110,24 @@ func TestStream_LatencyHistogramsAndProcessedBytes(t *testing.T) {
 		t.Fatalf("unexpected dcp latency histogram: %+v", m.DcpLatencyHistogram)
 	}
 }
+
+func TestLatencyHistogram_NoUint64OverflowOnBackfill(t *testing.T) {
+	h := newLatencyHistogram(DcpLatencyBucketsSeconds, dcpLatencyBoundsNs)
+	// 1,000 observations of 1-year-old backfill docs (~3.15e19 ns > math.MaxUint64).
+	oneYear := 365 * 24 * time.Hour
+	for range 1000 {
+		h.observe(oneYear)
+	}
+	snap := h.snapshot()
+	wantSeconds := 1000 * oneYear.Seconds()
+	if snap.Count != 1000 {
+		t.Fatalf("Count = %d, want 1000", snap.Count)
+	}
+	diff := snap.Sum - wantSeconds
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 1.0 {
+		t.Fatalf("Sum = %f, want ~%f (overflowed?)", snap.Sum, wantSeconds)
+	}
+}

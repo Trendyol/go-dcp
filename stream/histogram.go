@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -75,16 +76,29 @@ func EmptyHistogramSnapshot(bounds [latencyHistogramBuckets]float64) *HistogramS
 // Hot-path observations execute two atomic adds without allocations; cumulative
 // bucket counts are computed lazily during metric scrapes.
 type latencyHistogram struct {
-	boundsNs  [latencyHistogramBuckets]int64
-	boundsSec [latencyHistogramBuckets]float64
-	buckets   [latencyHistogramBuckets + 1]atomic.Uint64 // last slot is +Inf overflow
-	sumNanos  atomic.Uint64
+	boundsNs   [latencyHistogramBuckets]int64
+	boundsSec  [latencyHistogramBuckets]float64
+	buckets    [latencyHistogramBuckets + 1]atomic.Uint64 // last slot is +Inf overflow
+	sumSecBits atomic.Uint64                              // IEEE-754 float64 bits in seconds (avoids uint64 ns overflow on backfills)
 }
 
 func newLatencyHistogram(boundsSec [latencyHistogramBuckets]float64, boundsNs [latencyHistogramBuckets]int64) *latencyHistogram {
 	return &latencyHistogram{
 		boundsSec: boundsSec,
 		boundsNs:  boundsNs,
+	}
+}
+
+func atomicAddFloat64(bits *atomic.Uint64, delta float64) {
+	if delta == 0 {
+		return
+	}
+	for {
+		oldBits := bits.Load()
+		newBits := math.Float64bits(math.Float64frombits(oldBits) + delta)
+		if bits.CompareAndSwap(oldBits, newBits) {
+			return
+		}
 	}
 }
 
@@ -101,7 +115,7 @@ func (h *latencyHistogram) observe(d time.Duration) {
 		}
 	}
 	h.buckets[idx].Add(1)
-	h.sumNanos.Add(uint64(ns))
+	atomicAddFloat64(&h.sumSecBits, float64(ns)/float64(time.Second))
 }
 
 func (h *latencyHistogram) snapshot() *HistogramSnapshot {
@@ -118,6 +132,6 @@ func (h *latencyHistogram) snapshot() *HistogramSnapshot {
 	return &HistogramSnapshot{
 		Buckets: buckets,
 		Count:   total,
-		Sum:     float64(h.sumNanos.Load()) / float64(time.Second),
+		Sum:     math.Float64frombits(h.sumSecBits.Load()),
 	}
 }

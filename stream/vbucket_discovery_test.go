@@ -274,3 +274,78 @@ func TestVBucketDiscovery_HRWAssignmentAndLeaderCrashZeroChurn(t *testing.T) {
 		t.Fatalf("metric strategy = %q, want range", m.AssignmentStrategy)
 	}
 }
+
+func TestVBucketDiscovery_HasPendingMembershipChange_NoSpuriousRebalanceOnEmptyStrategy(t *testing.T) {
+	t.Run("static membership reports no pending change after Get", func(t *testing.T) {
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.MemberNumber = 1
+		cfg.Dcp.Group.Membership.TotalMembers = 1
+
+		vbd := NewVBucketDiscovery(nil, cfg, 16, EventBus.New()).(*vBucketDiscovery)
+		defer vbd.Close()
+
+		_ = vbd.Get()
+		if vbd.HasPendingMembershipChange() {
+			t.Fatal("static membership must not report pending membership change when unchanged")
+		}
+	})
+
+	t.Run("dynamic membership reports change only on real update", func(t *testing.T) {
+		bus := EventBus.New()
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.Type = membership.DynamicMembershipType
+
+		vbd := NewVBucketDiscovery(nil, cfg, 16, bus).(*vBucketDiscovery)
+		defer vbd.Close()
+
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+		bus.WaitAsync()
+
+		_ = vbd.Get()
+		if vbd.HasPendingMembershipChange() {
+			t.Fatal("unchanged dynamic membership with empty AssignmentStrategy must not report pending change")
+		}
+
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 3})
+		bus.WaitAsync()
+		if !vbd.HasPendingMembershipChange() {
+			t.Fatal("expected pending membership change after TotalMembers changed 2 -> 3")
+		}
+	})
+
+	t.Run("negotiated strategy change still triggers pending change", func(t *testing.T) {
+		bus := EventBus.New()
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.Type = membership.KubernetesHaMembershipType
+
+		vbd := NewVBucketDiscovery(nil, cfg, 16, bus).(*vBucketDiscovery)
+		defer vbd.Close()
+
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber:       1,
+			TotalMembers:       2,
+			MemberID:           "pod-a",
+			MemberIDs:          []string{"pod-a", "pod-b"},
+			AssignmentStrategy: config.VBucketAssignmentConsistent,
+		})
+		bus.WaitAsync()
+
+		_ = vbd.Get()
+		if vbd.HasPendingMembershipChange() {
+			t.Fatal("unchanged kubernetesHa membership must not report pending change")
+		}
+
+		bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+			MemberNumber:       1,
+			TotalMembers:       2,
+			MemberID:           "pod-a",
+			MemberIDs:          []string{"pod-a", "pod-b"},
+			AssignmentStrategy: config.VBucketAssignmentRange,
+		})
+		bus.WaitAsync()
+		if !vbd.HasPendingMembershipChange() {
+			t.Fatal("expected pending membership change when negotiated AssignmentStrategy changed consistent -> range")
+		}
+	})
+}

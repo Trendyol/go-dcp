@@ -441,6 +441,13 @@ func (l *streamLifecycle) isVBRemoved(vbID uint16) bool {
 	return removed
 }
 
+func (l *streamLifecycle) isVBEnded(vbID uint16) bool {
+	l.mu.Lock()
+	ended := l.endedVBs[vbID]
+	l.mu.Unlock()
+	return ended
+}
+
 func (l *streamLifecycle) vbCancelChan(vbID uint16) (<-chan struct{}, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -3032,11 +3039,17 @@ func (s *stream) closeAllStreams(lifecycle *streamLifecycle) {
 	if s.streamEndNotSupportedData != nil {
 		var legacyVBIDs []uint16
 		offsets.Range(func(vbID uint16, _ *models.Offset) bool {
+			if lifecycle != nil && lifecycle.isVBEnded(vbID) {
+				return true
+			}
 			legacyVBIDs = append(legacyVBIDs, vbID)
 			return true
 		})
 		if len(legacyVBIDs) == 0 && vbIDRange != nil {
 			for vbID := vbIDRange.Start; vbID <= vbIDRange.End; vbID++ {
+				if lifecycle != nil && lifecycle.isVBEnded(vbID) {
+					continue
+				}
 				legacyVBIDs = append(legacyVBIDs, vbID)
 			}
 		}

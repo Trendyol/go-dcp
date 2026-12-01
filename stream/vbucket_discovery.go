@@ -164,14 +164,7 @@ func (s *vBucketDiscovery) Get() []uint16 {
 	)
 
 	s.mu.Lock()
-	s.lastAppliedInfo = &membership.Model{
-		MemberNumber:       receivedInfo.MemberNumber,
-		TotalMembers:       receivedInfo.TotalMembers,
-		MemberID:           receivedInfo.MemberID,
-		MemberIDs:          slices.Clone(receivedInfo.MemberIDs),
-		Epoch:              receivedInfo.Epoch,
-		AssignmentStrategy: effectiveStrategy,
-	}
+	s.lastAppliedInfo = s.normalizeModel(receivedInfo)
 	s.vBucketDiscoveryMetric.AssignmentStrategy = effectiveStrategy
 	s.vBucketDiscoveryMetric.TotalMembers = receivedInfo.TotalMembers
 	s.vBucketDiscoveryMetric.MemberNumber = receivedInfo.MemberNumber
@@ -181,6 +174,24 @@ func (s *vBucketDiscovery) Get() []uint16 {
 	s.mu.Unlock()
 
 	return readyToStreamVBuckets
+}
+
+func (s *vBucketDiscovery) normalizeModel(m *membership.Model) *membership.Model {
+	if m == nil {
+		return nil
+	}
+	effectiveStrategy := s.assignmentStrategy
+	if m.AssignmentStrategy != "" {
+		effectiveStrategy = m.AssignmentStrategy
+	}
+	return &membership.Model{
+		MemberNumber:       m.MemberNumber,
+		TotalMembers:       m.TotalMembers,
+		MemberID:           m.MemberID,
+		MemberIDs:          slices.Clone(m.MemberIDs),
+		Epoch:              m.Epoch,
+		AssignmentStrategy: effectiveStrategy,
+	}
 }
 
 func (s *vBucketDiscovery) CurrentEpoch() uint64 {
@@ -222,7 +233,7 @@ func (s *vBucketDiscovery) HasPendingMembershipChange() bool {
 	if last == nil {
 		return false
 	}
-	current := s.membership.GetInfo()
+	current := s.normalizeModel(s.membership.GetInfo())
 	if current == nil {
 		return false
 	}

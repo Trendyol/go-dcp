@@ -4,7 +4,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/couchbase/gocbcore/v10"
 )
 
 const (
@@ -14,12 +16,26 @@ const (
 	maxIdleDispatchCap    int   = 4096
 )
 
+type dispatchItemKind uint8
+
+const (
+	dispatchKindLegacy dispatchItemKind = iota
+	dispatchKindEnd
+	dispatchKindTypedMutation
+	dispatchKindTypedDeletion
+	dispatchKindTypedExpiration
+)
+
 type dispatchItem struct {
-	args      models.ListenerArgs
-	endCtx    models.DcpStreamEndContext
-	lifecycle *streamLifecycle
-	bytes     int64
-	isEnd     bool
+	args          models.ListenerArgs
+	endCtx        models.DcpStreamEndContext
+	lifecycle     *streamLifecycle
+	typed         models.MutationEvent
+	snappyBuf     *[]byte
+	bytes         int64
+	deleteTime    uint32
+	kind          dispatchItemKind
+	inOSOSnapshot bool
 }
 
 type dispatchRing struct {
@@ -85,10 +101,13 @@ func (r *dispatchRing) clear() (int, int64) {
 	for i := range r.count {
 		idx := (r.head + i) % len(r.buf)
 		item := r.buf[idx]
-		if !item.isEnd {
+		if item.kind != dispatchKindEnd {
 			droppedEvents++
 		}
 		droppedBytes += item.bytes
+		if item.snappyBuf != nil {
+			couchbase.ReleaseSnappyBuffer(item.snappyBuf)
+		}
 		r.buf[idx] = dispatchItem{}
 	}
 	r.head = 0
@@ -102,6 +121,9 @@ type dispatchShard struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
 	queue   dispatchRing
+	current dispatchItem
+	delBuf  models.DeletionEvent
+	expBuf  models.ExpirationEvent
 	aborted bool
 }
 
@@ -109,17 +131,20 @@ type dispatchShard struct {
 // consumer processing using a byte-bounded sliding prefetch buffer sharded by
 // vbID % workers so strict per-vBucket ordering is preserved.
 type eventDispatcher struct {
-	shards       []*dispatchShard
-	onEvent      func(args models.ListenerArgs)
-	onEnd        func(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle)
-	budgetMu     sync.Mutex
-	budgetCond   *sync.Cond
-	maxBytes     int64
-	usedBytes    int64
-	aborted      bool
-	queuedEvents atomic.Int64
-	currentBytes atomic.Int64
-	wg           sync.WaitGroup
+	shards            []*dispatchShard
+	onEvent           func(args models.ListenerArgs)
+	onEnd             func(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle)
+	onTypedMutation   func(ev *models.MutationEvent, inOSOSnapshot bool)
+	onTypedDeletion   func(ev *models.DeletionEvent, inOSOSnapshot bool)
+	onTypedExpiration func(ev *models.ExpirationEvent, inOSOSnapshot bool)
+	budgetMu          sync.Mutex
+	budgetCond        *sync.Cond
+	maxBytes          int64
+	usedBytes         int64
+	aborted           bool
+	queuedEvents      atomic.Int64
+	currentBytes      atomic.Int64
+	wg                sync.WaitGroup
 }
 
 func newEventDispatcher(
@@ -152,6 +177,19 @@ func newEventDispatcher(
 	}
 
 	return d
+}
+
+func (d *eventDispatcher) setTypedHandlers(
+	onMutation func(ev *models.MutationEvent, inOSOSnapshot bool),
+	onDeletion func(ev *models.DeletionEvent, inOSOSnapshot bool),
+	onExpiration func(ev *models.ExpirationEvent, inOSOSnapshot bool),
+) {
+	if d == nil {
+		return
+	}
+	d.onTypedMutation = onMutation
+	d.onTypedDeletion = onDeletion
+	d.onTypedExpiration = onExpiration
 }
 
 func xattrsBytes(xattrs map[string][]byte) int64 {
@@ -274,7 +312,7 @@ func (d *eventDispatcher) pushShard(shard *dispatchShard, item dispatchItem) boo
 		return false
 	}
 	shard.queue.push(item)
-	if !item.isEnd {
+	if item.kind != dispatchKindEnd {
 		d.queuedEvents.Add(1)
 	}
 	shard.cond.Signal()
@@ -294,11 +332,114 @@ func (d *eventDispatcher) enqueueEvent(args models.ListenerArgs) bool {
 		return false
 	}
 	shard := d.shards[int(vbID)%len(d.shards)]
-	if !d.pushShard(shard, dispatchItem{args: args, bytes: itemBytes}) {
+	if !d.pushShard(shard, dispatchItem{args: args, bytes: itemBytes, kind: dispatchKindLegacy}) {
 		d.releaseBytes(itemBytes)
 		return false
 	}
 	return true
+}
+
+func (d *eventDispatcher) enqueueTypedMutation(ev *models.MutationEvent, inOSOSnapshot bool, snappyBuf *[]byte) {
+	if d == nil || ev == nil {
+		couchbase.ReleaseSnappyBuffer(snappyBuf)
+		return
+	}
+	itemBytes := minPrefetchEventBytes + int64(len(ev.Key)) + int64(len(ev.Value)) + int64(ev.RawXattrsLen())
+	if !d.acquireBytes(itemBytes) {
+		couchbase.ReleaseSnappyBuffer(snappyBuf)
+		return
+	}
+	shard := d.shards[int(ev.VbID)%len(d.shards)]
+	item := dispatchItem{
+		typed:         *ev,
+		snappyBuf:     snappyBuf,
+		bytes:         itemBytes,
+		kind:          dispatchKindTypedMutation,
+		inOSOSnapshot: inOSOSnapshot,
+	}
+	if !d.pushShard(shard, item) {
+		d.releaseBytes(itemBytes)
+		couchbase.ReleaseSnappyBuffer(snappyBuf)
+	}
+}
+
+func (d *eventDispatcher) enqueueTypedDeletion(ev *models.DeletionEvent, inOSOSnapshot bool, snappyBuf *[]byte) {
+	if d == nil || ev == nil {
+		couchbase.ReleaseSnappyBuffer(snappyBuf)
+		return
+	}
+	itemBytes := minPrefetchEventBytes + int64(len(ev.Key)) + int64(len(ev.Value)) + int64(ev.RawXattrsLen())
+	if !d.acquireBytes(itemBytes) {
+		couchbase.ReleaseSnappyBuffer(snappyBuf)
+		return
+	}
+	shard := d.shards[int(ev.VbID)%len(d.shards)]
+	item := dispatchItem{
+		typed: models.MutationEvent{
+			DcpMutation: gocbcore.DcpMutation{
+				SeqNo:        ev.SeqNo,
+				RevNo:        ev.RevNo,
+				Cas:          ev.Cas,
+				Datatype:     ev.Datatype,
+				VbID:         ev.VbID,
+				CollectionID: ev.CollectionID,
+				StreamID:     ev.StreamID,
+				Key:          ev.Key,
+				Value:        ev.Value,
+			},
+			EventTime:      ev.EventTime,
+			Offset:         ev.Offset,
+			ScopeName:      ev.ScopeName,
+			CollectionName: ev.CollectionName,
+		},
+		deleteTime:    ev.DeleteTime,
+		snappyBuf:     snappyBuf,
+		bytes:         itemBytes,
+		kind:          dispatchKindTypedDeletion,
+		inOSOSnapshot: inOSOSnapshot,
+	}
+	item.typed.SetRawXattrs(ev.RawXattrs())
+	item.typed.SetInOSOSnapshot(inOSOSnapshot)
+	if !d.pushShard(shard, item) {
+		d.releaseBytes(itemBytes)
+		couchbase.ReleaseSnappyBuffer(snappyBuf)
+	}
+}
+
+func (d *eventDispatcher) enqueueTypedExpiration(ev *models.ExpirationEvent, inOSOSnapshot bool) {
+	if d == nil || ev == nil {
+		return
+	}
+	itemBytes := minPrefetchEventBytes + int64(len(ev.Key))
+	if !d.acquireBytes(itemBytes) {
+		return
+	}
+	shard := d.shards[int(ev.VbID)%len(d.shards)]
+	item := dispatchItem{
+		typed: models.MutationEvent{
+			DcpMutation: gocbcore.DcpMutation{
+				SeqNo:        ev.SeqNo,
+				RevNo:        ev.RevNo,
+				Cas:          ev.Cas,
+				VbID:         ev.VbID,
+				CollectionID: ev.CollectionID,
+				StreamID:     ev.StreamID,
+				Key:          ev.Key,
+			},
+			EventTime:      ev.EventTime,
+			Offset:         ev.Offset,
+			ScopeName:      ev.ScopeName,
+			CollectionName: ev.CollectionName,
+		},
+		deleteTime:    ev.DeleteTime,
+		bytes:         itemBytes,
+		kind:          dispatchKindTypedExpiration,
+		inOSOSnapshot: inOSOSnapshot,
+	}
+	item.typed.SetInOSOSnapshot(inOSOSnapshot)
+	if !d.pushShard(shard, item) {
+		d.releaseBytes(itemBytes)
+	}
 }
 
 // enqueueEnd routes StreamEnd through the vBucket's shard with zero byte cost so
@@ -312,7 +453,7 @@ func (d *eventDispatcher) enqueueEnd(ctx models.DcpStreamEndContext, lifecycle *
 	return d.pushShard(shard, dispatchItem{
 		endCtx:    ctx,
 		lifecycle: lifecycle,
-		isEnd:     true,
+		kind:      dispatchKindEnd,
 	})
 }
 
@@ -327,26 +468,88 @@ func (d *eventDispatcher) workerLoop(shard *dispatchShard) {
 			shard.mu.Unlock()
 			return
 		}
-		item := shard.queue.pop()
-		if !item.isEnd {
+		shard.current = shard.queue.pop()
+		if shard.current.kind != dispatchKindEnd {
 			d.queuedEvents.Add(-1)
 		}
 		shard.mu.Unlock()
 
-		d.processItem(item)
+		d.processShardCurrent(shard)
 	}
 }
 
-func (d *eventDispatcher) processItem(item dispatchItem) {
-	defer d.releaseBytes(item.bytes)
-	if item.isEnd {
+func (d *eventDispatcher) processShardCurrent(shard *dispatchShard) {
+	item := &shard.current
+	itemBytes := item.bytes
+	snappyBuf := item.snappyBuf
+	defer func() {
+		shard.current = dispatchItem{}
+		shard.delBuf = models.DeletionEvent{}
+		shard.expBuf = models.ExpirationEvent{}
+		if snappyBuf != nil {
+			couchbase.ReleaseSnappyBuffer(snappyBuf)
+		}
+		d.releaseBytes(itemBytes)
+	}()
+
+	switch item.kind {
+	case dispatchKindEnd:
 		if d.onEnd != nil {
 			d.onEnd(item.endCtx, item.lifecycle)
 		}
-		return
-	}
-	if d.onEvent != nil {
-		d.onEvent(item.args)
+	case dispatchKindTypedMutation:
+		if d.onTypedMutation != nil {
+			d.onTypedMutation(&item.typed, item.inOSOSnapshot)
+		}
+	case dispatchKindTypedDeletion:
+		if d.onTypedDeletion != nil {
+			shard.delBuf = models.DeletionEvent{
+				DcpDeletion: gocbcore.DcpDeletion{
+					SeqNo:        item.typed.SeqNo,
+					RevNo:        item.typed.RevNo,
+					Cas:          item.typed.Cas,
+					Datatype:     item.typed.Datatype,
+					VbID:         item.typed.VbID,
+					CollectionID: item.typed.CollectionID,
+					StreamID:     item.typed.StreamID,
+					DeleteTime:   item.deleteTime,
+					Key:          item.typed.Key,
+					Value:        item.typed.Value,
+				},
+				EventTime:      item.typed.EventTime,
+				Offset:         item.typed.Offset,
+				ScopeName:      item.typed.ScopeName,
+				CollectionName: item.typed.CollectionName,
+			}
+			shard.delBuf.SetRawXattrs(item.typed.RawXattrs())
+			shard.delBuf.SetInOSOSnapshot(item.inOSOSnapshot)
+			d.onTypedDeletion(&shard.delBuf, item.inOSOSnapshot)
+		}
+	case dispatchKindTypedExpiration:
+		if d.onTypedExpiration != nil {
+			shard.expBuf = models.ExpirationEvent{
+				DcpExpiration: gocbcore.DcpExpiration{
+					SeqNo:        item.typed.SeqNo,
+					RevNo:        item.typed.RevNo,
+					Cas:          item.typed.Cas,
+					VbID:         item.typed.VbID,
+					CollectionID: item.typed.CollectionID,
+					StreamID:     item.typed.StreamID,
+					DeleteTime:   item.deleteTime,
+					Key:          item.typed.Key,
+				},
+				EventTime:      item.typed.EventTime,
+				Offset:         item.typed.Offset,
+				ScopeName:      item.typed.ScopeName,
+				CollectionName: item.typed.CollectionName,
+			}
+			shard.expBuf.SetInOSOSnapshot(item.inOSOSnapshot)
+			d.onTypedExpiration(&shard.expBuf, item.inOSOSnapshot)
+		}
+	case dispatchKindLegacy:
+		if d.onEvent != nil {
+			d.onEvent(item.args)
+		}
 	}
 }
 

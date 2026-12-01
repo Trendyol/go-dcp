@@ -51,8 +51,21 @@ type RequestSpan interface {
 type noopSpan struct{}
 
 var (
-	defaultNoopSpanContext = RequestSpanContext{RefCtx: context.TODO(), Value: nil}
-	defaultNoopSpan        = noopSpan{}
+	defaultNoopSpanContext        = RequestSpanContext{RefCtx: context.TODO(), Value: nil}
+	defaultNoopSpan               = noopSpan{}
+	defaultNoopTracer             = &NoopTracer{}
+	defaultNoopTracerComponent    = &TracerComponent{tracer: defaultNoopTracer, noop: true}
+	defaultNoopListenerTracerComp = &listenerTracerComponent{
+		tracerComponent: defaultNoopTracerComponent,
+		opContext:       defaultNoopSpanContext,
+	}
+	defaultNoopOpTracer = &opTracer{
+		parentContext: defaultNoopSpanContext,
+		opSpan:        defaultNoopSpan,
+	}
+	defaultNoopOpTelemetryHandler = &opTelemetryHandler{
+		tracer: defaultNoopOpTracer,
+	}
 )
 
 type NoopTracer struct{}
@@ -111,6 +124,7 @@ func NewObserverLabels(vbID uint16, collectionIDs map[uint32]string) *ObserverLa
 
 type TracerComponent struct {
 	tracer RequestTracer
+	noop   bool
 }
 
 func NewTracerComponent() *TracerComponent {
@@ -118,16 +132,28 @@ func NewTracerComponent() *TracerComponent {
 	requestTracer := tracerCtx.tracer
 	tracerCtx.mu.RUnlock()
 	if requestTracer == nil {
-		requestTracer = &NoopTracer{}
+		return defaultNoopTracerComponent
+	}
+	if _, ok := requestTracer.(*NoopTracer); ok {
+		return defaultNoopTracerComponent
 	}
 	return &TracerComponent{
 		tracer: requestTracer,
 	}
 }
 
+// IsNoop reports whether this TracerComponent delegates to NoopTracer (or is nil).
+func (tc *TracerComponent) IsNoop() bool {
+	if tc == nil || tc.tracer == nil || tc.noop {
+		return true
+	}
+	_, ok := tc.tracer.(*NoopTracer)
+	return ok
+}
+
 func (tc *TracerComponent) getTracer() RequestTracer {
 	if tc == nil || tc.tracer == nil {
-		return &NoopTracer{}
+		return defaultNoopTracer
 	}
 	return tc.tracer
 }
@@ -138,12 +164,15 @@ func (tc *TracerComponent) StartOpTelemeteryHandler(
 	traceContext RequestSpanContext,
 	observerLabels *ObserverLabels,
 ) *opTelemetryHandler {
+	if tc.IsNoop() {
+		return defaultNoopOpTelemetryHandler
+	}
 	return &opTelemetryHandler{
-		tracer:            tc.createOpTrace(operation, traceContext, observerLabels),
-		service:           service,
-		operation:         operation,
-		start:             time.Now(),
-		metricsCompleteFn: tc.ResponseValueRecord,
+		tc:        tc,
+		tracer:    tc.createOpTrace(operation, traceContext, observerLabels),
+		service:   service,
+		operation: operation,
+		start:     time.Now(),
 	}
 }
 
@@ -180,6 +209,10 @@ type listenerTracerComponent struct {
 }
 
 func (tc *TracerComponent) NewListenerTracerComponent(opTracerContext RequestSpanContext) ListenerTracerComponent {
+	if tc.IsNoop() && opTracerContext.Value == nil &&
+		(opTracerContext.RefCtx == nil || opTracerContext.RefCtx == defaultNoopSpanContext.RefCtx) {
+		return defaultNoopListenerTracerComp
+	}
 	return &listenerTracerComponent{
 		tracerComponent: tc,
 		opContext:       opTracerContext,
@@ -292,11 +325,11 @@ func (tracer *listenerTracer) ParentContext() RequestSpanContext {
 }
 
 type opTelemetryHandler struct {
-	start             time.Time
-	tracer            *opTracer
-	metricsCompleteFn func(string, string, time.Time)
-	service           string
-	operation         string
+	start     time.Time
+	tc        *TracerComponent
+	tracer    *opTracer
+	service   string
+	operation string
 }
 
 func (oth *opTelemetryHandler) RootContext() RequestSpanContext {
@@ -309,8 +342,8 @@ func (oth *opTelemetryHandler) StartTime() time.Time {
 
 func (oth *opTelemetryHandler) Finish() {
 	oth.tracer.Finish()
-	if oth.metricsCompleteFn != nil {
-		oth.metricsCompleteFn(oth.service, oth.operation, oth.start)
+	if oth.tc != nil {
+		oth.tc.ResponseValueRecord(oth.service, oth.operation, oth.start)
 	}
 }
 

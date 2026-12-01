@@ -118,7 +118,27 @@ func TestConstructorsInvalidInputsAndSimpleConsumer(t *testing.T) {
 	if !called {
 		t.Fatal("expected simple consumer to call listener")
 	}
+
+	if _, err := NewTypedDcp(&config.Dcp{}, nil); err == nil {
+		t.Fatal("expected error for nil typed consumer in NewTypedDcp")
+	}
+	tc := &noopTypedConsumer{}
+	if _, err := NewTypedDcp(12345, tc); err == nil {
+		t.Fatal("expected error for invalid config type in NewTypedDcp")
+	}
+	adapter := &typedConsumerAdapter{consumer: tc}
+	adapter.ConsumeEvent(&models.ListenerContext{})
+	adapter.TrackOffset(0, &models.Offset{})
+	if adapter.UnwrapTypedConsumer() != tc {
+		t.Fatal("expected typedConsumerAdapter to unwrap original TypedConsumer")
+	}
 }
+
+type noopTypedConsumer struct{}
+
+func (*noopTypedConsumer) OnMutation(*models.MutationEvent) bool     { return true }
+func (*noopTypedConsumer) OnDeletion(*models.DeletionEvent) bool     { return true }
+func (*noopTypedConsumer) OnExpiration(*models.ExpirationEvent) bool { return true }
 
 func TestPrintConfigurationMasksPassword(t *testing.T) {
 	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })

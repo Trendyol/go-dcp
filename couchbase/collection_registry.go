@@ -2,8 +2,10 @@ package couchbase
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
@@ -63,11 +65,23 @@ type systemEventKey struct {
 	kind         systemEventKind
 }
 
+type collectionReadView struct {
+	scopes             map[uint32]string
+	deletedScopes      map[uint32]string
+	collections        map[uint32]CollectionMeta
+	deletedCollections map[uint32]CollectionMeta
+	defaultScopeName   string
+	targetScopeName    string
+	targetScopeID      uint32
+	mode               StreamFilterMode
+}
+
 // CollectionRegistry tracks live Couchbase scope & collection metadata across
 // DCP streams, deduplicates per-vBucket system events by ManifestUID, keeps a
 // tombstone name cache for recently dropped collections/scopes so in-flight
 // events still resolve human-readable names, and maintains active stream filters.
 type CollectionRegistry struct {
+	readView            atomic.Pointer[collectionReadView]
 	scopes              map[uint32]string
 	deletedScopes       map[uint32]string
 	collections         map[uint32]CollectionMeta
@@ -84,6 +98,19 @@ type CollectionRegistry struct {
 	targetScopeDeleted  bool
 	collectionsTracked  bool
 	mu                  sync.RWMutex
+}
+
+func (r *CollectionRegistry) publishReadViewLocked() {
+	r.readView.Store(&collectionReadView{
+		scopes:             maps.Clone(r.scopes),
+		deletedScopes:      maps.Clone(r.deletedScopes),
+		collections:        maps.Clone(r.collections),
+		deletedCollections: maps.Clone(r.deletedCollections),
+		defaultScopeName:   r.defaultScopeName,
+		targetScopeName:    r.targetScopeName,
+		targetScopeID:      r.targetScopeID,
+		mode:               r.mode,
+	})
 }
 
 func NewCollectionRegistry(
@@ -149,6 +176,7 @@ func NewCollectionRegistry(
 		r.activeCollectionIDs[id] = struct{}{}
 	}
 	r.metric.ActiveCollections = len(r.activeCollectionIDs)
+	r.publishReadViewLocked()
 	return r, nil
 }
 
@@ -249,6 +277,7 @@ func (r *CollectionRegistry) loadFromManifestLocked(manifest *gocbcore.Manifest,
 	}
 
 	r.metric.ActiveCollections = len(r.activeCollectionIDs)
+	r.publishReadViewLocked()
 	return nil
 }
 
@@ -316,6 +345,16 @@ func (r *CollectionRegistry) ActiveCollectionIDsMap() map[uint32]string {
 }
 
 func (r *CollectionRegistry) ResolveCollection(collectionID uint32) (string, string) {
+	if view := r.readView.Load(); view != nil {
+		if meta, ok := view.collections[collectionID]; ok {
+			return meta.ScopeName, meta.Name
+		}
+		if meta, ok := view.deletedCollections[collectionID]; ok {
+			return meta.ScopeName, meta.Name
+		}
+		return view.defaultScopeName, DefaultCollectionName
+	}
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -329,6 +368,22 @@ func (r *CollectionRegistry) ResolveCollection(collectionID uint32) (string, str
 }
 
 func (r *CollectionRegistry) ResolveScope(scopeID uint32) string {
+	if view := r.readView.Load(); view != nil {
+		if name, ok := view.scopes[scopeID]; ok {
+			return name
+		}
+		if name, ok := view.deletedScopes[scopeID]; ok {
+			return name
+		}
+		if scopeID == 0 {
+			return config.DefaultScopeName
+		}
+		if view.mode != StreamFilterModeBucket && scopeID == view.targetScopeID {
+			return view.targetScopeName
+		}
+		return view.defaultScopeName
+	}
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.resolveScopeLocked(scopeID)
@@ -408,6 +463,7 @@ func (r *CollectionRegistry) ApplyCollectionCreated(ev models.DcpCollectionCreat
 		}
 	}
 	r.metric.ActiveCollections = len(r.activeCollectionIDs)
+	r.publishReadViewLocked()
 
 	ev.ScopeName = scopeName
 	ev.CollectionName = colName
@@ -448,6 +504,7 @@ func (r *CollectionRegistry) ApplyCollectionDeleted(ev models.DcpCollectionDelet
 
 	delete(r.activeCollectionIDs, ev.CollectionID)
 	r.metric.ActiveCollections = len(r.activeCollectionIDs)
+	r.publishReadViewLocked()
 
 	ev.ScopeName = scopeName
 	ev.CollectionName = colName
@@ -504,6 +561,7 @@ func (r *CollectionRegistry) ApplyCollectionModified(ev models.DcpCollectionModi
 	if meta, ok := r.collections[ev.CollectionID]; ok {
 		meta.MaxTTL = ev.Ttl
 		r.collections[ev.CollectionID] = meta
+		r.publishReadViewLocked()
 		ev.ScopeName = meta.ScopeName
 		ev.CollectionName = meta.Name
 	} else if meta, ok := r.deletedCollections[ev.CollectionID]; ok {
@@ -543,6 +601,7 @@ func (r *CollectionRegistry) ApplyScopeCreated(ev models.DcpScopeCreation) (mode
 		r.targetScopeID = ev.ScopeID
 		r.targetScopeDeleted = false
 	}
+	r.publishReadViewLocked()
 
 	ev.ScopeName = scopeName
 
@@ -581,6 +640,7 @@ func (r *CollectionRegistry) ApplyScopeDeleted(ev models.DcpScopeDeletion) (mode
 		}
 	}
 	r.metric.ActiveCollections = len(r.activeCollectionIDs)
+	r.publishReadViewLocked()
 
 	ev.ScopeName = scopeName
 

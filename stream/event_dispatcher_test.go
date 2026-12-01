@@ -60,7 +60,7 @@ func TestDispatchRing_WrapGrowAndClear(t *testing.T) {
 		}
 	}
 	// Mix an end item and verify clear skips end items in droppedEvents.
-	r.push(dispatchItem{isEnd: true})
+	r.push(dispatchItem{kind: dispatchKindEnd})
 	droppedEvents, droppedBytes := r.clear()
 	if droppedEvents != 20 {
 		t.Fatalf("droppedEvents = %d, want 20", droppedEvents)

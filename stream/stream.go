@@ -79,73 +79,186 @@ type observerCounterTotals struct {
 	expirations uint64
 }
 
+const defaultPendingAckSlots = 1024
+
+type vbPendingSlot struct {
+	mu          sync.Mutex
+	unacked     int
+	defOffset   *models.Offset
+	defValue    models.EventOffset
+	defIsValue  bool
+	defDirty    bool
+	hasDeferred bool
+}
+
+type vbOffsetSlot struct {
+	mu            sync.RWMutex
+	offset        models.EventOffset
+	version       uint64
+	syncedVersion uint64
+	set           bool
+	dirty         bool
+}
+
+type typedConsumerProvider interface {
+	UnwrapTypedConsumer() models.TypedConsumer
+}
+
+type streamAcknowledger struct {
+	s *stream
+}
+
+func (a *streamAcknowledger) Ack(token *models.AckToken) {
+	vbID, off, inOSOSnapshot, ok := token.Consume()
+	if !ok {
+		return
+	}
+	a.s.completeEventAckValue(vbID, off, inOSOSnapshot)
+}
+
+func (a *streamAcknowledger) Commit() {
+	a.s.Save()
+}
+
 type pendingAckState struct {
-	mu           sync.Mutex
-	unacked      map[uint16]int
-	deferred     map[uint16]*deferredOffset
+	slots        [defaultPendingAckSlots]vbPendingSlot
+	overflowMu   sync.Mutex
+	overflow     map[uint16]*vbPendingSlot
 	totalUnacked atomic.Int64
 }
 
-type deferredOffset struct {
-	offset *models.Offset
-	dirty  bool
+func newPendingAckState() *pendingAckState {
+	return &pendingAckState{}
 }
 
-func newPendingAckState() *pendingAckState {
-	return &pendingAckState{
-		unacked:  make(map[uint16]int),
-		deferred: make(map[uint16]*deferredOffset),
+func (p *pendingAckState) slotFor(vbID uint16) *vbPendingSlot {
+	if int(vbID) < len(p.slots) {
+		return &p.slots[vbID]
 	}
+	p.overflowMu.Lock()
+	if p.overflow == nil {
+		p.overflow = make(map[uint16]*vbPendingSlot)
+	}
+	slot := p.overflow[vbID]
+	if slot == nil {
+		slot = &vbPendingSlot{}
+		p.overflow[vbID] = slot
+	}
+	p.overflowMu.Unlock()
+	return slot
 }
 
 func (p *pendingAckState) addUnacked(vbID uint16) {
-	p.mu.Lock()
-	p.unacked[vbID]++
+	slot := p.slotFor(vbID)
+	slot.mu.Lock()
+	slot.unacked++
 	p.totalUnacked.Add(1)
-	p.mu.Unlock()
+	slot.mu.Unlock()
 }
 
 func (p *pendingAckState) completeUnacked(vbID uint16) (*models.Offset, bool, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.unacked[vbID] > 0 {
-		p.unacked[vbID]--
+	offPtr, offVal, isVal, dirty, ok := p.completeUnackedAny(vbID)
+	if !ok {
+		return nil, false, false
+	}
+	if isVal {
+		return offVal.ToOffset(), dirty, true
+	}
+	return offPtr, dirty, true
+}
+
+func (p *pendingAckState) completeUnackedAny(vbID uint16) (*models.Offset, models.EventOffset, bool, bool, bool) {
+	slot := p.slotFor(vbID)
+	slot.mu.Lock()
+	if slot.unacked > 0 {
+		slot.unacked--
 		p.totalUnacked.Add(-1)
 	}
-	if p.unacked[vbID] > 0 {
-		return nil, false, false
+	if slot.unacked > 0 || !slot.hasDeferred {
+		slot.mu.Unlock()
+		return nil, models.EventOffset{}, false, false, false
 	}
-	delete(p.unacked, vbID)
-	def := p.deferred[vbID]
-	if def == nil {
-		return nil, false, false
+	offPtr := slot.defOffset
+	offVal := slot.defValue
+	isVal := slot.defIsValue
+	dirty := slot.defDirty
+	slot.defOffset = nil
+	slot.defValue = models.EventOffset{}
+	slot.defIsValue = false
+	slot.defDirty = false
+	slot.hasDeferred = false
+	slot.mu.Unlock()
+	return offPtr, offVal, isVal, dirty, true
+}
+
+func (p *pendingAckState) slotDeferredCoords(slot *vbPendingSlot) (gocbcore.VbUUID, uint64) {
+	if slot.defIsValue {
+		return slot.defValue.VbUUID, slot.defValue.SeqNo
 	}
-	delete(p.deferred, vbID)
-	return def.offset, def.dirty, true
+	if slot.defOffset != nil {
+		return slot.defOffset.VbUUID, slot.defOffset.SeqNo
+	}
+	return 0, 0
 }
 
 func (p *pendingAckState) deferIfPending(vbID uint16, off *models.Offset, dirty bool) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.unacked[vbID] <= 0 {
+	slot := p.slotFor(vbID)
+	slot.mu.Lock()
+	if slot.unacked <= 0 {
+		slot.mu.Unlock()
 		return false
 	}
-	prev := p.deferred[vbID]
-	if prev == nil || prev.offset.VbUUID != off.VbUUID || off.SeqNo >= prev.offset.SeqNo {
-		combinedDirty := dirty || (prev != nil && prev.dirty)
-		p.deferred[vbID] = &deferredOffset{offset: off, dirty: combinedDirty}
+	prevUUID, prevSeq := p.slotDeferredCoords(slot)
+	if !slot.hasDeferred || prevUUID != off.VbUUID || off.SeqNo >= prevSeq {
+		slot.defOffset = off
+		slot.defValue = models.EventOffset{}
+		slot.defIsValue = false
+		slot.defDirty = dirty || (slot.hasDeferred && slot.defDirty)
+		slot.hasDeferred = true
 	} else if dirty {
-		prev.dirty = true
+		slot.defDirty = true
 	}
+	slot.mu.Unlock()
+	return true
+}
+
+func (p *pendingAckState) deferIfPendingValue(vbID uint16, off models.EventOffset, dirty bool) bool {
+	slot := p.slotFor(vbID)
+	slot.mu.Lock()
+	if slot.unacked <= 0 {
+		slot.mu.Unlock()
+		return false
+	}
+	prevUUID, prevSeq := p.slotDeferredCoords(slot)
+	if !slot.hasDeferred || prevUUID != off.VbUUID || off.SeqNo >= prevSeq {
+		slot.defOffset = nil
+		slot.defValue = off
+		slot.defIsValue = true
+		slot.defDirty = dirty || (slot.hasDeferred && slot.defDirty)
+		slot.hasDeferred = true
+	} else if dirty {
+		slot.defDirty = true
+	}
+	slot.mu.Unlock()
 	return true
 }
 
 func (p *pendingAckState) reset() {
-	p.mu.Lock()
-	clear(p.unacked)
-	clear(p.deferred)
+	for i := range p.slots {
+		s := &p.slots[i]
+		s.mu.Lock()
+		s.unacked = 0
+		s.defOffset = nil
+		s.defValue = models.EventOffset{}
+		s.defIsValue = false
+		s.defDirty = false
+		s.hasDeferred = false
+		s.mu.Unlock()
+	}
+	p.overflowMu.Lock()
+	clear(p.overflow)
+	p.overflowMu.Unlock()
 	p.totalUnacked.Store(0)
-	p.mu.Unlock()
 }
 
 func (p *pendingAckState) count() int64 {
@@ -156,6 +269,7 @@ type stream struct {
 	client                       couchbase.Client
 	metadata                     metadata.Metadata
 	checkpoint                   Checkpoint
+	checkpointSaveFn             func()
 	rollbackMitigation           couchbase.RollbackMitigation
 	vBucketDiscovery             VBucketDiscovery
 	eventHandler                 models.EventHandler
@@ -170,9 +284,12 @@ type stream struct {
 	stopCh                       chan struct{}
 	closedCh                     chan struct{}
 	consumer                     models.Consumer
+	typedConsumer                models.TypedConsumer
+	offsetTracker                models.OffsetTracker
 	bucketInfo                   *couchbase.BucketInfo
 	lifecycle                    *streamLifecycle
 	offsets                      *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
+	offsetTable                  []vbOffsetSlot
 	observers                    *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer]
 	observerMetricTotals         map[uint16]observerCounterTotals
 	collectionIDs                map[uint32]string
@@ -206,7 +323,7 @@ type stream struct {
 	closed                       atomic.Bool
 	rebalancing                  atomic.Bool
 	rollbackMitigationDisabled   atomic.Bool
-	anyDirtyOffset               bool
+	anyDirtyOffset               atomic.Bool
 	balancing                    bool
 	rebalancePending             bool
 	closeWithCancel              bool
@@ -339,16 +456,102 @@ func buildOpenedOffset(current *models.Offset, found bool, res couchbase.StreamO
 	return nil, false
 }
 
+func (s *stream) isStaleOffsetValue(
+	vbID uint16,
+	observers *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer],
+	current models.EventOffset,
+	candidate models.EventOffset,
+) bool {
+	if current.VbUUID == candidate.VbUUID {
+		return current.SeqNo > candidate.SeqNo
+	}
+	if current.SeqNo <= candidate.SeqNo {
+		return false
+	}
+	if observers != nil {
+		if obs, ok := observers.Load(vbID); ok && obs != nil {
+			if checker, ok := obs.(couchbase.OffsetOrderChecker); ok {
+				return checker.IsStaleOffset(current.VbUUID, current.SeqNo, candidate.VbUUID, candidate.SeqNo)
+			}
+		}
+	}
+	return false
+}
+
+func initOffsetTable(
+	vBuckets int,
+	offsets *wrapper.ConcurrentSwissMap[uint16, *models.Offset],
+	dirtyOffsets *wrapper.ConcurrentSwissMap[uint16, bool],
+) []vbOffsetSlot {
+	if vBuckets <= 0 {
+		return nil
+	}
+	table := make([]vbOffsetSlot, vBuckets)
+	if offsets != nil {
+		offsets.Range(func(vbID uint16, off *models.Offset) bool {
+			if int(vbID) < len(table) && off != nil {
+				dirty := false
+				if dirtyOffsets != nil {
+					dirty, _ = dirtyOffsets.Load(vbID)
+				}
+				table[vbID].offset = models.EventOffsetFromOffset(off)
+				table[vbID].version = 1
+				table[vbID].syncedVersion = 1
+				table[vbID].set = true
+				table[vbID].dirty = dirty
+			}
+			return true
+		})
+	}
+	return table
+}
+
+func (s *stream) syncOffsetSlotLocked(vbID uint16) {
+	if s.offsetTable == nil || s.offsets == nil || int(vbID) >= len(s.offsetTable) {
+		return
+	}
+	slot := &s.offsetTable[vbID]
+	slot.mu.Lock()
+	if !slot.set || slot.version == slot.syncedVersion {
+		slot.mu.Unlock()
+		return
+	}
+	off := slot.offset.ToOffset()
+	slot.syncedVersion = slot.version
+	slot.mu.Unlock()
+	s.offsets.Store(vbID, off)
+}
+
+func (s *stream) syncOffsetTableLocked() {
+	if s.offsetTable == nil || s.offsets == nil {
+		return
+	}
+	for i := range s.offsetTable {
+		slot := &s.offsetTable[i]
+		slot.mu.Lock()
+		if !slot.set || slot.version == slot.syncedVersion {
+			slot.mu.Unlock()
+			continue
+		}
+		off := slot.offset.ToOffset()
+		slot.syncedVersion = slot.version
+		slot.mu.Unlock()
+		s.offsets.Store(uint16(i), off)
+	}
+}
+
 func (s *stream) onStreamOpen(res couchbase.StreamOpenResult) {
 	s.stateMu.RLock()
 	vbIDRange := s.vbIDRange
 	offsets := s.offsets
 	dirtyOffsets := s.dirtyOffsets
-	s.stateMu.RUnlock()
-
+	table := s.offsetTable
 	if vbIDRange == nil || offsets == nil || dirtyOffsets == nil || !vbIDRange.In(res.VbID) {
+		s.stateMu.RUnlock()
 		return
 	}
+
+	s.syncOffsetSlotLocked(res.VbID)
 
 	var updatedOffset *models.Offset
 	markDirty := false
@@ -363,28 +566,40 @@ func (s *stream) onStreamOpen(res couchbase.StreamOpenResult) {
 		return next, true
 	})
 
-	if updatedOffset == nil {
-		return
-	}
-	if s.consumer != nil {
-		s.consumer.TrackOffset(res.VbID, updatedOffset)
-	}
-	if !markDirty {
-		return
-	}
-
-	dirtyOffsets.StoreIf(res.VbID, func(p bool, f bool) (bool, bool) {
-		if !f || !p {
-			return true, true
+	if updatedOffset != nil && table != nil && int(res.VbID) < len(table) {
+		slot := &table[res.VbID]
+		slot.mu.Lock()
+		slot.offset = models.EventOffsetFromOffset(updatedOffset)
+		slot.set = true
+		slot.version++
+		slot.syncedVersion = slot.version
+		if markDirty {
+			slot.dirty = true
 		}
-		return p, false
-	})
-
-	s.stateMu.Lock()
-	if s.dirtyOffsets == dirtyOffsets {
-		s.anyDirtyOffset = true
+		slot.mu.Unlock()
 	}
-	s.stateMu.Unlock()
+
+	if updatedOffset != nil && markDirty {
+		dirtyOffsets.StoreIf(res.VbID, func(p bool, f bool) (bool, bool) {
+			if !f || !p {
+				return true, true
+			}
+			return p, false
+		})
+		if !s.anyDirtyOffset.Load() {
+			s.anyDirtyOffset.Store(true)
+		}
+	}
+	s.stateMu.RUnlock()
+
+	if updatedOffset != nil {
+		if s.offsetTracker != nil {
+			s.offsetTracker.TrackOffset(res.VbID, models.EventOffsetFromOffset(updatedOffset))
+		}
+		if s.consumer != nil {
+			s.consumer.TrackOffset(res.VbID, updatedOffset)
+		}
+	}
 }
 
 func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
@@ -393,44 +608,119 @@ func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 	offsets := s.offsets
 	dirtyOffsets := s.dirtyOffsets
 	observers := s.observers
-	s.stateMu.RUnlock()
+	table := s.offsetTable
 
 	if vbIDRange == nil || offsets == nil || dirtyOffsets == nil || !vbIDRange.In(vbID) {
+		s.stateMu.RUnlock()
 		logger.Log.Warn("vbID does not belong to our range", "vbID", vbID)
 		return
 	}
 
+	var candVal models.EventOffset
 	updated := false
-	offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
-		if found && s.isStaleOffset(vbID, observers, current, offset) {
-			return current, false
+	if table != nil && int(vbID) < len(table) && offset != nil {
+		candVal = models.EventOffsetFromOffset(offset)
+		slot := &table[vbID]
+		slot.mu.Lock()
+		if slot.set && s.isStaleOffsetValue(vbID, observers, slot.offset, candVal) {
+			slot.mu.Unlock()
+			s.stateMu.RUnlock()
+			return
 		}
+		slot.offset = candVal
+		slot.set = true
+		slot.version++
+		slot.syncedVersion = slot.version
+		if dirty {
+			slot.dirty = true
+		}
+		slot.mu.Unlock()
 		updated = true
-		return offset, true
-	})
-
-	if !updated {
-		return
+		offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
+			if found && s.isStaleOffset(vbID, observers, current, offset) {
+				return current, false
+			}
+			return offset, true
+		})
+	} else {
+		offsets.StoreIf(vbID, func(current *models.Offset, found bool) (*models.Offset, bool) {
+			if found && s.isStaleOffset(vbID, observers, current, offset) {
+				return current, false
+			}
+			updated = true
+			return offset, true
+		})
 	}
 
-	s.consumer.TrackOffset(vbID, offset)
-	if !dirty {
-		return
-	}
-
-	dirtyOffsets.StoreIf(vbID, func(p bool, f bool) (v bool, s bool) {
-		if !f || (f && !p) {
-			return true, true
+	if updated && dirty {
+		dirtyOffsets.StoreIf(vbID, func(p bool, f bool) (v bool, s bool) {
+			if !f || !p {
+				return true, true
+			}
+			return p, false
+		})
+		if !s.anyDirtyOffset.Load() {
+			s.anyDirtyOffset.Store(true)
 		}
-
-		return p, false
-	})
-
-	s.stateMu.Lock()
-	if s.dirtyOffsets == dirtyOffsets {
-		s.anyDirtyOffset = true
 	}
-	s.stateMu.Unlock()
+	s.stateMu.RUnlock()
+
+	if updated {
+		if s.offsetTracker != nil {
+			s.offsetTracker.TrackOffset(vbID, candVal)
+		}
+		if s.consumer != nil {
+			s.consumer.TrackOffset(vbID, offset)
+		}
+	}
+}
+
+func (s *stream) setOffsetValue(vbID uint16, off models.EventOffset, dirty bool) {
+	s.stateMu.RLock()
+	vbIDRange := s.vbIDRange
+	table := s.offsetTable
+	dirtyOffsets := s.dirtyOffsets
+	observers := s.observers
+
+	if vbIDRange == nil || dirtyOffsets == nil || !vbIDRange.In(vbID) {
+		s.stateMu.RUnlock()
+		logger.Log.Warn("vbID does not belong to our range", "vbID", vbID)
+		return
+	}
+
+	if table != nil && int(vbID) < len(table) {
+		slot := &table[vbID]
+		slot.mu.Lock()
+		if slot.set && s.isStaleOffsetValue(vbID, observers, slot.offset, off) {
+			slot.mu.Unlock()
+			s.stateMu.RUnlock()
+			return
+		}
+		slot.offset = off
+		slot.set = true
+		slot.version++
+		becameDirty := dirty && !slot.dirty
+		if dirty {
+			slot.dirty = true
+		}
+		slot.mu.Unlock()
+
+		if becameDirty {
+			dirtyOffsets.Store(vbID, true)
+			if !s.anyDirtyOffset.Load() {
+				s.anyDirtyOffset.Store(true)
+			}
+		}
+		s.stateMu.RUnlock()
+
+		if s.offsetTracker != nil {
+			s.offsetTracker.TrackOffset(vbID, off)
+		}
+		return
+	}
+	s.stateMu.RUnlock()
+
+	s.setOffset(vbID, off.ToOffset(), dirty)
 }
 
 func (s *stream) setControlOrMetaOffset(vbID uint16, offset *models.Offset, dirty bool, inOSOSnapshot bool) {
@@ -441,6 +731,124 @@ func (s *stream) setControlOrMetaOffset(vbID uint16, offset *models.Offset, dirt
 		return
 	}
 	s.setOffset(vbID, offset, dirty)
+}
+
+func (s *stream) setControlOrMetaOffsetValue(vbID uint16, off models.EventOffset, dirty bool, inOSOSnapshot bool) {
+	if inOSOSnapshot {
+		return
+	}
+	if s.pendingAcks != nil && s.pendingAcks.deferIfPendingValue(vbID, off, dirty) {
+		return
+	}
+	s.setOffsetValue(vbID, off, dirty)
+}
+
+func (s *stream) completeEventAckValue(vbID uint16, off models.EventOffset, inOSOSnapshot bool) {
+	if !inOSOSnapshot {
+		s.setOffsetValue(vbID, off, true)
+	}
+	if s.pendingAcks != nil {
+		if defPtr, defVal, isVal, defDirty, ok := s.pendingAcks.completeUnackedAny(vbID); ok {
+			if isVal {
+				s.setOffsetValue(vbID, defVal, defDirty)
+			} else {
+				s.setOffset(vbID, defPtr, defDirty)
+			}
+		}
+	}
+}
+
+func (s *stream) recordDcpLatency(eventTime time.Time) {
+	if !eventTime.IsZero() {
+		dcpLatency := time.Since(eventTime).Milliseconds()
+		if dcpLatency < 0 {
+			dcpLatency = 0
+		}
+		s.dcpLatencyMs.Store(dcpLatency)
+	}
+}
+
+func (s *stream) handleTypedMutation(ev *models.MutationEvent, inOSOSnapshot bool) {
+	if helpers.HasMetadataPrefix(ev.Key) {
+		s.setControlOrMetaOffsetValue(ev.VbID, ev.Offset, false, inOSOSnapshot)
+		return
+	}
+
+	s.recordDcpLatency(ev.EventTime)
+	if s.pendingAcks != nil {
+		s.pendingAcks.addUnacked(ev.VbID)
+	}
+
+	start := time.Now()
+	acked := s.typedConsumer.OnMutation(ev)
+	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+
+	if acked {
+		s.completeEventAckValue(ev.VbID, ev.Offset, inOSOSnapshot)
+	}
+}
+
+func (s *stream) handleTypedDeletion(ev *models.DeletionEvent, inOSOSnapshot bool) {
+	if helpers.HasMetadataPrefix(ev.Key) {
+		s.setControlOrMetaOffsetValue(ev.VbID, ev.Offset, false, inOSOSnapshot)
+		return
+	}
+
+	s.recordDcpLatency(ev.EventTime)
+	if s.pendingAcks != nil {
+		s.pendingAcks.addUnacked(ev.VbID)
+	}
+
+	start := time.Now()
+	acked := s.typedConsumer.OnDeletion(ev)
+	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+
+	if acked {
+		s.completeEventAckValue(ev.VbID, ev.Offset, inOSOSnapshot)
+	}
+}
+
+func (s *stream) handleTypedExpiration(ev *models.ExpirationEvent, inOSOSnapshot bool) {
+	if helpers.HasMetadataPrefix(ev.Key) {
+		s.setControlOrMetaOffsetValue(ev.VbID, ev.Offset, false, inOSOSnapshot)
+		return
+	}
+
+	s.recordDcpLatency(ev.EventTime)
+	if s.pendingAcks != nil {
+		s.pendingAcks.addUnacked(ev.VbID)
+	}
+
+	start := time.Now()
+	acked := s.typedConsumer.OnExpiration(ev)
+	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+
+	if acked {
+		s.completeEventAckValue(ev.VbID, ev.Offset, inOSOSnapshot)
+	}
+}
+
+type listenerAckCtx struct {
+	ctx           models.ListenerContext
+	stream        *stream
+	offset        *models.Offset
+	vbID          uint16
+	inOSOSnapshot bool
+	acked         atomic.Bool
+}
+
+func (a *listenerAckCtx) ack() {
+	if a.acked.Swap(true) {
+		return
+	}
+	if !a.inOSOSnapshot {
+		a.stream.setOffset(a.vbID, a.offset, true)
+	}
+	if a.stream.pendingAcks != nil {
+		if defOff, defDirty, ok := a.stream.pendingAcks.completeUnacked(a.vbID); ok {
+			a.stream.setOffset(a.vbID, defOff, defDirty)
+		}
+	}
 }
 
 func (s *stream) waitAndForward(
@@ -466,11 +874,10 @@ func (s *stream) waitAndForward(
 	}
 
 	s.stateMu.RLock()
+	commitFn := s.checkpointSaveFn
 	cp := s.checkpoint
 	s.stateMu.RUnlock()
-
-	var commitFn func()
-	if cp != nil {
+	if commitFn == nil && cp != nil {
 		commitFn = cp.Save
 	}
 
@@ -478,28 +885,22 @@ func (s *stream) waitAndForward(
 		s.pendingAcks.addUnacked(vbID)
 	}
 
-	var ackOnce sync.Once
-	ctx := &models.ListenerContext{
-		Commit: commitFn,
-		Event:  payload,
-		Ack: func() {
-			ackOnce.Do(func() {
-				if !inOSOSnapshot {
-					s.setOffset(vbID, offset, true)
-				}
-				if s.pendingAcks != nil {
-					if defOff, defDirty, ok := s.pendingAcks.completeUnacked(vbID); ok {
-						s.setOffset(vbID, defOff, defDirty)
-					}
-				}
-			})
+	holder := &listenerAckCtx{
+		ctx: models.ListenerContext{
+			Commit:                  commitFn,
+			Event:                   payload,
+			ListenerTracerComponent: s.tracerComponent.NewListenerTracerComponent(spanCtx),
 		},
-		ListenerTracerComponent: s.tracerComponent.NewListenerTracerComponent(spanCtx),
+		stream:        s,
+		offset:        offset,
+		vbID:          vbID,
+		inOSOSnapshot: inOSOSnapshot,
 	}
+	holder.ctx.Ack = holder.ack
 
 	start := time.Now()
 
-	s.consumer.ConsumeEvent(ctx)
+	s.consumer.ConsumeEvent(&holder.ctx)
 
 	s.processLatencyMs.Store(time.Since(start).Milliseconds())
 }
@@ -511,19 +912,19 @@ func (s *stream) listen(args models.ListenerArgs) {
 		if v.DcpMutation != nil {
 			key = v.Key
 		}
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
+		s.waitAndForward(args.Event, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpDeletion:
 		var key []byte
 		if v.DcpDeletion != nil {
 			key = v.Key
 		}
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
+		s.waitAndForward(args.Event, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpExpiration:
 		var key []byte
 		if v.DcpExpiration != nil {
 			key = v.Key
 		}
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
+		s.waitAndForward(args.Event, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpSeqNoAdvanced:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 	case models.InternalDcpOSOSnapshot:
@@ -1089,6 +1490,39 @@ func (s *stream) buildObservers(
 		}
 	}
 
+	var typedHandlers couchbase.TypedEventHandlers
+	hasTyped := s.typedConsumer != nil
+	if hasTyped {
+		if eventDisp != nil {
+			eventDisp.setTypedHandlers(s.handleTypedMutation, s.handleTypedDeletion, s.handleTypedExpiration)
+			typedHandlers = couchbase.TypedEventHandlers{
+				OnMutation: func(ev *models.MutationEvent, inOSO bool, snappyBuf *[]byte) {
+					eventDisp.enqueueTypedMutation(ev, inOSO, snappyBuf)
+				},
+				OnDeletion: func(ev *models.DeletionEvent, inOSO bool, snappyBuf *[]byte) {
+					eventDisp.enqueueTypedDeletion(ev, inOSO, snappyBuf)
+				},
+				OnExpiration: func(ev *models.ExpirationEvent, inOSO bool) {
+					eventDisp.enqueueTypedExpiration(ev, inOSO)
+				},
+				PoolSnappy: true,
+			}
+		} else {
+			typedHandlers = couchbase.TypedEventHandlers{
+				OnMutation: func(ev *models.MutationEvent, inOSO bool, _ *[]byte) {
+					s.handleTypedMutation(ev, inOSO)
+				},
+				OnDeletion: func(ev *models.DeletionEvent, inOSO bool, _ *[]byte) {
+					s.handleTypedDeletion(ev, inOSO)
+				},
+				OnExpiration: func(ev *models.ExpirationEvent, inOSO bool) {
+					s.handleTypedExpiration(ev, inOSO)
+				},
+				PoolSnappy: false,
+			}
+		}
+	}
+
 	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
 	offsets.Range(func(vbID uint16, off *models.Offset) bool {
 		obs := couchbase.NewObserver(&observerCfg,
@@ -1096,6 +1530,11 @@ func (s *stream) buildObservers(
 			endFn,
 			s.collectionIDs, s.tracerComponent,
 		)
+		if hasTyped {
+			if typedSetter, ok := obs.(couchbase.TypedEventHandlersSetter); ok {
+				typedSetter.SetTypedEventHandlers(typedHandlers)
+			}
+		}
 		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
 			setter.SetCollectionRegistry(s.collectionRegistry)
 		}
@@ -1175,12 +1614,23 @@ func (s *stream) openLocked() {
 
 	dispatcher := newSystemEventDispatcher()
 
+	var offsetTable []vbOffsetSlot
+	if s.typedConsumer != nil {
+		offsetTable = initOffsetTable(vBuckets, offsets, dirtyOffsets)
+	}
+
 	s.stateMu.Lock()
 	s.vbIDRange = vbIDRange
 	s.checkpoint = cp
+	if cp != nil {
+		s.checkpointSaveFn = cp.Save
+	} else {
+		s.checkpointSaveFn = nil
+	}
 	s.offsets = offsets
+	s.offsetTable = offsetTable
 	s.dirtyOffsets = dirtyOffsets
-	s.anyDirtyOffset = anyDirtyOffset
+	s.anyDirtyOffset.Store(anyDirtyOffset)
 	s.observers = observers
 	s.systemEventDispatcher = dispatcher
 	s.eventDispatcher = eventDisp
@@ -1188,6 +1638,9 @@ func (s *stream) openLocked() {
 
 	if !rollbackDisabled && len(vbIDs) > 0 {
 		rm := couchbase.NewRollbackMitigation(s.client, s.config, vbIDs, s.dispatchPersistSeqNo)
+		if setter, ok := rm.(couchbase.PersistSeqNoValueDispatcherSetter); ok {
+			setter.SetPersistSeqNoValueDispatcher(s.dispatchPersistSeqNoValue)
+		}
 		s.stateMu.Lock()
 		s.rollbackMitigation = rm
 		s.stateMu.Unlock()
@@ -1428,15 +1881,19 @@ func (s *stream) dispatchPersistSeqNo(persistSeqNo *models.PersistSeqNo) {
 	if persistSeqNo == nil {
 		return
 	}
+	s.dispatchPersistSeqNoValue(persistSeqNo.VbID, persistSeqNo.VbUUID, persistSeqNo.SeqNo)
+}
+
+func (s *stream) dispatchPersistSeqNoValue(vbID uint16, vbUUID gocbcore.VbUUID, seqNo gocbcore.SeqNo) {
 	s.stateMu.RLock()
 	observers := s.observers
 	s.stateMu.RUnlock()
 	if observers != nil {
-		if observer, ok := observers.Load(persistSeqNo.VbID); ok && observer != nil {
+		if observer, ok := observers.Load(vbID); ok && observer != nil {
 			if setter, ok := observer.(persistSeqNoUUIDSetter); ok {
-				setter.SetPersistSeqNoWithUUID(persistSeqNo.VbUUID, persistSeqNo.SeqNo)
+				setter.SetPersistSeqNoWithUUID(vbUUID, seqNo)
 			} else {
-				observer.SetPersistSeqNo(persistSeqNo.SeqNo)
+				observer.SetPersistSeqNo(seqNo)
 			}
 		}
 	}
@@ -1456,6 +1913,7 @@ func (s *stream) openStreamWithContext(ctx context.Context, vbID uint16) error {
 	}
 
 	s.stateMu.RLock()
+	s.syncOffsetSlotLocked(vbID)
 	offsets := s.offsets
 	observers := s.observers
 	s.stateMu.RUnlock()
@@ -1737,9 +2195,11 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 	s.snapshotCheckpointLocked(cp)
 	s.observers = nil
 	s.checkpoint = nil
+	s.checkpointSaveFn = nil
 	s.vbIDRange = nil
-	s.anyDirtyOffset = false
+	s.anyDirtyOffset.Store(false)
 	s.offsets = wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(vBuckets))
+	s.offsetTable = nil
 	s.dirtyOffsets = wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
 	s.stateMu.Unlock()
 
@@ -1761,7 +2221,8 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 
 func (s *stream) GetOffsets() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
 	s.stateMu.RLock()
-	offsets, dirtyOffsets, anyDirty := s.offsets, s.dirtyOffsets, s.anyDirtyOffset
+	s.syncOffsetTableLocked()
+	offsets, dirtyOffsets, anyDirty := s.offsets, s.dirtyOffsets, s.anyDirtyOffset.Load()
 	s.stateMu.RUnlock()
 	return offsets, dirtyOffsets, anyDirty
 }
@@ -1881,9 +2342,11 @@ func (s *stream) unmarkSavedOffsets(saved map[uint16]savedOffset) {
 	defer s.stateMu.Unlock()
 
 	if s.offsets == nil || s.dirtyOffsets == nil {
-		s.anyDirtyOffset = false
+		s.anyDirtyOffset.Store(false)
 		return
 	}
+
+	s.syncOffsetTableLocked()
 
 	for vbID, sv := range saved {
 		if current, ok := s.offsets.Load(vbID); ok && current != nil {
@@ -1891,6 +2354,16 @@ func (s *stream) unmarkSavedOffsets(saved map[uint16]savedOffset) {
 				// A newer offset or a rollback branch arrived while checkpoint save was in flight.
 				continue
 			}
+		}
+		if s.offsetTable != nil && int(vbID) < len(s.offsetTable) {
+			slot := &s.offsetTable[vbID]
+			slot.mu.Lock()
+			if slot.set && (slot.offset.VbUUID != sv.vbUUID || slot.offset.SeqNo > sv.seqNo) {
+				slot.mu.Unlock()
+				continue
+			}
+			slot.dirty = false
+			slot.mu.Unlock()
 		}
 		s.dirtyOffsets.Store(vbID, false)
 	}
@@ -1903,14 +2376,19 @@ func (s *stream) unmarkSavedOffsets(saved map[uint16]savedOffset) {
 		}
 		return true
 	})
-	s.anyDirtyOffset = stillDirty
+	s.anyDirtyOffset.Store(stillDirty)
 }
 
 func (s *stream) UnmarkDirtyOffsets() {
 	vBuckets := s.client.GetNumVBuckets()
 	dirtyOffsets := wrapper.CreateConcurrentSwissMap[uint16, bool](uint64(vBuckets))
 	s.stateMu.Lock()
-	s.anyDirtyOffset = false
+	for i := range s.offsetTable {
+		s.offsetTable[i].mu.Lock()
+		s.offsetTable[i].dirty = false
+		s.offsetTable[i].mu.Unlock()
+	}
+	s.anyDirtyOffset.Store(false)
 	s.dirtyOffsets = dirtyOffsets
 	s.stateMu.Unlock()
 }
@@ -1977,6 +2455,20 @@ func NewStream(client couchbase.Client,
 		st.streamEndNotSupportedData = &streamEndNotSupportedData{
 			queue:    make(chan struct{}, 1),
 			closeSem: make(chan struct{}, 1),
+		}
+	}
+
+	if provider, ok := consumer.(typedConsumerProvider); ok {
+		st.typedConsumer = provider.UnwrapTypedConsumer()
+	} else if typed, ok := consumer.(models.TypedConsumer); ok {
+		st.typedConsumer = typed
+	}
+	if st.typedConsumer != nil {
+		if ot, ok := st.typedConsumer.(models.OffsetTracker); ok {
+			st.offsetTracker = ot
+		}
+		if aa, ok := st.typedConsumer.(models.AcknowledgerAware); ok {
+			aa.SetAcknowledger(&streamAcknowledger{s: st})
 		}
 	}
 

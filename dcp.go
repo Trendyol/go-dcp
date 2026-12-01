@@ -592,6 +592,28 @@ func NewExtendedDcp(cfg any, consumer models.Consumer) (Dcp, error) {
 	}
 }
 
+type typedConsumerAdapter struct {
+	consumer models.TypedConsumer
+}
+
+func (a *typedConsumerAdapter) ConsumeEvent(_ *models.ListenerContext) {}
+func (a *typedConsumerAdapter) TrackOffset(_ uint16, _ *models.Offset) {}
+func (a *typedConsumerAdapter) UnwrapTypedConsumer() models.TypedConsumer {
+	return a.consumer
+}
+
+// NewTypedDcp creates a new Dcp client backed by the zero-allocation TypedConsumer fast path.
+//
+// config: path to a configuration file or a configuration struct.
+// consumer implements models.TypedConsumer (and optionally models.OffsetTracker
+// and/or models.AcknowledgerAware for deferred Ack and manual Commit).
+func NewTypedDcp(cfg any, consumer models.TypedConsumer) (Dcp, error) {
+	if consumer == nil {
+		return nil, errors.New("consumer cannot be nil")
+	}
+	return NewExtendedDcp(cfg, &typedConsumerAdapter{consumer: consumer})
+}
+
 // NewDcp creates a new Dcp client
 //
 // config: path to a configuration file or a configuration struct

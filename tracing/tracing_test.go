@@ -212,3 +212,39 @@ func TestTracerComponent_ConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestTracerComponent_IsNoopAndZeroAllocFastPath(t *testing.T) {
+	t.Cleanup(resetGlobalTracer)
+	resetGlobalTracer()
+
+	var nilTC *TracerComponent
+	if !nilTC.IsNoop() {
+		t.Fatal("expected nil TracerComponent to report IsNoop=true")
+	}
+
+	noopTC := NewTracerComponent()
+	if !noopTC.IsNoop() {
+		t.Fatal("expected default TracerComponent to report IsNoop=true")
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		oth := noopTC.StartOpTelemeteryHandler("svc", "op", RequestSpanContext{}, nil)
+		ltc := noopTC.NewListenerTracerComponent(oth.RootContext())
+		if ltc == nil {
+			t.Fatal("expected non-nil noop ListenerTracerComponent")
+		}
+		oth.Finish()
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/run for noop tracing fast path, got %.2f", allocs)
+	}
+
+	rt := &recordingTracer{}
+	if err := RegisterRequestTracer(rt); err != nil {
+		t.Fatal(err)
+	}
+	activeTC := NewTracerComponent()
+	if activeTC.IsNoop() {
+		t.Fatal("expected active TracerComponent to report IsNoop=false")
+	}
+}

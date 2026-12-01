@@ -6,8 +6,13 @@ import (
 	"time"
 )
 
+var (
+	prefixBytes    = []byte(Prefix)
+	txnPrefixBytes = []byte(TxnPrefix)
+)
+
 func HasMetadataPrefix(key []byte) bool {
-	return bytes.HasPrefix(key, []byte(Prefix)) || bytes.HasPrefix(key, []byte(TxnPrefix))
+	return bytes.HasPrefix(key, prefixBytes) || bytes.HasPrefix(key, txnPrefixBytes)
 }
 
 func IsMetadata(data interface{}) bool {

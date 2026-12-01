@@ -5,15 +5,79 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/couchbase/gocbcore/v10/memd"
 	"github.com/golang/snappy"
 )
 
+const (
+	// maxPooledSnappyBufCap bounds cached Snappy decode buffers so an occasional
+	// multi-megabyte document does not stay pinned in sync.Pool or per-observer state.
+	maxPooledSnappyBufCap = 256 * 1024
+)
+
 var (
 	errMalformedXattrHeader = errors.New("malformed xattr section header")
 	errMalformedXattrEntry  = errors.New("malformed xattr key-value entry")
+
+	snappyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, 4096)
+			return &buf
+		},
+	}
+
+	xattrKeySync     = []byte("_sync")
+	xattrKeyTxn      = []byte("_txn")
+	xattrKeyEventing = []byte("_eventing")
+	xattrKeyCbgo     = []byte("cbgo")
+	xattrKeyDocument = []byte("$document")
 )
+
+// AcquireSnappyBuffer returns a pooled scratch buffer for Snappy decompression.
+func AcquireSnappyBuffer() *[]byte {
+	buf, _ := snappyBufPool.Get().(*[]byte)
+	if buf == nil {
+		b := make([]byte, 0, 4096)
+		return &b
+	}
+	return buf
+}
+
+// ReleaseSnappyBuffer returns a Snappy scratch buffer to the pool if within the
+// maximum pooled capacity.
+func ReleaseSnappyBuffer(buf *[]byte) {
+	if buf == nil || cap(*buf) > maxPooledSnappyBufCap {
+		return
+	}
+	*buf = (*buf)[:0]
+	snappyBufPool.Put(buf)
+}
+
+func internXattrKey(b []byte) string {
+	switch len(b) {
+	case 4:
+		if bytes.Equal(b, xattrKeyTxn) {
+			return "_txn"
+		}
+		if bytes.Equal(b, xattrKeyCbgo) {
+			return "cbgo"
+		}
+	case 5:
+		if bytes.Equal(b, xattrKeySync) {
+			return "_sync"
+		}
+	case 9:
+		if bytes.Equal(b, xattrKeyEventing) {
+			return "_eventing"
+		}
+		if bytes.Equal(b, xattrKeyDocument) {
+			return "$document"
+		}
+	}
+	return string(b)
+}
 
 // decodeDcpPayload normalizes a DCP_MUTATION or DCP_DELETION payload across all
 // combinations of Snappy compression and XATTR framing:
@@ -60,7 +124,9 @@ func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, 
 		return nil, nil, outDatatype, nil
 	}
 
-	xattrs, body, err := parseXattrs(payload)
+	// When Snappy already allocated a fresh buffer, sub-slicing avoids a second copy
+	// while still never aliasing the caller's original input slice.
+	xattrs, body, err := parseXattrs(payload, !isCompressed)
 	if err != nil {
 		return value, nil, datatype, err
 	}
@@ -69,9 +135,56 @@ func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, 
 	return body, xattrs, outDatatype, nil
 }
 
-// parseXattrs decodes a decompressed Couchbase XATTR-framed payload into a map of
-// xattr key -> value bytes and the trailing document body bytes (nil when empty).
-func parseXattrs(data []byte) (map[string][]byte, []byte, error) {
+// decodeDcpPayloadZeroCopy decodes Snappy compression into dst (reusing its capacity
+// when sufficient) and splits XATTR framing in-place without allocating maps or copying
+// value/body slices. The returned body and xattrSection alias either value (when
+// uncompressed) or the returned usedBuf (when compressed).
+func decodeDcpPayloadZeroCopy(
+	value []byte,
+	datatype uint8,
+	dst []byte,
+) (body []byte, xattrSection []byte, outDatatype uint8, usedBuf []byte, usedCompression bool, err error) {
+	isCompressed := (datatype & uint8(memd.DatatypeFlagCompressed)) != 0
+	hasXattrs := (datatype & uint8(memd.DatatypeFlagXattrs)) != 0
+
+	if !isCompressed && !hasXattrs {
+		return value, nil, datatype, dst, false, nil
+	}
+
+	outDatatype = datatype
+	payload := value
+	usedBuf = dst
+
+	if isCompressed && len(payload) > 0 {
+		decoded, decErr := snappy.Decode(dst[:cap(dst)], payload)
+		if decErr != nil {
+			return value, nil, datatype, dst, false, fmt.Errorf("snappy decode dcp payload: %w", decErr)
+		}
+		payload = decoded
+		usedBuf = decoded
+		usedCompression = true
+		outDatatype &^= uint8(memd.DatatypeFlagCompressed)
+	}
+
+	if !hasXattrs {
+		return payload, nil, outDatatype, usedBuf, usedCompression, nil
+	}
+
+	if len(payload) == 0 {
+		outDatatype &^= uint8(memd.DatatypeFlagXattrs)
+		return nil, nil, outDatatype, usedBuf, usedCompression, nil
+	}
+
+	xattrSec, rawBody, splitErr := splitAndValidateXattrs(payload)
+	if splitErr != nil {
+		return value, nil, datatype, usedBuf, false, splitErr
+	}
+
+	outDatatype &^= uint8(memd.DatatypeFlagXattrs)
+	return rawBody, xattrSec, outDatatype, usedBuf, usedCompression, nil
+}
+
+func splitAndValidateXattrs(data []byte) ([]byte, []byte, error) {
 	if len(data) < 4 {
 		return nil, nil, fmt.Errorf("%w: payload length %d < 4", errMalformedXattrHeader, len(data))
 	}
@@ -82,9 +195,7 @@ func parseXattrs(data []byte) (map[string][]byte, []byte, error) {
 		return nil, nil, fmt.Errorf("%w: xattr length %d exceeds payload length %d", errMalformedXattrHeader, totalLen, len(data)-4)
 	}
 
-	xattrSection := data[4:bodyOffset]
-	var xattrs map[string][]byte
-
+	xattrSection := data[4:bodyOffset:bodyOffset]
 	for pos := 0; pos < len(xattrSection); {
 		if len(xattrSection)-pos < 4 {
 			return nil, nil, fmt.Errorf("%w: truncated pair length at offset %d", errMalformedXattrEntry, pos)
@@ -108,21 +219,77 @@ func parseXattrs(data []byte) (map[string][]byte, []byte, error) {
 		if len(valWithNul) == 0 || valWithNul[len(valWithNul)-1] != 0 {
 			return nil, nil, fmt.Errorf("%w: missing value NUL terminator for key %q", errMalformedXattrEntry, string(pair[:keyEnd]))
 		}
-
-		if xattrs == nil {
-			xattrs = make(map[string][]byte)
-		}
-
-		key := string(pair[:keyEnd])
-		rawVal := valWithNul[:len(valWithNul)-1]
-		valCopy := make([]byte, len(rawVal))
-		copy(valCopy, rawVal)
-		xattrs[key] = valCopy
 	}
 
-	rawBody := data[bodyOffset:]
+	if len(xattrSection) == 0 {
+		xattrSection = nil
+	}
+	rawBody := data[bodyOffset:len(data):len(data)]
+	if len(rawBody) == 0 {
+		return xattrSection, nil, nil
+	}
+	return xattrSection, rawBody, nil
+}
+
+// parseXattrs decodes a decompressed Couchbase XATTR-framed payload into a map of
+// xattr key -> value bytes and the trailing document body bytes (nil when empty).
+func parseXattrs(data []byte, copySlices bool) (map[string][]byte, []byte, error) {
+	if len(data) < 4 {
+		return nil, nil, fmt.Errorf("%w: payload length %d < 4", errMalformedXattrHeader, len(data))
+	}
+
+	totalLen := binary.BigEndian.Uint32(data[:4])
+	bodyOffset := uint64(4) + uint64(totalLen)
+	if bodyOffset > uint64(len(data)) {
+		return nil, nil, fmt.Errorf("%w: xattr length %d exceeds payload length %d", errMalformedXattrHeader, totalLen, len(data)-4)
+	}
+
+	xattrSection := data[4:bodyOffset:bodyOffset]
+	var xattrs map[string][]byte
+	if len(xattrSection) > 0 {
+		xattrs = make(map[string][]byte, 2)
+		for pos := 0; pos < len(xattrSection); {
+			if len(xattrSection)-pos < 4 {
+				return nil, nil, fmt.Errorf("%w: truncated pair length at offset %d", errMalformedXattrEntry, pos)
+			}
+
+			pairLen := binary.BigEndian.Uint32(xattrSection[pos : pos+4])
+			pos += 4
+			if pairLen == 0 || uint64(pairLen) > uint64(len(xattrSection)-pos) {
+				return nil, nil, fmt.Errorf("%w: invalid pair length %d at offset %d", errMalformedXattrEntry, pairLen, pos-4)
+			}
+
+			pair := xattrSection[pos : pos+int(pairLen)]
+			pos += int(pairLen)
+
+			keyEnd := bytes.IndexByte(pair, 0)
+			if keyEnd <= 0 {
+				return nil, nil, fmt.Errorf("%w: missing or empty xattr key", errMalformedXattrEntry)
+			}
+
+			valWithNul := pair[keyEnd+1:]
+			if len(valWithNul) == 0 || valWithNul[len(valWithNul)-1] != 0 {
+				return nil, nil, fmt.Errorf("%w: missing value NUL terminator for key %q", errMalformedXattrEntry, string(pair[:keyEnd]))
+			}
+
+			key := internXattrKey(pair[:keyEnd])
+			rawVal := valWithNul[: len(valWithNul)-1 : len(valWithNul)-1]
+			if copySlices {
+				valCopy := make([]byte, len(rawVal))
+				copy(valCopy, rawVal)
+				xattrs[key] = valCopy
+			} else {
+				xattrs[key] = rawVal
+			}
+		}
+	}
+
+	rawBody := data[bodyOffset:len(data):len(data)]
 	if len(rawBody) == 0 {
 		return xattrs, nil, nil
+	}
+	if !copySlices {
+		return xattrs, rawBody, nil
 	}
 
 	bodyCopy := make([]byte, len(rawBody))

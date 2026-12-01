@@ -239,3 +239,53 @@ func TestDecodeDcpPayload_MalformedEntries(t *testing.T) {
 		},
 	})
 }
+
+func TestDecodeDcpPayloadZeroCopy_AndPool(t *testing.T) {
+	pairs := []xattrPair{
+		{key: "_sync", val: []byte(`{"rev":"1-abc"}`)},
+		{key: "custom", val: []byte(`{"v":1}`)},
+	}
+	wantBody := []byte(`{"id":"doc-1","ok":true}`)
+	rawFramed := buildRawXattrPayload(pairs, wantBody)
+	compressedFramed := snappy.Encode(nil, rawFramed)
+	dtBoth := uint8(memd.DatatypeFlagXattrs | memd.DatatypeFlagCompressed | memd.DatatypeFlagJSON)
+
+	buf := AcquireSnappyBuffer()
+	body, xattrSec, outDT, usedBuf, usedComp, err := decodeDcpPayloadZeroCopy(compressedFramed, dtBoth, *buf)
+	if err != nil {
+		t.Fatalf("decodeDcpPayloadZeroCopy error: %v", err)
+	}
+	if !usedComp || outDT != uint8(memd.DatatypeFlagJSON) || !bytes.Equal(body, wantBody) || len(xattrSec) == 0 {
+		t.Fatalf("unexpected zero-copy decode result: usedComp=%v dt=%08b body=%q xattrLen=%d", usedComp, outDT, body, len(xattrSec))
+	}
+	*buf = usedBuf
+	ReleaseSnappyBuffer(buf)
+
+	// Reusing an already-sized buffer performs 0 heap allocations.
+	scratch := make([]byte, 0, 1024)
+	_, _, _, scratch, _, err = decodeDcpPayloadZeroCopy(compressedFramed, dtBoth, scratch)
+	if err != nil {
+		t.Fatalf("warmup decode error: %v", err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		b, xs, dt, ub, uc, e := decodeDcpPayloadZeroCopy(compressedFramed, dtBoth, scratch)
+		if e != nil || !uc || dt != uint8(memd.DatatypeFlagJSON) || len(b) != len(wantBody) || len(xs) == 0 {
+			t.Fatalf("unexpected decode result in alloc check")
+		}
+		scratch = ub
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/run for decodeDcpPayloadZeroCopy steady state, got %.2f", allocs)
+	}
+
+	// Oversized buffers are safely dropped instead of pinned in the pool.
+	big := make([]byte, 0, maxPooledSnappyBufCap+1)
+	ReleaseSnappyBuffer(&big)
+	ReleaseSnappyBuffer(nil)
+
+	// Malformed payload returns error and preserves input.
+	if b, xs, dt, _, _, err := decodeDcpPayloadZeroCopy([]byte{0x00, 0x01}, uint8(memd.DatatypeFlagXattrs), nil); err == nil ||
+		!bytes.Equal(b, []byte{0x00, 0x01}) || xs != nil || dt != uint8(memd.DatatypeFlagXattrs) {
+		t.Fatalf("expected malformed error, got b=%x xs=%x dt=%d err=%v", b, xs, dt, err)
+	}
+}

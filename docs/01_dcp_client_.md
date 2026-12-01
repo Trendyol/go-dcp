@@ -80,12 +80,13 @@ type Dcp interface {
 	SetMetadata(metadata metadata.Metadata)
 	SetMetricCollectors(collectors ...prometheus.Collector)
 	SetEventHandler(handler models.EventHandler)
+	SetSystemEventHandler(handler models.SystemEventHandler)
 }
 ```
 
 *   `WaitUntilReady()` returns a channel that is closed once metadata, membership, API, health checks, and initial stream opening have started.
 *   `Commit()` flushes dirty acknowledged offsets immediately (useful with `checkpoint.type: manual` or before shutdown).
-*   `SetMetadata(...)`, `SetMetricCollectors(...)`, and `SetEventHandler(...)` let you plug in custom checkpoint storage, extra Prometheus collectors, or rebalance/stream lifecycle hooks before calling `Start()`.
+*   `SetMetadata(...)`, `SetMetricCollectors(...)`, `SetEventHandler(...)`, and `SetSystemEventHandler(...)` let you plug in custom checkpoint storage, extra Prometheus collectors, rebalance/stream lifecycle hooks, or cluster-deduplicated scope/collection schema event hooks before calling `Start()`.
 *   `Start()` blocks until interrupted by `SIGINT`/`SIGTERM`, explicitly stopped via `Close()`, or automatically completed when `dcp.mode: finite` finishes draining all assigned vBuckets.
 *   `Close()` is idempotent and cleanly shuts down streams, commits pending offsets, stops rollback mitigation/healthcheck/membership/API, and closes Couchbase connections.
 

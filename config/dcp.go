@@ -16,6 +16,8 @@ import (
 const (
 	DefaultScopeName                                = "_default"
 	DefaultCollectionName                           = "_default"
+	WildcardScopeName                               = "*"
+	WildcardCollectionName                          = "*"
 	FileMetadataFileNameConfig                      = "fileName"
 	MetadataTypeCouchbase                           = "couchbase"
 	MetadataTypeFile                                = "file"
@@ -187,6 +189,22 @@ func (c *Dcp) IsCouchbaseMembership() bool {
 		c.Dcp.Group.Membership.Type == MembershipTypeLilCouchbase
 }
 
+func (c *Dcp) IsAllScopes() bool {
+	return c.ScopeName == WildcardScopeName
+}
+
+func (c *Dcp) IsAllCollections() bool {
+	if c.IsAllScopes() {
+		return true
+	}
+	for _, name := range c.CollectionNames {
+		if name == WildcardCollectionName {
+			return true
+		}
+	}
+	return false
+}
+
 const MaxTotalMembers = 4096
 
 func (c *Dcp) Validate() error {
@@ -206,6 +224,13 @@ func (c *Dcp) Validate() error {
 	}
 	if c.LeaderElection.RPC.Port < 0 || c.LeaderElection.RPC.Port > 65535 {
 		return fmt.Errorf("leaderElection.rpc.port must be between 0 and 65535, got %d", c.LeaderElection.RPC.Port)
+	}
+	if c.IsAllScopes() && len(c.CollectionNames) > 0 {
+		for _, name := range c.CollectionNames {
+			if name != WildcardCollectionName {
+				return fmt.Errorf("collectionNames cannot specify explicit collection %q when scopeName is %q", name, WildcardScopeName)
+			}
+		}
 	}
 	return nil
 }
@@ -556,7 +581,11 @@ func (c *Dcp) applyDefaultConnectionTimeout() {
 
 func (c *Dcp) applyDefaultCollections() {
 	if len(c.CollectionNames) == 0 {
-		c.CollectionNames = []string{DefaultCollectionName}
+		if c.IsAllScopes() {
+			c.CollectionNames = []string{WildcardCollectionName}
+		} else {
+			c.CollectionNames = []string{DefaultCollectionName}
+		}
 	}
 }
 

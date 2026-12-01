@@ -3,6 +3,7 @@ package couchbase
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -49,11 +51,38 @@ type Client interface {
 	GetAgentQueues() []*models.AgentQueue
 }
 
+type ManifestClient interface {
+	GetCollectionManifest() (*gocbcore.Manifest, error)
+}
+
+type FilteredStreamClient interface {
+	OpenStreamWithFilter(vbID uint16, filter StreamFilter, offset *models.Offset, observer Observer) error
+}
+
+type CollectionRegistryAware interface {
+	SetCollectionRegistry(registry *CollectionRegistry)
+}
+
 type client struct {
-	agent     *gocbcore.Agent
-	metaAgent *gocbcore.Agent
-	dcpAgent  *gocbcore.DCPAgent
-	config    *config.Dcp
+	agent              *gocbcore.Agent
+	metaAgent          *gocbcore.Agent
+	dcpAgent           *gocbcore.DCPAgent
+	config             *config.Dcp
+	collectionRegistry *CollectionRegistry
+	registryMu         sync.RWMutex
+}
+
+func (s *client) SetCollectionRegistry(registry *CollectionRegistry) {
+	s.registryMu.Lock()
+	s.collectionRegistry = registry
+	s.registryMu.Unlock()
+}
+
+func (s *client) getCollectionRegistry() *CollectionRegistry {
+	s.registryMu.RLock()
+	reg := s.collectionRegistry
+	s.registryMu.RUnlock()
+	return reg
 }
 
 func getServiceEndpoint(result *gocbcore.PingResult, serviceType gocbcore.ServiceType) string {
@@ -614,14 +643,31 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 	hasCollectionSupport := awareCollection && s.dcpAgent != nil && s.dcpAgent.HasCollectionsSupport()
 	var collectionIDs []uint32
 
-	if hasCollectionSupport && len(s.config.CollectionNames) > 0 {
-		cIds, cidErr := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
-		if cidErr != nil {
-			return nil, cidErr
-		}
-		collectionIDs = make([]uint32, 0, len(cIds))
-		for collectionID := range cIds {
-			collectionIDs = append(collectionIDs, collectionID)
+	if hasCollectionSupport {
+		if reg := s.getCollectionRegistry(); reg != nil {
+			filter := reg.ActiveFilter()
+			switch filter.Mode {
+			case StreamFilterModeCollections:
+				collectionIDs = filter.CollectionIDs
+			case StreamFilterModeScope:
+				// Scope-wide streams cover all active collections in the target scope;
+				// fall back to bucket-wide seqNos if the scope currently has no collections.
+				for id := range reg.ActiveCollectionIDsMap() {
+					collectionIDs = append(collectionIDs, id)
+				}
+			case StreamFilterModeBucket:
+				// Bucket-wide streams measure bucket-level seqNos directly.
+				hasCollectionSupport = false
+			}
+		} else if !s.config.IsAllScopes() && !s.config.IsAllCollections() && len(s.config.CollectionNames) > 0 {
+			cIds, cidErr := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
+			if cidErr != nil {
+				return nil, cidErr
+			}
+			collectionIDs = make([]uint32, 0, len(cIds))
+			for collectionID := range cIds {
+				collectionIDs = append(collectionIDs, collectionID)
+			}
 		}
 	}
 
@@ -816,18 +862,36 @@ func (s *client) openStreamAttempt(
 }
 
 func (s *client) buildOpenStreamOptions(collectionIDs map[uint32]string) gocbcore.OpenStreamOptions {
+	if s.dcpAgent == nil || !s.dcpAgent.HasCollectionsSupport() {
+		return gocbcore.OpenStreamOptions{}
+	}
+
+	ids := make([]uint32, 0, len(collectionIDs))
+	for id := range collectionIDs {
+		ids = append(ids, id)
+	}
+	return s.buildOpenStreamOptionsFromFilter(StreamFilter{
+		Mode:          StreamFilterModeCollections,
+		CollectionIDs: ids,
+	})
+}
+
+func (s *client) buildOpenStreamOptionsFromFilter(filter StreamFilter) gocbcore.OpenStreamOptions {
 	openStreamOptions := gocbcore.OpenStreamOptions{}
-	if !s.dcpAgent.HasCollectionsSupport() {
+	if s.dcpAgent == nil || !s.dcpAgent.HasCollectionsSupport() {
 		return openStreamOptions
 	}
 
 	openStreamOptions.ManifestOptions = &gocbcore.OpenStreamManifestOptions{ManifestUID: 0}
-	if len(collectionIDs) > 0 {
-		ids := make([]uint32, 0, len(collectionIDs))
-		for id := range collectionIDs {
-			ids = append(ids, id)
+	switch filter.Mode {
+	case StreamFilterModeBucket:
+		// Nil FilterOptions streams every scope and collection in the bucket.
+	case StreamFilterModeScope:
+		openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{ScopeID: filter.ScopeID}
+	case StreamFilterModeCollections:
+		if len(filter.CollectionIDs) > 0 {
+			openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{CollectionIDs: filter.CollectionIDs}
 		}
-		openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{CollectionIDs: ids}
 	}
 	return openStreamOptions
 }
@@ -874,9 +938,9 @@ func (s *client) openStreamWithRollback(vbID uint16,
 	return fmt.Errorf("exceeded max rollback attempts (%d) for vbID %d", maxRollbackAttempts, vbID)
 }
 
-func (s *client) OpenStream(
+func (s *client) openStreamWithOptions(
 	vbID uint16,
-	collectionIDs map[uint32]string,
+	openStreamOptions gocbcore.OpenStreamOptions,
 	offset *models.Offset,
 	observer Observer,
 ) error {
@@ -886,8 +950,6 @@ func (s *client) OpenStream(
 	if observer == nil {
 		return fmt.Errorf("nil observer for vbID %d", vbID)
 	}
-
-	openStreamOptions := s.buildOpenStreamOptions(collectionIDs)
 
 	var startSeqNo, endSeqNo uint64
 	if offset.SnapshotMarker != nil {
@@ -914,6 +976,30 @@ func (s *client) OpenStream(
 		}
 	}
 	return err
+}
+
+func (s *client) OpenStream(
+	vbID uint16,
+	collectionIDs map[uint32]string,
+	offset *models.Offset,
+	observer Observer,
+) error {
+	if s.dcpAgent == nil {
+		return errNilAgent
+	}
+	return s.openStreamWithOptions(vbID, s.buildOpenStreamOptions(collectionIDs), offset, observer)
+}
+
+func (s *client) OpenStreamWithFilter(
+	vbID uint16,
+	filter StreamFilter,
+	offset *models.Offset,
+	observer Observer,
+) error {
+	if s.dcpAgent == nil {
+		return errNilAgent
+	}
+	return s.openStreamWithOptions(vbID, s.buildOpenStreamOptionsFromFilter(filter), offset, observer)
 }
 
 func (s *client) CloseStream(vbID uint16) error {
@@ -980,6 +1066,56 @@ func (s *client) getCollectionID(ctx context.Context, scopeName string, collecti
 
 	outcome := <-outcomeCh
 	return outcome.id, outcome.err
+}
+
+func (s *client) GetCollectionManifest() (*gocbcore.Manifest, error) {
+	if s.dcpAgent == nil || !s.dcpAgent.HasCollectionsSupport() {
+		return nil, nil
+	}
+	if s.agent == nil {
+		return nil, errNilAgent
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	type manifestOutcome struct {
+		manifest *gocbcore.Manifest
+		err      error
+	}
+
+	opm := NewAsyncOp(ctx)
+	outcomeCh := make(chan manifestOutcome, 1)
+
+	op, err := s.agent.GetCollectionManifest(
+		gocbcore.GetCollectionManifestOptions{
+			Deadline:      resolveDocOpDeadline(ctx),
+			RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
+		},
+		func(result *gocbcore.GetCollectionManifestResult, cbErr error) {
+			if cbErr != nil {
+				outcomeCh <- manifestOutcome{err: cbErr}
+				opm.Resolve()
+				return
+			}
+			var manifest gocbcore.Manifest
+			if result != nil {
+				if uErr := json.Unmarshal(result.Manifest, &manifest); uErr != nil {
+					outcomeCh <- manifestOutcome{err: uErr}
+					opm.Resolve()
+					return
+				}
+			}
+			outcomeCh <- manifestOutcome{manifest: &manifest}
+			opm.Resolve()
+		},
+	)
+	if waitErr := opm.Wait(op, err); waitErr != nil {
+		return nil, waitErr
+	}
+
+	outcome := <-outcomeCh
+	return outcome.manifest, outcome.err
 }
 
 func (s *client) GetCollectionIDs(scopeName string, collectionNames []string) (map[uint32]string, error) {

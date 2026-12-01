@@ -48,6 +48,14 @@ type metricCollector struct {
 
 	offsetWrite        *prometheus.Desc
 	offsetWriteLatency *prometheus.Desc
+
+	collectionEvent       *prometheus.Desc
+	collectionManifestUID *prometheus.Desc
+	activeCollectionCount *prometheus.Desc
+}
+
+type collectionMetricProvider interface {
+	GetCollectionMetric() *couchbase.CollectionRegistryMetric
 }
 
 func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -74,6 +82,9 @@ func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- s.vBucketRangeEnd
 	ch <- s.offsetWrite
 	ch <- s.offsetWriteLatency
+	ch <- s.collectionEvent
+	ch <- s.collectionManifestUID
+	ch <- s.activeCollectionCount
 }
 
 func emitConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, valueType prometheus.ValueType, val float64, labels ...string) {
@@ -213,6 +224,18 @@ func (s *metricCollector) Collect(ch chan<- prometheus.Metric) {
 		if checkpointMetric := s.stream.GetCheckpointMetric(); checkpointMetric != nil {
 			emitConstMetric(ch, s.offsetWrite, prometheus.GaugeValue, float64(checkpointMetric.OffsetWrite))
 			emitConstMetric(ch, s.offsetWriteLatency, prometheus.GaugeValue, float64(checkpointMetric.OffsetWriteLatency))
+		}
+		if provider, ok := s.stream.(collectionMetricProvider); ok {
+			if colMetric := provider.GetCollectionMetric(); colMetric != nil {
+				emitConstMetric(ch, s.collectionManifestUID, prometheus.GaugeValue, float64(colMetric.ManifestUID))
+				emitConstMetric(ch, s.activeCollectionCount, prometheus.GaugeValue, float64(colMetric.ActiveCollections))
+				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionCreated), "collection_created")
+				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionDeleted), "collection_deleted")
+				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionFlushed), "collection_flushed")
+				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionModified), "collection_modified")
+				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.ScopeCreated), "scope_created")
+				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.ScopeDeleted), "scope_deleted")
+			}
 		}
 	}
 }
@@ -359,6 +382,24 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 		offsetWriteLatency: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "offset_write_latency_ms", "current"),
 			"Latest checkpoint offset write latency ms",
+			[]string{},
+			nil,
+		),
+		collectionEvent: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "collection_event", "total"),
+			"Cluster-deduplicated Couchbase scope and collection lifecycle events",
+			[]string{"type"},
+			nil,
+		),
+		collectionManifestUID: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "collection_manifest_uid", "current"),
+			"Latest observed Couchbase collection manifest UID",
+			[]string{},
+			nil,
+		),
+		activeCollectionCount: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "active_collection_count", "current"),
+			"Number of active subscribed collections",
 			[]string{},
 			nil,
 		),

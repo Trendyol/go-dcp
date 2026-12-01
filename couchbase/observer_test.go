@@ -114,29 +114,33 @@ func TestObserver_SkipUntilAndCatchup(t *testing.T) {
 		t.Fatalf("expected old events to be skipped, got %d", count)
 	}
 
-	// Catchup skips events up to and including catchupSeqNo.
+	// Catchup suppresses data events <= catchupSeqNo, while schema/control events
+	// still forward so the live collection registry and offsets stay consistent.
 	obs.SetCatchup(10)
 	obs.Mutation(gocbcore.DcpMutation{SeqNo: 8, Cas: newCas})
 	obs.Deletion(gocbcore.DcpDeletion{SeqNo: 9, Cas: newCas})
 	obs.Expiration(gocbcore.DcpExpiration{SeqNo: 10, Cas: newCas}) // completes catchup, seqNo == catchupSeqNo -> skipped
 	obs.CreateCollection(gocbcore.DcpCollectionCreation{SeqNo: 5})
-	if count != 1 { // CreateCollection ran after catchup finished
+	if count != 1 {
 		t.Fatalf("unexpected count after catchup: %d", count)
 	}
 
+	obs.SetCatchup(12)
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 11, Cas: newCas}) // suppressed by catchup
+	obs.Deletion(gocbcore.DcpDeletion{SeqNo: 12, Cas: newCas}) // completes catchup, suppressed
 	obs.SetCatchup(12)
 	obs.DeleteCollection(gocbcore.DcpCollectionDeletion{SeqNo: 11})
 	obs.FlushCollection(gocbcore.DcpCollectionFlush{SeqNo: 11})
 	obs.CreateScope(gocbcore.DcpScopeCreation{SeqNo: 11})
 	obs.DeleteScope(gocbcore.DcpScopeDeletion{SeqNo: 11})
 	obs.ModifyCollection(gocbcore.DcpCollectionModification{SeqNo: 11})
-	if count != 1 {
-		t.Fatalf("expected catchup to suppress events <= 12, got count=%d", count)
+	if count != 6 {
+		t.Fatalf("expected 5 control/schema events forwarded during catchup, got count=%d", count)
 	}
 
-	// seqNo > catchupSeqNo completes catchup and forwards the event.
+	// seqNo > catchupSeqNo completes catchup and forwards the data event.
 	obs.Mutation(gocbcore.DcpMutation{SeqNo: 13, Cas: newCas})
-	if count != 2 {
+	if count != 7 {
 		t.Fatalf("expected event > catchupSeqNo to be forwarded, got count=%d", count)
 	}
 }

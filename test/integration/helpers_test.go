@@ -283,11 +283,52 @@ func (e *clusterEnv) createScope(t *testing.T, bucket, scope string) {
 	e.mustREST(t, http.MethodPost, scopePath, url.Values{"name": {scope}})
 }
 
+func (e *clusterEnv) deleteScope(t *testing.T, bucket, scope string) {
+	t.Helper()
+	scopePath := fmt.Sprintf("/pools/default/buckets/%s/scopes/%s", url.PathEscape(bucket), url.PathEscape(scope))
+	e.mustREST(t, http.MethodDelete, scopePath, nil)
+}
+
 func (e *clusterEnv) createCollection(t *testing.T, bucket, scope, collection string) {
 	t.Helper()
+	e.createCollectionWithTTL(t, bucket, scope, collection, 0)
+}
+
+func (e *clusterEnv) createCollectionWithTTL(t *testing.T, bucket, scope, collection string, maxTTL int) {
+	t.Helper()
 	colPath := fmt.Sprintf("/pools/default/buckets/%s/scopes/%s/collections", url.PathEscape(bucket), url.PathEscape(scope))
-	e.mustREST(t, http.MethodPost, colPath, url.Values{"name": {collection}})
+	form := url.Values{"name": {collection}}
+	if maxTTL > 0 {
+		form.Set("maxTTL", fmt.Sprintf("%d", maxTTL))
+	}
+	e.mustREST(t, http.MethodPost, colPath, form)
 	time.Sleep(time.Second)
+}
+
+func (e *clusterEnv) modifyCollectionTTL(t *testing.T, bucket, scope, collection string, maxTTL int) bool {
+	t.Helper()
+	colPath := fmt.Sprintf(
+		"/pools/default/buckets/%s/scopes/%s/collections/%s",
+		url.PathEscape(bucket), url.PathEscape(scope), url.PathEscape(collection),
+	)
+	form := url.Values{"maxTTL": {fmt.Sprintf("%d", maxTTL)}}
+	resp, err := e.doREST(http.MethodPatch, colPath, "application/x-www-form-urlencoded", form.Encode())
+	if err != nil {
+		t.Fatalf("PATCH %s failed: %v", colPath, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	// PATCH collection maxTTL is supported in Couchbase Server 7.6+.
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func (e *clusterEnv) deleteCollection(t *testing.T, bucket, scope, collection string) {
+	t.Helper()
+	colPath := fmt.Sprintf(
+		"/pools/default/buckets/%s/scopes/%s/collections/%s",
+		url.PathEscape(bucket), url.PathEscape(scope), url.PathEscape(collection),
+	)
+	e.mustREST(t, http.MethodDelete, colPath, nil)
 }
 
 func (e *clusterEnv) waitRebalanceIdle(t *testing.T, timeout time.Duration) {

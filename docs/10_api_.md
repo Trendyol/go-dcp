@@ -66,6 +66,7 @@ The `metric/collector.go` collector exposes per-vBucket and instance-level metri
 *   **Latency & stream state:** `cbgo_process_latency_ms_current`, `cbgo_dcp_latency_ms_current`, `cbgo_rebalance_current`, `cbgo_active_stream_current`
 *   **Membership & vBucket assignment:** `cbgo_total_members_current`, `cbgo_member_number_current`, `cbgo_membership_type_current` (`type` label), `cbgo_vbucket_count_current`, `cbgo_vbucket_range_start_current`, `cbgo_vbucket_range_end_current`
 *   **Checkpointing:** `cbgo_offset_write_current`, `cbgo_offset_write_latency_ms_current`
+*   **Collections & scopes:** `cbgo_collection_event_total` (`type` label), `cbgo_collection_manifest_uid_current`, `cbgo_active_collection_count_current`
 
 See the complete metric reference in the [README](../README.md#exposed-metrics) and a ready-to-run Prometheus + Grafana stack in [`example/grafana`](../example/grafana).
 

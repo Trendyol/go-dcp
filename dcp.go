@@ -48,6 +48,7 @@ type Dcp interface {
 	SetMetadata(metadata metadata.Metadata)
 	SetMetricCollectors(collectors ...prometheus.Collector)
 	SetEventHandler(handler models.EventHandler)
+	SetSystemEventHandler(handler models.SystemEventHandler)
 }
 
 type permanentStreamStopper interface {
@@ -58,34 +59,39 @@ type pendingMembershipChecker interface {
 	HasPendingMembershipChange() bool
 }
 
+type systemEventHandlerSetter interface {
+	SetSystemEventHandler(handler models.SystemEventHandler)
+}
+
 type dcp struct {
-	bus              EventBus.Bus
-	stream           stream.Stream
-	api              api.API
-	leaderElection   stream.LeaderElection
-	vBucketDiscovery stream.VBucketDiscovery
-	serviceDiscovery servicediscovery.ServiceDiscovery
-	metadata         metadata.Metadata
-	eventHandler     models.EventHandler
-	client           couchbase.Client
-	apiDoneCh        chan struct{}
-	config           *config.Dcp
-	version          *couchbase.Version
-	bucketInfo       *couchbase.BucketInfo
-	healthCheck      couchbase.HealthCheck
-	consumer         models.Consumer
-	readyCh          chan struct{}
-	cancelCh         chan os.Signal
-	stopCh           chan struct{}
-	closedCh         chan struct{}
-	metricCollectors []prometheus.Collector
-	mu               sync.RWMutex
-	readyOnce        sync.Once
-	closeOnce        sync.Once
-	cleanupOnce      sync.Once
-	started          bool
-	closing          bool
-	closeWithCancel  bool
+	bus                EventBus.Bus
+	stream             stream.Stream
+	api                api.API
+	leaderElection     stream.LeaderElection
+	vBucketDiscovery   stream.VBucketDiscovery
+	serviceDiscovery   servicediscovery.ServiceDiscovery
+	metadata           metadata.Metadata
+	eventHandler       models.EventHandler
+	systemEventHandler models.SystemEventHandler
+	client             couchbase.Client
+	apiDoneCh          chan struct{}
+	config             *config.Dcp
+	version            *couchbase.Version
+	bucketInfo         *couchbase.BucketInfo
+	healthCheck        couchbase.HealthCheck
+	consumer           models.Consumer
+	readyCh            chan struct{}
+	cancelCh           chan os.Signal
+	stopCh             chan struct{}
+	closedCh           chan struct{}
+	metricCollectors   []prometheus.Collector
+	mu                 sync.RWMutex
+	readyOnce          sync.Once
+	closeOnce          sync.Once
+	cleanupOnce        sync.Once
+	started            bool
+	closing            bool
+	closeWithCancel    bool
 }
 
 func (s *dcp) SetMetadata(metadata metadata.Metadata) {
@@ -100,6 +106,13 @@ func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
 	s.eventHandler = eventHandler
 }
 
+func (s *dcp) SetSystemEventHandler(handler models.SystemEventHandler) {
+	if handler == nil {
+		handler = models.DefaultSystemEventHandler
+	}
+	s.systemEventHandler = handler
+}
+
 func (s *dcp) membershipChangedListener(_ *membership.Model) {
 	s.mu.RLock()
 	st := s.stream
@@ -108,6 +121,41 @@ func (s *dcp) membershipChangedListener(_ *membership.Model) {
 	if st != nil && !closing {
 		st.Rebalance()
 	}
+}
+
+func (s *dcp) initCollectionRegistry() (*couchbase.CollectionRegistry, map[uint32]string) {
+	if mc, ok := s.client.(couchbase.ManifestClient); ok {
+		manifest, err := mc.GetCollectionManifest()
+		if err != nil {
+			logger.Log.Error("error while getting collection manifest", "error", err)
+			panic(err)
+		}
+		if manifest != nil {
+			reg, err := couchbase.NewCollectionRegistry(s.config, manifest, nil)
+			if err != nil {
+				logger.Log.Error("error while initializing collection registry", "error", err)
+				panic(err)
+			}
+			return reg, reg.ActiveCollectionIDsMap()
+		}
+	}
+
+	var collectionIDs map[uint32]string
+	if !s.config.IsAllScopes() && !s.config.IsAllCollections() {
+		var err error
+		collectionIDs, err = s.client.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
+		if err != nil {
+			logger.Log.Error("error while getting collection ids", "error", err)
+			panic(err)
+		}
+	}
+
+	reg, err := couchbase.NewCollectionRegistry(s.config, nil, collectionIDs)
+	if err != nil {
+		logger.Log.Error("error while initializing collection registry", "error", err)
+		panic(err)
+	}
+	return reg, collectionIDs
 }
 
 func (s *dcp) initMetadata(vBuckets int) {
@@ -175,16 +223,21 @@ func (s *dcp) Start() {
 
 	tc := tracing.NewTracerComponent()
 
-	collectionIDs, err := s.client.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
-	if err != nil {
-		logger.Log.Error("error while getting collection ids", "error", err)
-		panic(err)
+	collectionRegistry, collectionIDs := s.initCollectionRegistry()
+	if regAware, ok := s.client.(couchbase.CollectionRegistryAware); ok {
+		regAware.SetCollectionRegistry(collectionRegistry)
 	}
 
 	st := stream.NewStream(
 		s.client, s.metadata, s.config, s.version, s.bucketInfo, vbd,
 		s.consumer, collectionIDs, s.stopCh, s.eventHandler, tc,
 	)
+	if regSetter, ok := st.(couchbase.CollectionRegistryAware); ok {
+		regSetter.SetCollectionRegistry(collectionRegistry)
+	}
+	if sysSetter, ok := st.(systemEventHandlerSetter); ok {
+		sysSetter.SetSystemEventHandler(s.systemEventHandler)
+	}
 	s.mu.Lock()
 	s.stream = st
 	s.mu.Unlock()
@@ -240,8 +293,7 @@ func (s *dcp) Start() {
 		return
 	}
 
-	err = s.bus.SubscribeAsync(helpers.MembershipChangedBusEventName, s.membershipChangedListener, true)
-	if err != nil {
+	if err := s.bus.SubscribeAsync(helpers.MembershipChangedBusEventName, s.membershipChangedListener, true); err != nil {
 		logger.Log.Error("error while subscribe to membership changed event", "error", err)
 		panic(err)
 	}
@@ -451,18 +503,19 @@ func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
 
 	succeeded = true
 	return &dcp{
-		client:           client,
-		consumer:         consumer,
-		config:           cfg,
-		version:          version,
-		bucketInfo:       bucketInfo,
-		cancelCh:         make(chan os.Signal, 1),
-		stopCh:           make(chan struct{}, 1),
-		readyCh:          make(chan struct{}),
-		closedCh:         make(chan struct{}),
-		metricCollectors: []prometheus.Collector{},
-		eventHandler:     models.DefaultEventHandler,
-		bus:              EventBus.New(),
+		client:             client,
+		consumer:           consumer,
+		config:             cfg,
+		version:            version,
+		bucketInfo:         bucketInfo,
+		cancelCh:           make(chan os.Signal, 1),
+		stopCh:             make(chan struct{}, 1),
+		readyCh:            make(chan struct{}),
+		closedCh:           make(chan struct{}),
+		metricCollectors:   []prometheus.Collector{},
+		eventHandler:       models.DefaultEventHandler,
+		systemEventHandler: models.DefaultSystemEventHandler,
+		bus:                EventBus.New(),
 	}, nil
 }
 

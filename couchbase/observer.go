@@ -59,31 +59,36 @@ func (om *ObserverMetric) AddExpiration() {
 }
 
 type observer struct {
-	config            *dcp.Dcp
-	currentSnapshot   *models.SnapshotMarker
-	collectionIDs     map[uint32]string
-	retiredVbUUIDs    map[gocbcore.VbUUID]struct{}
-	tracer            *tracing.TracerComponent
-	listener          func(args models.ListenerArgs)
-	endListener       func(context models.DcpStreamEndContext)
-	closeCh           chan struct{}
-	persistNotifyCh   chan struct{}
-	vbUUID            atomic.Uint64
-	totalMutations    atomic.Uint64
-	totalDeletions    atomic.Uint64
-	totalExpirations  atomic.Uint64
-	persistSeqNo      gocbcore.SeqNo
-	persistVbUUID     gocbcore.VbUUID
-	catchupSeqNo      uint64
-	latestSeqNo       uint64
-	persistMu         sync.RWMutex
-	catchupMu         sync.Mutex
-	closeOnce         sync.Once
-	vbID              uint16
-	isCatchupNeed     bool
-	branchInvalidated bool
-	closed            atomic.Bool
-	endClosed         atomic.Bool
+	config             *dcp.Dcp
+	currentSnapshot    *models.SnapshotMarker
+	collectionIDs      map[uint32]string
+	collectionRegistry *CollectionRegistry
+	retiredVbUUIDs     map[gocbcore.VbUUID]struct{}
+	tracer             *tracing.TracerComponent
+	listener           func(args models.ListenerArgs)
+	endListener        func(context models.DcpStreamEndContext)
+	closeCh            chan struct{}
+	persistNotifyCh    chan struct{}
+	vbUUID             atomic.Uint64
+	totalMutations     atomic.Uint64
+	totalDeletions     atomic.Uint64
+	totalExpirations   atomic.Uint64
+	persistSeqNo       gocbcore.SeqNo
+	persistVbUUID      gocbcore.VbUUID
+	catchupSeqNo       uint64
+	latestSeqNo        uint64
+	persistMu          sync.RWMutex
+	catchupMu          sync.Mutex
+	closeOnce          sync.Once
+	vbID               uint16
+	isCatchupNeed      bool
+	branchInvalidated  bool
+	closed             atomic.Bool
+	endClosed          atomic.Bool
+}
+
+func (so *observer) SetCollectionRegistry(registry *CollectionRegistry) {
+	so.collectionRegistry = registry
 }
 
 func (so *observer) notifyPersist() {
@@ -196,11 +201,36 @@ func (so *observer) isBeforeSkipWindow(eventTime time.Time) bool {
 }
 
 func (so *observer) convertToCollectionName(collectionID uint32) string {
+	if so.collectionRegistry != nil {
+		_, name := so.collectionRegistry.ResolveCollection(collectionID)
+		return name
+	}
 	if name, ok := so.collectionIDs[collectionID]; ok {
 		return name
 	}
 
 	return DefaultCollectionName
+}
+
+func (so *observer) resolveScopeAndCollection(collectionID uint32) (string, string) {
+	if so.collectionRegistry != nil {
+		return so.collectionRegistry.ResolveCollection(collectionID)
+	}
+	scopeName := dcp.DefaultScopeName
+	if so.config != nil && so.config.ScopeName != "" && !so.config.IsAllScopes() {
+		scopeName = so.config.ScopeName
+	}
+	return scopeName, so.convertToCollectionName(collectionID)
+}
+
+func (so *observer) resolveScopeName(scopeID uint32) string {
+	if so.collectionRegistry != nil {
+		return so.collectionRegistry.ResolveScope(scopeID)
+	}
+	if so.config != nil && so.config.ScopeName != "" && !so.config.IsAllScopes() {
+		return so.config.ScopeName
+	}
+	return dcp.DefaultScopeName
 }
 
 // nolint:staticcheck
@@ -291,6 +321,7 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 		body, xattrs, outDatatype := so.decodeEventPayload(event.SeqNo, event.Value, event.Datatype)
 		event.Value = body
 		event.Datatype = outDatatype
+		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
 
 		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpMutation{
@@ -302,7 +333,8 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 					LatestSeqNo:    so.latestSeqNo,
 				},
 				Xattrs:         xattrs,
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      scopeName,
+				CollectionName: colName,
 				EventTime:      eventTime,
 			},
 		}) {
@@ -325,6 +357,7 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 		body, xattrs, outDatatype := so.decodeEventPayload(event.SeqNo, event.Value, event.Datatype)
 		event.Value = body
 		event.Datatype = outDatatype
+		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
 
 		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpDeletion{
@@ -336,7 +369,8 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 					LatestSeqNo:    so.latestSeqNo,
 				},
 				Xattrs:         xattrs,
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      scopeName,
+				CollectionName: colName,
 				EventTime:      eventTime,
 			},
 		}) {
@@ -356,6 +390,8 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
+
 		if so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpExpiration{
 				DcpExpiration: &event,
@@ -365,7 +401,8 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      scopeName,
+				CollectionName: colName,
 				EventTime:      eventTime,
 			},
 		}) {
@@ -387,11 +424,15 @@ func (so *observer) End(event models.DcpStreamEnd, err error) {
 }
 
 func (so *observer) CreateCollection(event gocbcore.DcpCollectionCreation) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.canForward(event.SeqNo, true) {
 		return
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		colName := string(event.Key)
+		if colName == "" {
+			colName = so.convertToCollectionName(event.CollectionID)
+		}
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpCollectionCreation{
 				DcpCollectionCreation: &event,
@@ -401,18 +442,20 @@ func (so *observer) CreateCollection(event gocbcore.DcpCollectionCreation) {
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      so.resolveScopeName(event.ScopeID),
+				CollectionName: colName,
 			},
 		})
 	}
 }
 
 func (so *observer) DeleteCollection(event gocbcore.DcpCollectionDeletion) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.canForward(event.SeqNo, true) {
 		return
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpCollectionDeletion{
 				DcpCollectionDeletion: &event,
@@ -422,18 +465,20 @@ func (so *observer) DeleteCollection(event gocbcore.DcpCollectionDeletion) {
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      scopeName,
+				CollectionName: colName,
 			},
 		})
 	}
 }
 
 func (so *observer) FlushCollection(event gocbcore.DcpCollectionFlush) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.canForward(event.SeqNo, true) {
 		return
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpCollectionFlush{
 				DcpCollectionFlush: &event,
@@ -443,18 +488,23 @@ func (so *observer) FlushCollection(event gocbcore.DcpCollectionFlush) {
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      scopeName,
+				CollectionName: colName,
 			},
 		})
 	}
 }
 
 func (so *observer) CreateScope(event gocbcore.DcpScopeCreation) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.canForward(event.SeqNo, true) {
 		return
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		scopeName := string(event.Key)
+		if scopeName == "" {
+			scopeName = so.resolveScopeName(event.ScopeID)
+		}
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpScopeCreation{
 				DcpScopeCreation: &event,
@@ -464,13 +514,14 @@ func (so *observer) CreateScope(event gocbcore.DcpScopeCreation) {
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
+				ScopeName: scopeName,
 			},
 		})
 	}
 }
 
 func (so *observer) DeleteScope(event gocbcore.DcpScopeDeletion) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.canForward(event.SeqNo, true) {
 		return
 	}
 
@@ -484,17 +535,19 @@ func (so *observer) DeleteScope(event gocbcore.DcpScopeDeletion) {
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
+				ScopeName: so.resolveScopeName(event.ScopeID),
 			},
 		})
 	}
 }
 
 func (so *observer) ModifyCollection(event gocbcore.DcpCollectionModification) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.canForward(event.SeqNo, true) {
 		return
 	}
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
+		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpCollectionModification{
 				DcpCollectionModification: &event,
@@ -504,7 +557,8 @@ func (so *observer) ModifyCollection(event gocbcore.DcpCollectionModification) {
 					SeqNo:          event.SeqNo,
 					LatestSeqNo:    so.latestSeqNo,
 				},
-				CollectionName: so.convertToCollectionName(event.CollectionID),
+				ScopeName:      scopeName,
+				CollectionName: colName,
 			},
 		})
 	}

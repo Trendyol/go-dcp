@@ -46,6 +46,35 @@ func TestModel_IsChanged(t *testing.T) {
 	if !m.IsChanged(&Model{MemberNumber: 1, TotalMembers: 3, MemberID: "pod-a", AssignmentStrategy: config.VBucketAssignmentConsistent, MemberIDs: []string{"pod-a", "pod-b", "pod-d"}}) {
 		t.Fatal("expected IsChanged to be true when MemberIDs differ")
 	}
+
+	mWithEpoch := &Model{
+		MemberNumber:       1,
+		TotalMembers:       3,
+		MemberID:           "pod-a",
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		MemberIDs:          []string{"pod-a", "pod-b", "pod-c"},
+		Epoch:              100,
+	}
+	if mWithEpoch.IsChanged(&Model{
+		MemberNumber:       1,
+		TotalMembers:       3,
+		MemberID:           "pod-a",
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		MemberIDs:          []string{"pod-a", "pod-b", "pod-c"},
+		Epoch:              100,
+	}) {
+		t.Fatal("expected IsChanged to be false when Epoch matches")
+	}
+	if !mWithEpoch.IsChanged(&Model{
+		MemberNumber:       1,
+		TotalMembers:       3,
+		MemberID:           "pod-a",
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		MemberIDs:          []string{"pod-a", "pod-b", "pod-c"},
+		Epoch:              101,
+	}) {
+		t.Fatal("expected IsChanged to be true when non-zero Epochs differ")
+	}
 }
 
 func TestComputeTopologyEpochAndDepartedMember(t *testing.T) {

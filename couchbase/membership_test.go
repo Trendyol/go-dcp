@@ -679,3 +679,77 @@ func TestCBMembership_RollingUpgradeNegotiationAndBarrier(t *testing.T) {
 		t.Fatal("barrier must hold delay ceiling when a peer departed")
 	}
 }
+
+func TestCBMembership_NeverPrunesSelfAndForcesRebalanceAfterEviction(t *testing.T) {
+	restoreDocOps(t)
+	store := setupCBMembershipDocOps(t)
+
+	cfg := newFastMembershipConfig()
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 8)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelsCh <- m
+	})
+
+	cbm := newTestCBMembership(cfg, bus)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
+
+	// 1. partitionInstances must NEVER mark selfID as dead even with stale heartbeat timestamp.
+	now := time.Now().UnixNano()
+	staleTs := now - int64(time.Hour)
+	all := map[string]Instance{
+		string(cbm.id): {Type: _type, HeartbeatTime: staleTs, ClusterJoinTime: staleTs, AssignmentStrategy: config.VBucketAssignmentConsistent},
+		"dead-peer":    {Type: _type, HeartbeatTime: staleTs, ClusterJoinTime: staleTs, AssignmentStrategy: config.VBucketAssignmentConsistent},
+	}
+	active, deadIDs, _ := cbm.partitionInstances(all, now)
+	for _, id := range deadIDs {
+		if id == string(cbm.id) {
+			t.Fatal("partitionInstances must never mark selfID for deletion")
+		}
+	}
+	if len(deadIDs) != 1 || deadIDs[0] != "dead-peer" {
+		t.Fatalf("expected only dead-peer in deadIDs, got %v", deadIDs)
+	}
+	if len(active) != 1 || instanceIDString(active[0]) != string(cbm.id) {
+		t.Fatalf("expected self retained in active instances, got %+v", active)
+	}
+
+	// 2. Register self + peer, publish initial topology, then simulate eviction & re-registration.
+	if err := cbm.registerSelf(); err != nil {
+		t.Fatalf("initial registerSelf failed: %v", err)
+	}
+	store.mu.Lock()
+	store.allMap["peer-1"] = Instance{
+		Type:               _type,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		HeartbeatTime:      time.Now().UnixNano(),
+		ClusterJoinTime:    now - int64(time.Second),
+	}
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	cbm.monitor()
+	m1 := <-modelsCh
+
+	// Evict self from the index -> heartbeat gets PathNotFound and re-registers with newer ClusterJoinTime.
+	store.mu.Lock()
+	delete(store.allMap, string(cbm.id))
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	cbm.heartbeat()
+	if cbm.GetMetric().SelfReregister != 1 {
+		t.Fatalf("expected SelfReregister=1, got %d", cbm.GetMetric().SelfReregister)
+	}
+
+	// Next monitor pass sees identical member IDs [self, peer-1] but newer ClusterJoinTime & forced rebalance!
+	cbm.monitor()
+	select {
+	case m2 := <-modelsCh:
+		if m2.Epoch == m1.Epoch {
+			t.Fatalf("expected distinct non-ABA epoch after self re-registration, got identical epoch %d", m2.Epoch)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected rebalance MembershipChanged event after self-eviction re-registration")
+	}
+}

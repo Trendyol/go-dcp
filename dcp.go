@@ -314,7 +314,7 @@ func (s *dcp) Start() {
 		return
 	}
 
-	if err := s.bus.SubscribeAsync(helpers.MembershipChangedBusEventName, s.membershipChangedListener, true); err != nil {
+	if err := s.bus.SubscribeAsync(helpers.MembershipChangedBusEventName, s.membershipChangedListener, false); err != nil {
 		logger.Log.Error("error while subscribe to membership changed event", "error", err)
 		panic(err)
 	}
@@ -411,7 +411,6 @@ func (s *dcp) close() {
 		if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
 			logger.Log.Debug("unsubscribe skipped", "error", err)
 		}
-		s.bus.WaitAsync()
 
 		// Close streams and flush checkpoints before closing membership or leader election
 		// so peers that detect graceful deregistration resume from committed checkpoints.
@@ -438,6 +437,11 @@ func (s *dcp) close() {
 		if vbd != nil {
 			vbd.Close()
 		}
+
+		// Wait for any in-flight async EventBus callbacks only after all publishers
+		// (leaderElection, serviceDiscovery, vBucketDiscovery/membership) have stopped,
+		// preventing concurrent WaitGroup Add/Wait reuse panics.
+		s.bus.WaitAsync()
 
 		if s.client != nil {
 			s.client.DcpClose()

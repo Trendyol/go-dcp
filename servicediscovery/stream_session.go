@@ -7,9 +7,12 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc"
 )
+
+const closeNotifyTimeout = 100 * time.Millisecond
 
 var errSessionClosed = errors.New("grpc bidi session is closed")
 
@@ -72,12 +75,27 @@ func (s *bidiSession) runReadLoop() {
 }
 
 func (s *bidiSession) closeWithNotify(err error) {
-	// Best-effort close notification so a healthy peer cancels its stream immediately.
-	s.sendMu.Lock()
-	if !s.closed.Load() && !s.sendClosed {
-		_ = s.stream.SendMsg(&sessionMessage{Kind: messageKindClose})
+	// Best-effort close notification without blocking shutdown/failover on a stalled peer:
+	// skip sending if sendMu is already held by a blocked SendMsg, and bound SendMsg time
+	// so s.close(err) always runs promptly to cancel/close the underlying transport.
+	if !s.closed.Load() && s.sendMu.TryLock() {
+		if !s.closed.Load() && !s.sendClosed {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer s.sendMu.Unlock()
+				_ = s.stream.SendMsg(&sessionMessage{Kind: messageKindClose})
+			}()
+			timer := time.NewTimer(closeNotifyTimeout)
+			select {
+			case <-done:
+				timer.Stop()
+			case <-timer.C:
+			}
+		} else {
+			s.sendMu.Unlock()
+		}
 	}
-	s.sendMu.Unlock()
 	s.close(err)
 }
 
@@ -157,10 +175,32 @@ func (s *bidiSession) request(ctx context.Context, req *sessionMessage, opName s
 	s.pending[reqID] = respCh
 	s.pendingMu.Unlock()
 
-	if err := s.send(req); err != nil {
+	sendErrCh := make(chan error, 1)
+	go func() {
+		sendErrCh <- s.send(req)
+	}()
+
+	select {
+	case err := <-sendErrCh:
+		if err != nil {
+			s.removePending(reqID)
+			s.close(err)
+			return nil, err
+		}
+	case <-s.closedCh:
 		s.removePending(reqID)
-		s.close(err)
-		return nil, err
+		return nil, s.getCloseErr()
+	case <-ctx.Done():
+		s.removePending(reqID)
+		var timeoutErr error
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			timeoutErr = fmt.Errorf("%w: %s", errRPCTimeout, opName)
+		} else {
+			timeoutErr = ctx.Err()
+		}
+		// Close the session to unblock the stuck SendMsg on a stalled peer.
+		s.close(timeoutErr)
+		return nil, timeoutErr
 	}
 
 	select {

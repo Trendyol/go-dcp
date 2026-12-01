@@ -80,7 +80,8 @@ func (s *Model) IsChanged(other *Model) bool {
 		s.TotalMembers != other.TotalMembers ||
 		s.MemberID != other.MemberID ||
 		s.AssignmentStrategy != other.AssignmentStrategy ||
-		!slices.Equal(s.MemberIDs, other.MemberIDs)
+		!slices.Equal(s.MemberIDs, other.MemberIDs) ||
+		(s.Epoch != 0 && other.Epoch != 0 && s.Epoch != other.Epoch)
 	if !res {
 		logger.Log.Info("membership info not changed")
 	}

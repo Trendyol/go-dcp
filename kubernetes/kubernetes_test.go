@@ -199,16 +199,20 @@ func TestStatefulSetMembership(t *testing.T) {
 }
 
 type fakeK8sClient struct {
-	cs     *fake.Clientset
-	id     *models.Identity
-	mu     sync.Mutex
-	labels map[string]string
+	cs         *fake.Clientset
+	id         *models.Identity
+	mu         sync.Mutex
+	labels     map[string]string
+	onAddLabel func(key, value string)
 }
 
 func (f *fakeK8sClient) CoordinationV1() v1.CoordinationV1Interface { return f.cs.CoordinationV1() }
 func (f *fakeK8sClient) GetIdentity() *models.Identity              { return f.id }
 
 func (f *fakeK8sClient) AddLabel(key, value string) {
+	if f.onAddLabel != nil {
+		f.onAddLabel(key, value)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.labels[key] = value
@@ -279,9 +283,17 @@ func TestLeaderElector_RunAndMembershipLabel(t *testing.T) {
 	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
 	bus.WaitAsync()
 
-	fc.mu.Lock()
-	memberLabel := fc.labels["member"]
-	fc.mu.Unlock()
+	deadline := time.Now().Add(time.Second)
+	var memberLabel string
+	for time.Now().Before(deadline) {
+		fc.mu.Lock()
+		memberLabel = fc.labels["member"]
+		fc.mu.Unlock()
+		if memberLabel == "1_2" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if memberLabel != "1_2" {
 		t.Fatalf("member label = %q, want 1_2", memberLabel)
 	}
@@ -445,4 +457,156 @@ func TestKubernetes_LabelPatchEscapingAndEmptyLeaseRelease(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("HaMembership.GetInfo deadlocked on Close")
 	}
+}
+
+func TestLeaderElector_DelayedOnNewLeaderCannotDemoteLeader(t *testing.T) {
+	myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	otherID := &models.Identity{IP: "10.0.0.2", Name: "pod-1", ClusterJoinTime: 2}
+
+	enteredFollowerLabel := make(chan struct{})
+	releaseFollowerLabel := make(chan struct{})
+	var blockOnce sync.Once
+
+	fc := &fakeK8sClient{
+		cs:     fake.NewSimpleClientset(),
+		id:     myID,
+		labels: map[string]string{},
+		onAddLabel: func(key, value string) {
+			if key == "role" && value == "follower" {
+				blockOnce.Do(func() {
+					close(enteredFollowerLabel)
+					<-releaseFollowerLabel
+				})
+			}
+		},
+	}
+	handler := &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 2),
+		resignedLeader: make(chan struct{}, 2),
+		becameFollower: make(chan *models.Identity, 2),
+	}
+	bus := EventBus.New()
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+			},
+		},
+	}
+	le := NewLeaderElector(fc, cfg, myID, handler, bus).(*leaderElector)
+	defer le.Close()
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	callbacks := le.buildCallbacks(runCtx)
+
+	// Start OnNewLeader in a goroutine and pause it inside AddLabel("role", "follower").
+	newLeaderDone := make(chan struct{})
+	go func() {
+		defer close(newLeaderDone)
+		callbacks.OnNewLeader(otherID.String())
+	}()
+	<-enteredFollowerLabel
+
+	// While OnNewLeader is blocked on the network PATCH, this pod wins leadership!
+	leaseCtx, leaseCancel := context.WithCancel(runCtx)
+	defer leaseCancel()
+	callbacks.OnStartedLeading(leaseCtx)
+
+	select {
+	case <-handler.becameLeader:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnBecomeLeader to be invoked")
+	}
+
+	// Unblock the delayed OnNewLeader goroutine; it must NOT demote the leader.
+	close(releaseFollowerLabel)
+	<-newLeaderDone
+
+	if handler.followerCount.Load() != 0 {
+		t.Fatalf("delayed OnNewLeader demoted leader: followerCount=%d", handler.followerCount.Load())
+	}
+	fc.mu.Lock()
+	role := fc.labels["role"]
+	fc.mu.Unlock()
+	if role != "leader" {
+		t.Fatalf("expected role label to be restored to leader, got %q", role)
+	}
+
+	// Stale OnStartedLeading with an already-canceled leaseCtx must not promote.
+	canceledLease, cancelLease := context.WithCancel(runCtx)
+	cancelLease()
+	callbacks.OnStartedLeading(canceledLease)
+	select {
+	case <-handler.becameLeader:
+		t.Fatal("stale OnStartedLeading with canceled leaseCtx must not invoke OnBecomeLeader")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestLeaderElector_MembershipLabelConflatesWithoutBlockingPublish(t *testing.T) {
+	myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var patchCount atomic.Int32
+
+	fc := &fakeK8sClient{
+		cs:     fake.NewSimpleClientset(),
+		id:     myID,
+		labels: map[string]string{},
+		onAddLabel: func(key, value string) {
+			if key == "member" {
+				patchCount.Add(1)
+				firstOnce.Do(func() {
+					close(firstEntered)
+					<-releaseFirst
+				})
+			}
+		},
+	}
+	bus := EventBus.New()
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+			},
+		},
+	}
+	le := NewLeaderElector(fc, cfg, myID, &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}, bus)
+	defer le.Close()
+
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+	<-firstEntered
+
+	// Publish two rapid updates while AddLabel is blocked: Publish must return immediately.
+	start := time.Now()
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 3})
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 2, TotalMembers: 4})
+	bus.WaitAsync()
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("EventBus publish blocked on slow Kubernetes AddLabel for %s", elapsed)
+	}
+
+	close(releaseFirst)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fc.mu.Lock()
+		got := fc.labels["member"]
+		fc.mu.Unlock()
+		if got == "2_4" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	fc.mu.Lock()
+	got := fc.labels["member"]
+	fc.mu.Unlock()
+	t.Fatalf("expected conflated member label 2_4, got %q (patches=%d)", got, patchCount.Load())
 }

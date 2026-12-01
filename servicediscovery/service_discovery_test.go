@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -123,6 +124,7 @@ func TestRPCServerAndClient(t *testing.T) {
 	leaderID := &models.Identity{IP: "127.0.0.1", Name: "leader", ClusterJoinTime: 1}
 	followerID := &models.Identity{IP: "127.0.0.1", Name: "follower", ClusterJoinTime: 2}
 
+	leaderSD.BeLeader()
 	srv := NewServer(port, leaderID, leaderSD)
 	srv.Listen()
 	defer srv.Shutdown()
@@ -167,6 +169,8 @@ func TestRPCServerAndClient(t *testing.T) {
 		t.Fatal("expected follower MembershipChanged event over bidi stream")
 	}
 
+	// Step down leader before verifying server-side RebalanceRequest handling (leaders ignore RebalanceRequest).
+	leaderSD.DontBeLeader()
 	assertRPCRebalanceAndClose(t, leaderBus, c)
 	leaderSD.RemoveAll()
 }
@@ -555,6 +559,7 @@ func TestServiceDiscovery_KubernetesHARollingUpgradeAndBarrier(t *testing.T) {
 	})
 	leaderCfg := &config.Dcp{}
 	leaderCfg.ApplyDefaults()
+	leaderCfg.Dcp.Group.Membership.RebalanceDelay = 100 * time.Millisecond
 	leaderSD := NewServiceDiscovery(leaderCfg, leaderBus).(*serviceDiscovery)
 	leaderSD.SetSelfIdentity("pod-leader")
 	leaderSD.BeLeader()
@@ -643,10 +648,12 @@ func TestServiceDiscovery_KubernetesHARollingUpgradeAndBarrier(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Run monitorStep at 2 members [pod-leader, pod-f1] so next step is pure scale-up -> 3 members.
+	// Run monitorStep at 2 members [pod-leader, pod-f1] and allow its departure window
+	// (RebalanceDelay=100ms) to elapse so the next step is a pure scale-up -> 3 members.
 	leaderSD.monitorStep()
 	<-leaderModels
 	<-f1Models
+	time.Sleep(110 * time.Millisecond)
 
 	f2Bus := EventBus.New()
 	f2Models := make(chan *membership.Model, 8)
@@ -761,5 +768,248 @@ func TestServiceDiscovery_KubernetesHARollingUpgradeAndBarrier(t *testing.T) {
 		t.Fatal("timed out waiting for legacy leader Rebalance model")
 	}
 
+	leaderSD.RemoveAll()
+}
+
+type blockingMessageStream struct {
+	sendEntered chan struct{}
+	unblockSend chan struct{}
+	unblockRecv chan struct{}
+	enterOnce   sync.Once
+}
+
+func (b *blockingMessageStream) SendMsg(any) error {
+	b.enterOnce.Do(func() {
+		if b.sendEntered != nil {
+			close(b.sendEntered)
+		}
+	})
+	<-b.unblockSend
+	return errors.New("stream canceled")
+}
+
+func (b *blockingMessageStream) RecvMsg(any) error {
+	<-b.unblockRecv
+	return errors.New("stream closed")
+}
+
+func TestServiceDiscovery_RoleFencingAndSelfNameValidation(t *testing.T) {
+	port := getFreePort(t)
+	leaderBus := EventBus.New()
+	leaderModels := make(chan *membership.Model, 8)
+	_ = leaderBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		leaderModels <- m
+	})
+
+	leaderSD := NewServiceDiscovery(&config.Dcp{}, leaderBus).(*serviceDiscovery)
+	leaderSD.SetSelfIdentity("pod-leader")
+	leaderID := &models.Identity{IP: "127.0.0.1", Name: "pod-leader", ClusterJoinTime: 1}
+	srv := NewServer(port, leaderID, leaderSD)
+	srv.Listen()
+	defer srv.Shutdown()
+
+	// 1. Non-leader server must reject Register() so followers do not split-brain against a stale leader.
+	followerBus := EventBus.New()
+	followerSD := NewServiceDiscovery(&config.Dcp{}, followerBus).(*serviceDiscovery)
+	followerID := &models.Identity{IP: "127.0.0.1", Name: "pod-f1", ClusterJoinTime: 2}
+	c, err := NewClient(port, followerID, leaderID, WithClientServiceDiscovery(followerSD))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if err := c.Register(); err == nil || !strings.Contains(err.Error(), "not leader") {
+		t.Fatalf("expected non-leader Register rejection, got %v", err)
+	}
+	if len(leaderSD.GetAll()) != 0 {
+		t.Fatalf("non-leader must not retain follower registrations, got %v", leaderSD.GetAll())
+	}
+
+	// 2. Promote leader: Register succeeds, but same-name identity with different IP/joinTime must be rejected.
+	leaderSD.BeLeader()
+	if err := isValidRegisterIdentity(leaderID, &models.Identity{IP: "10.0.0.99", Name: "pod-leader", ClusterJoinTime: 99}); err == nil {
+		t.Fatal("expected same-name identity to be rejected by isValidRegisterIdentity")
+	}
+	if err := c.Register(); err != nil {
+		t.Fatalf("Register after BeLeader failed: %v", err)
+	}
+
+	// 3. Leader must ignore incoming RebalanceRequest from peers.
+	if err := c.Rebalance(2, 5); err != nil {
+		t.Fatalf("Rebalance RPC returned error: %v", err)
+	}
+	select {
+	case m := <-leaderModels:
+		t.Fatalf("leader must ignore incoming RebalanceRequest, got %+v", m)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 4. Stepped-down leader monitorStep must be fenced and publish nothing.
+	leaderSD.DontBeLeader()
+	leaderSD.monitorStep()
+	select {
+	case m := <-leaderModels:
+		t.Fatalf("stepped-down leader must not publish topology, got %+v", m)
+	case <-time.After(50 * time.Millisecond):
+	}
+	leaderSD.RemoveAll()
+}
+
+func TestServiceDiscovery_BidiSessionStalledSendDoesNotDeadlock(t *testing.T) {
+	st := &blockingMessageStream{
+		sendEntered: make(chan struct{}),
+		unblockSend: make(chan struct{}),
+		unblockRecv: make(chan struct{}),
+	}
+	var canceled atomic.Bool
+	cancel := func() {
+		if canceled.CompareAndSwap(false, true) {
+			close(st.unblockSend)
+			close(st.unblockRecv)
+		}
+	}
+
+	sess := newBidiSession(st, cancel, nil, nil)
+	sess.start()
+
+	// Request with a short context timeout must return DeadlineExceeded even while SendMsg blocks.
+	ctx, ctxCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer ctxCancel()
+	start := time.Now()
+	_, err := sess.request(ctx, &sessionMessage{Kind: messageKindPingRequest}, "Ping")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error on stalled SendMsg, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("stalled request took too long to honor ctx deadline: %s", elapsed)
+	}
+
+	// closeWithNotify must not deadlock even while sendMu is already held by the blocked SendMsg.
+	<-st.sendEntered
+	closeStart := time.Now()
+	sess.closeWithNotify(errors.New("shutdown"))
+	if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("closeWithNotify blocked on stalled SendMsg for %s", elapsed)
+	}
+	if !canceled.Load() || !sess.isClosed() {
+		t.Fatal("expected closeWithNotify to cancel stream and mark session closed")
+	}
+}
+
+func TestServiceDiscovery_FollowerReconnectRetentionAndInfoReset(t *testing.T) {
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 8)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelsCh <- m
+	})
+
+	sd := NewServiceDiscovery(&config.Dcp{}, bus).(*serviceDiscovery)
+	sd.setTopologyInfo(2, 2, "pod-f1", []string{"pod-f1", "pod-leader"}, 42, config.VBucketAssignmentConsistent)
+	<-modelsCh
+
+	cli := &mockRPCClient{
+		connected:    true,
+		pingErr:      errors.New("transient disconnect"),
+		reconnectErr: errors.New("leader restarting"),
+	}
+	sd.AssignLeader(NewService(cli, "pod-leader", 1))
+
+	// Tick 1: Reconnect fails transiently -> leaderService must be retained for retry!
+	sd.checkLeaderAndServices()
+	if sd.getLeader() == nil {
+		t.Fatal("follower orphaned itself after single transient reconnect failure")
+	}
+
+	// Tick 2: Reconnect + Register succeed -> cached info reset so identical topology triggers rebalance.
+	cli.mu.Lock()
+	cli.reconnectErr = nil
+	cli.mu.Unlock()
+
+	sd.checkLeaderAndServices()
+	if sd.getLeader() == nil {
+		t.Fatal("expected leaderService to remain assigned after successful reconnect")
+	}
+	sd.setTopologyInfo(2, 2, "pod-f1", []string{"pod-f1", "pod-leader"}, 42, config.VBucketAssignmentConsistent)
+	select {
+	case m := <-modelsCh:
+		if m.Epoch != 42 || m.TotalMembers != 2 {
+			t.Fatalf("unexpected re-published model after reconnect: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected MembershipChanged to re-publish after follower reconnect")
+	}
+}
+
+func TestServiceDiscovery_DepartureWindowPreservedAcrossRapidScaleUp(t *testing.T) {
+	port := getFreePort(t)
+	leaderBus := EventBus.New()
+	leaderModels := make(chan *membership.Model, 8)
+	_ = leaderBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		leaderModels <- m
+	})
+	leaderCfg := &config.Dcp{}
+	leaderCfg.ApplyDefaults()
+	leaderCfg.Dcp.Group.Membership.RebalanceDelay = 300 * time.Millisecond
+
+	leaderSD := NewServiceDiscovery(leaderCfg, leaderBus).(*serviceDiscovery)
+	leaderSD.SetSelfIdentity("pod-leader")
+	leaderSD.BeLeader()
+
+	leaderID := &models.Identity{IP: "127.0.0.1", Name: "pod-leader", ClusterJoinTime: 1}
+	srv := NewServer(port, leaderID, leaderSD)
+	srv.Listen()
+	defer srv.Shutdown()
+
+	connectFollower := func(name string, joinTime int64) (*serviceDiscovery, Client) {
+		fCfg := &config.Dcp{}
+		fCfg.ApplyDefaults()
+		fSD := NewServiceDiscovery(fCfg, EventBus.New()).(*serviceDiscovery)
+		fID := &models.Identity{IP: "127.0.0.1", Name: name, ClusterJoinTime: joinTime}
+		cli, err := NewClient(
+			port, fID, leaderID,
+			WithClientServiceDiscovery(fSD),
+			WithClientAssignmentStrategy(config.VBucketAssignmentConsistent),
+		)
+		if err != nil {
+			t.Fatalf("%s NewClient failed: %v", name, err)
+		}
+		fSD.AssignLeader(NewService(cli, leaderID.Name, leaderID.ClusterJoinTime))
+		if err := cli.Register(); err != nil {
+			t.Fatalf("%s Register failed: %v", name, err)
+		}
+		return fSD, cli
+	}
+
+	f1SD, f1Cli := connectFollower("pod-f1", 2)
+	defer func() { _ = f1Cli.Close() }()
+	_, f2Cli := connectFollower("pod-f2", 3)
+
+	leaderSD.monitorStep()
+	<-leaderModels
+
+	// f2 departs -> departure window opens for 300ms.
+	_ = f2Cli.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && slices.Contains(leaderSD.GetAll(), "pod-f2") {
+		time.Sleep(5 * time.Millisecond)
+	}
+	leaderSD.monitorStep()
+	<-leaderModels
+
+	// f3 joins immediately while f2's departure window is still active.
+	f3SD, f3Cli := connectFollower("pod-f3", 4)
+	defer func() { _ = f3Cli.Close() }()
+	leaderSD.monitorStep()
+	m3 := <-leaderModels
+
+	_ = leaderSD.MarkReleased(context.Background(), m3.Epoch)
+	_ = f1SD.MarkReleased(context.Background(), m3.Epoch)
+	_ = f3SD.MarkReleased(context.Background(), m3.Epoch)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if leaderSD.WaitAllReleased(ctx, m3.Epoch) {
+		t.Fatal("barrier must not clear early while recent departure window is still active")
+	}
 	leaderSD.RemoveAll()
 }

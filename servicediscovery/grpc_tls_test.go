@@ -226,6 +226,7 @@ func TestGRPCBidiStream_TLSAndMTLS(t *testing.T) {
 	t.Run("server TLS with custom CA and ServerName override", func(t *testing.T) {
 		port := getFreePort(t)
 		leaderSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		leaderSD.BeLeader()
 		followerBus := EventBus.New()
 		followerSD := NewServiceDiscovery(&config.Dcp{}, followerBus)
 		gotModel := make(chan *membership.Model, 1)
@@ -350,6 +351,7 @@ func TestGRPCBidiStream_TLSAndMTLS(t *testing.T) {
 	t.Run("mutual TLS requires valid client certificate and RemoveAll closes follower stream", func(t *testing.T) {
 		port := getFreePort(t)
 		leaderSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		leaderSD.BeLeader()
 		followerBus := EventBus.New()
 		followerSD := NewServiceDiscovery(&config.Dcp{}, followerBus)
 

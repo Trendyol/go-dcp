@@ -86,7 +86,7 @@ func isValidRegisterIdentity(myIdentity, target *models.Identity) error {
 		return fmt.Errorf("invalid register payload: malformed IP %q", target.IP)
 	}
 
-	if myIdentity != nil && myIdentity.Equal(target) {
+	if myIdentity != nil && (myIdentity.Equal(target) || (myIdentity.Name != "" && myIdentity.Name == target.Name)) {
 		return errors.New("invalid register payload: cannot register self as follower")
 	}
 
@@ -221,7 +221,26 @@ func (s *server) handleRegisterRequest(
 		}
 	}
 
+	if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok && !sd.amILeader.Load() {
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: "not leader",
+		}
+	}
+
+	var replaced *Service
 	stateMu.Lock()
+	if sess.isClosed() {
+		stateMu.Unlock()
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: errSessionClosed.Error(),
+		}
+	}
 	existing := *registeredService
 	if existing == nil ||
 		existing.Name != req.Identity.Name ||
@@ -231,16 +250,18 @@ func (s *server) handleRegisterRequest(
 		svc := NewService(sc, req.Identity.Name, req.Identity.ClusterJoinTime)
 		svc.AssignmentStrategy = req.AssignmentStrategy
 		*registeredService = svc
-		stateMu.Unlock()
 		if s.handler.serviceDiscovery != nil {
 			if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
-				sd.addFromSession(svc, existing)
+				replaced = sd.addFromSessionReturningReplaced(svc, existing)
 			} else {
 				s.handler.serviceDiscovery.Add(svc)
 			}
 		}
-	} else {
-		stateMu.Unlock()
+	}
+	stateMu.Unlock()
+
+	if replaced != nil && replaced.Client != nil {
+		_ = replaced.Client.Close()
 	}
 
 	logger.Log.Debug("registered client", "client", req.Identity.Name, "assignmentStrategy", req.AssignmentStrategy)
@@ -261,7 +282,9 @@ func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
 		}
 	}
 	if s.handler.serviceDiscovery != nil {
-		applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); !ok || !sd.amILeader.Load() {
+			applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+		}
 	}
 	return &sessionMessage{
 		Kind: messageKindRebalanceResponse,
@@ -309,15 +332,19 @@ func (s *server) Session(stream grpc.ServerStream) error {
 			return s.handleStreamRequest(cur, req, &stateMu, &registeredService)
 		},
 		func(_ *bidiSession) {
+			var removed *Service
 			stateMu.Lock()
 			svc := registeredService
 			registeredService = nil
-			stateMu.Unlock()
-
 			if svc != nil && s.handler.serviceDiscovery != nil {
 				if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
-					sd.removeIfSame(svc.Name, svc)
+					removed = sd.removeIfSameWithoutClose(svc.Name, svc)
 				}
+			}
+			stateMu.Unlock()
+
+			if removed != nil && removed.Client != nil {
+				_ = removed.Client.Close()
 			}
 		},
 	)

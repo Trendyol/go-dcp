@@ -3,6 +3,7 @@ package servicediscovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -115,8 +116,11 @@ type serviceDiscovery struct {
 	barrierEpoch         uint64
 	barrierReadyEpoch    uint64
 	selfReleasedEpoch    uint64
+	barrierDepartureAt   time.Time
 	barrierHasLegacy     bool
 	barrierHasDeparture  bool
+	leaderTerm           atomic.Uint64
+	leaderGraceUntilNano atomic.Int64
 	amILeader            atomic.Bool
 }
 
@@ -138,8 +142,14 @@ func (s *serviceDiscovery) Add(service *Service) {
 }
 
 func (s *serviceDiscovery) addFromSession(service *Service, sameSessionPrev *Service) {
+	if replaced := s.addFromSessionReturningReplaced(service, sameSessionPrev); replaced != nil && replaced.Client != nil {
+		_ = replaced.Client.Close()
+	}
+}
+
+func (s *serviceDiscovery) addFromSessionReturningReplaced(service *Service, sameSessionPrev *Service) *Service {
 	if service == nil {
-		return
+		return nil
 	}
 
 	var replaced *Service
@@ -150,9 +160,7 @@ func (s *serviceDiscovery) addFromSession(service *Service, sameSessionPrev *Ser
 		return service, true
 	})
 
-	if replaced != nil && replaced.Client != nil {
-		_ = replaced.Client.Close()
-	}
+	return replaced
 }
 
 func (s *serviceDiscovery) Remove(name string) {
@@ -163,11 +171,16 @@ func (s *serviceDiscovery) Remove(name string) {
 	}
 }
 
-func (s *serviceDiscovery) removeIfSame(name string, target *Service) {
+func (s *serviceDiscovery) removeIfSameWithoutClose(name string, target *Service) *Service {
 	if service, ok := s.services.DeleteIf(name, func(cur *Service) bool { return cur == target }); ok {
-		if service != nil && service.Client != nil {
-			_ = service.Client.Close()
-		}
+		return service
+	}
+	return nil
+}
+
+func (s *serviceDiscovery) removeIfSame(name string, target *Service) {
+	if service := s.removeIfSameWithoutClose(name, target); service != nil && service.Client != nil {
+		_ = service.Client.Close()
 	}
 }
 
@@ -203,13 +216,31 @@ func (s *serviceDiscovery) resetRoleBarrierState() {
 	s.barrierMu.Unlock()
 }
 
+func (s *serviceDiscovery) promotionGracePeriod() time.Duration {
+	if s.config != nil && s.config.Dcp.Group.Membership.RebalanceDelay > 0 {
+		return min(s.config.Dcp.Group.Membership.RebalanceDelay, s.monitorInterval)
+	}
+	return 0
+}
+
 func (s *serviceDiscovery) BeLeader() {
+	s.leaderTerm.Add(1)
 	s.amILeader.Store(true)
+	// Give existing followers a brief window to reconnect/register after failover
+	// before StartMonitor publishes a partial/solo topology.
+	if grace := s.promotionGracePeriod(); grace > 0 {
+		s.leaderGraceUntilNano.Store(time.Now().Add(grace).UnixNano())
+	} else {
+		s.leaderGraceUntilNano.Store(0)
+	}
 	s.resetRoleBarrierState()
+	s.RemoveLeader()
 }
 
 func (s *serviceDiscovery) DontBeLeader() {
+	s.leaderTerm.Add(1)
 	s.amILeader.Store(false)
+	s.leaderGraceUntilNano.Store(0)
 	s.resetRoleBarrierState()
 }
 
@@ -265,21 +296,26 @@ func (s *serviceDiscovery) ReassignLeader() error {
 
 func (s *serviceDiscovery) checkLeaderAndServices() {
 	if leader := s.getLeader(); leader != nil && leader.Client != nil {
-		if err := leader.Client.Ping(); err != nil {
+		if s.amILeader.Load() {
+			s.RemoveLeader()
+		} else if err := leader.Client.Ping(); err != nil {
 			// Skip reconnect if leadership already changed while Ping was in flight.
-			if s.getLeader() == leader {
+			if s.getLeader() == leader && !s.amILeader.Load() {
 				logger.Log.Error("leader is down, health check failed for leader")
 
 				if err := s.reassignLeaderService(leader); err != nil {
-					s.mu.Lock()
-					if s.leaderService == leader {
-						s.leaderService = nil
-					}
-					s.mu.Unlock()
-					_ = leader.Client.Close()
-				} else if s.getLeader() != leader {
+					// Retain s.leaderService while still following this leader so subsequent
+					// heartbeat ticks keep retrying instead of permanently orphaning the follower.
+					logger.Log.Warn("failed to reconnect to leader, will retry on next heartbeat", "leader", leader.Name, "error", err)
+				} else if s.getLeader() != leader || s.amILeader.Load() {
 					// Leadership changed while Reconnect/Register was in flight; close stale client.
 					_ = leader.Client.Close()
+				} else {
+					// Force the next topology rebalance pushed by the leader to apply even if
+					// member IDs match, so any checkpoints advanced during eviction are reloaded.
+					s.infoMu.Lock()
+					s.info = nil
+					s.infoMu.Unlock()
 				}
 			}
 		}
@@ -424,7 +460,21 @@ func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
 func (s *serviceDiscovery) updateLeaderTopology(epoch uint64, memberIDs, expectedFollowers []string, hasLegacy bool) bool {
 	s.barrierMu.Lock()
 	if s.barrierEpoch != epoch {
-		s.barrierHasDeparture = membership.HasDepartedMember(s.barrierMemberIDs, memberIDs)
+		departed := membership.HasDepartedMember(s.barrierMemberIDs, memberIDs)
+		if departed {
+			s.barrierHasDeparture = true
+			s.barrierDepartureAt = time.Now()
+		} else if s.barrierHasDeparture {
+			// Preserve an active departure safety window across rapid intermediate
+			// re-registrations until RebalanceDelay has elapsed.
+			var depWindow time.Duration
+			if s.config != nil {
+				depWindow = s.config.Dcp.Group.Membership.RebalanceDelay
+			}
+			if depWindow <= 0 || time.Since(s.barrierDepartureAt) >= depWindow {
+				s.barrierHasDeparture = false
+			}
+		}
 		s.barrierMemberIDs = slices.Clone(memberIDs)
 		s.barrierEpoch = epoch
 		s.barrierReadyEpoch = 0
@@ -523,48 +573,44 @@ func (s *serviceDiscovery) WaitAllReleased(ctx context.Context, epoch uint64) bo
 	}
 }
 
-func (s *serviceDiscovery) monitorStep() {
-	if !s.amILeader.Load() {
-		return
-	}
+func (s *serviceDiscovery) isLeaderTermCurrent(term uint64) bool {
+	return s.amILeader.Load() && s.leaderTerm.Load() == term
+}
 
-	svcs := s.snapshotSortedServices()
+func (s *serviceDiscovery) buildLeaderTopologyKeys(selfName string, term uint64, svcs []*Service) ([]string, []string, []string) {
 	totalMembers := len(svcs) + 1
-	selfName := s.getSelfName()
-
-	if selfName == "" {
-		s.SetInfo(1, totalMembers)
-		for index, svc := range svcs {
-			if svc.Client != nil {
-				if err := svc.Client.Rebalance(index+2, totalMembers); err != nil {
-					logger.Log.Error("rebalance failed", "client", svc.Name, "error", err)
-				}
-			}
-		}
-		return
-	}
-
 	memberIDs := make([]string, 0, totalMembers)
 	memberIDs = append(memberIDs, selfName)
+	epochKeys := make([]string, 0, totalMembers)
+	epochKeys = append(epochKeys, fmt.Sprintf("%s@term:%d", selfName, term))
 	expectedFollowers := make([]string, 0, len(svcs))
 	for _, svc := range svcs {
 		memberIDs = append(memberIDs, svc.Name)
+		epochKeys = append(epochKeys, fmt.Sprintf("%s@%d", svc.Name, svc.ClusterJoinTime))
 		expectedFollowers = append(expectedFollowers, svc.Name)
 	}
 	slices.Sort(memberIDs)
+	slices.Sort(epochKeys)
+	return memberIDs, epochKeys, expectedFollowers
+}
 
-	effectiveStrategy, hasLegacy := s.negotiateStrategy(svcs)
-	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, memberIDs)
-	satisfied := s.updateLeaderTopology(epoch, memberIDs, expectedFollowers, hasLegacy)
-
-	s.setTopologyInfo(1, totalMembers, selfName, memberIDs, epoch, effectiveStrategy)
-
+func (s *serviceDiscovery) broadcastTopologyRebalance(
+	term uint64,
+	svcs []*Service,
+	totalMembers int,
+	memberIDs []string,
+	epoch uint64,
+	effectiveStrategy string,
+) {
 	for index, svc := range svcs {
+		if !s.isLeaderTermCurrent(term) {
+			return
+		}
 		if svc.Client == nil {
 			continue
 		}
 		var err error
-		if tc, ok := svc.Client.(topologyRebalanceClient); ok {
+		if tc, ok := svc.Client.(topologyRebalanceClient); ok && len(memberIDs) > 0 {
 			err = tc.RebalanceTopology(index+2, totalMembers, memberIDs, epoch, effectiveStrategy)
 		} else {
 			err = svc.Client.Rebalance(index+2, totalMembers)
@@ -573,8 +619,44 @@ func (s *serviceDiscovery) monitorStep() {
 			logger.Log.Error("rebalance failed", "client", svc.Name, "error", err)
 		}
 	}
+}
 
-	if satisfied {
+func (s *serviceDiscovery) monitorStep() {
+	if !s.amILeader.Load() {
+		return
+	}
+	term := s.leaderTerm.Load()
+
+	svcs := s.snapshotSortedServices()
+	if !s.isLeaderTermCurrent(term) {
+		return
+	}
+
+	totalMembers := len(svcs) + 1
+	selfName := s.getSelfName()
+
+	if selfName == "" {
+		s.SetInfo(1, totalMembers)
+		s.broadcastTopologyRebalance(term, svcs, totalMembers, nil, 0, "")
+		return
+	}
+
+	memberIDs, epochKeys, expectedFollowers := s.buildLeaderTopologyKeys(selfName, term, svcs)
+	if !s.isLeaderTermCurrent(term) {
+		return
+	}
+
+	effectiveStrategy, hasLegacy := s.negotiateStrategy(svcs)
+	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, epochKeys)
+	satisfied := s.updateLeaderTopology(epoch, memberIDs, expectedFollowers, hasLegacy)
+	if !s.isLeaderTermCurrent(term) {
+		return
+	}
+
+	s.setTopologyInfo(1, totalMembers, selfName, memberIDs, epoch, effectiveStrategy)
+	s.broadcastTopologyRebalance(term, svcs, totalMembers, memberIDs, epoch, effectiveStrategy)
+
+	if satisfied && s.isLeaderTermCurrent(term) {
 		s.broadcastBarrierReady(epoch)
 	}
 }
@@ -612,6 +694,9 @@ func (s *serviceDiscovery) StartMonitor() {
 			case <-stopCh:
 				return
 			case <-ticker.C:
+				if graceUntil := s.leaderGraceUntilNano.Load(); graceUntil > 0 && time.Now().UnixNano() < graceUntil {
+					continue
+				}
 				s.monitorStep()
 			}
 		}

@@ -889,3 +889,64 @@ func TestNewDcpWithLoggerAndTypedDcpWithLogger(t *testing.T) {
 		t.Fatal("expected nil consumer error")
 	}
 }
+
+func TestDcp_ConcurrentMembershipPublishDuringCloseNoWaitGroupPanic(t *testing.T) {
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop, ReadOnly: true},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "auto", Interval: time.Hour, AutoReset: "earliest"},
+	}
+	cfg.Dcp.Group.Name = "unit-dcp-close-race"
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+	cfg.Dcp.Group.Membership.RebalanceDelay = 10 * time.Millisecond
+
+	d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 2})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Start()
+	}()
+
+	select {
+	case <-d.WaitUntilReady():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dcp ready")
+	}
+
+	// Publish membership updates concurrently with Close to verify bus.WaitAsync()
+	// ordering does not panic with sync.WaitGroup reuse or block Publish.
+	stopPub := make(chan struct{})
+	var pubWg sync.WaitGroup
+	pubWg.Add(1)
+	go func() {
+		defer pubWg.Done()
+		for i := uint64(1); ; i++ {
+			select {
+			case <-stopPub:
+				return
+			default:
+				d.bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+					MemberNumber: 1,
+					TotalMembers: 1,
+					Epoch:        i,
+				})
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(stopPub)
+	pubWg.Wait()
+	d.Close()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dcp.Start did not exit after Close")
+	}
+}

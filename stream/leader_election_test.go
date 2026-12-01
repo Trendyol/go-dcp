@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
@@ -77,6 +78,7 @@ func TestLeaderElection_CallbacksAndStop(t *testing.T) {
 	// Start a real RPC server so OnBecomeFollower dials and registers successfully.
 	leaderID := &models.Identity{IP: "127.0.0.1", Name: "leader", ClusterJoinTime: 1}
 	leaderSD := servicediscovery.NewServiceDiscovery(cfg, EventBus.New())
+	leaderSD.BeLeader()
 	srv := servicediscovery.NewServer(port, leaderID, leaderSD)
 	srv.Listen()
 	defer srv.Shutdown()
@@ -127,4 +129,57 @@ func TestLeaderElection_UnsupportedTypePanics(t *testing.T) {
 		}
 	}()
 	le.Start()
+}
+
+func TestLeaderElection_FollowerBackgroundRetryAndCleanStop(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Type: KubernetesLeaderElectionType,
+			RPC:  config.RPC{Port: port},
+		},
+	}
+
+	sd := &fakeSD{}
+	le := NewLeaderElection(cfg, sd, EventBus.New()).(*leaderElection)
+	le.myIdentity = &models.Identity{IP: "127.0.0.1", Name: "me", ClusterJoinTime: 2}
+	le.retryBaseDelay = 20 * time.Millisecond
+
+	leaderID := &models.Identity{IP: "127.0.0.1", Name: "leader", ClusterJoinTime: 1}
+	// Server is not listening yet -> initial OnBecomeFollower fails and schedules background retry.
+	le.OnBecomeFollower(leaderID)
+	if sd.assignLeaderCalls.Load() != 0 {
+		t.Fatalf("expected 0 immediate AssignLeader calls, got %d", sd.assignLeaderCalls.Load())
+	}
+
+	// Bring leader RPC server online; background retry must connect and register automatically.
+	leaderSD := servicediscovery.NewServiceDiscovery(cfg, EventBus.New())
+	leaderSD.BeLeader()
+	srv := servicediscovery.NewServer(port, leaderID, leaderSD)
+	srv.Listen()
+	defer srv.Shutdown()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sd.assignLeaderCalls.Load() >= 1 && len(leaderSD.GetAll()) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sd.assignLeaderCalls.Load() < 1 || len(leaderSD.GetAll()) != 1 {
+		t.Fatalf("background follower retry did not recover: assigns=%d registered=%v",
+			sd.assignLeaderCalls.Load(), leaderSD.GetAll())
+	}
+
+	le.Stop()
+	if sd.assignedLeader != nil && sd.assignedLeader.Client != nil {
+		_ = sd.assignedLeader.Client.Close()
+	}
+	leaderSD.RemoveAll()
 }

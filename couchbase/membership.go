@@ -79,6 +79,8 @@ type cbMembership struct {
 	metricErrorMonitor     atomic.Int64
 	metricErrorPrune       atomic.Int64
 	metricErrorRegister    atomic.Int64
+	lastJoinTime           atomic.Int64
+	forceRebalance         atomic.Bool
 	infoMu                 sync.RWMutex
 	wg                     sync.WaitGroup
 	infoOnce               sync.Once
@@ -305,6 +307,15 @@ func (h *cbMembership) registerSelf() error {
 	defer cancel()
 
 	now := time.Now().UnixNano()
+	for {
+		prev := h.lastJoinTime.Load()
+		if now <= prev {
+			now = prev + 1
+		}
+		if h.lastJoinTime.CompareAndSwap(prev, now) {
+			break
+		}
+	}
 
 	if err := h.createIndex(ctx, now); err != nil {
 		h.incErrorIfActive(&h.metricErrorRegister)
@@ -542,6 +553,9 @@ func (h *cbMembership) heartbeat() {
 			if regErr := h.registerSelf(); regErr != nil {
 				logger.Log.Error("error while re-registering couchbase membership", "error", regErr)
 			} else {
+				// Force the next monitor pass to trigger a rebalance and reload
+				// checkpoints advanced by peers while self was evicted.
+				h.forceRebalance.Store(true)
 				h.metricSelfReregister.Add(1)
 				h.triggerMonitor()
 			}
@@ -641,25 +655,43 @@ func (h *cbMembership) partitionInstances(all map[string]Instance, nowNano int64
 	filteredInstances := make([]Instance, 0, len(ids))
 	var deadIDs []string
 	var earliestExpiry int64
+	selfID := string(h.id)
 
 	for _, id := range ids {
 		instance := all[id]
 		copyID := id
 		instance.ID = &copyID
 
-		if isHeartbeatAliveAt(instance.HeartbeatTime, nowNano, upperWaitLimit) {
+		switch {
+		case isHeartbeatAliveAt(instance.HeartbeatTime, nowNano, upperWaitLimit):
 			filteredInstances = append(filteredInstances, instance)
 			exp := instance.HeartbeatTime + upperWaitLimit
 			if earliestExpiry == 0 || exp < earliestExpiry {
 				earliestExpiry = exp
 			}
-		} else {
+		case id == selfID:
+			// Never prune self on a local GC/scheduler pause; treat self as alive locally
+			// while heartbeat refreshes our timestamp in Couchbase.
+			filteredInstances = append(filteredInstances, instance)
+		default:
 			logger.Log.Info("instance is not alive", "id", id)
 			deadIDs = append(deadIDs, id)
 		}
 	}
 
 	return filteredInstances, deadIDs, earliestExpiry
+}
+
+func computeCBTopologyEpoch(strategy string, instances []Instance) uint64 {
+	if len(instances) == 0 {
+		return 0
+	}
+	keys := make([]string, 0, len(instances))
+	for _, inst := range instances {
+		keys = append(keys, instanceIDString(inst)+"@"+strconv.FormatInt(inst.ClusterJoinTime, 10))
+	}
+	slices.Sort(keys)
+	return membership.ComputeTopologyEpoch(strategy, keys)
 }
 
 func (h *cbMembership) monitor() {
@@ -726,10 +758,10 @@ func (h *cbMembership) monitor() {
 	}
 	effectiveStrategy := negotiateCBAssignmentStrategy(filteredInstances, fallbackStrategy)
 	memberIDs := sortedInstanceIDs(filteredInstances)
-	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, memberIDs)
+	epoch := computeCBTopologyEpoch(effectiveStrategy, filteredInstances)
 	h.updateBarrierState(filteredInstances, memberIDs, epoch)
 
-	if h.isClusterChanged(filteredInstances) || h.getInfo() == nil {
+	if h.isClusterChanged(filteredInstances) || h.getInfo() == nil || h.forceRebalance.Load() {
 		if h.rebalance(filteredInstances) {
 			h.lastIndexCas = 0
 		}
@@ -753,6 +785,7 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 			logger.Log.Error("error while re-registering self after eviction", "self", selfID, "error", err)
 			return true
 		}
+		h.forceRebalance.Store(true)
 		h.metricSelfReregister.Add(1)
 		if h.consecutiveSelfMissing == 0 {
 			h.triggerMonitor()
@@ -768,7 +801,7 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 	}
 	effectiveStrategy := negotiateCBAssignmentStrategy(instances, fallbackStrategy)
 	memberIDs := sortedInstanceIDs(instances)
-	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, memberIDs)
+	epoch := computeCBTopologyEpoch(effectiveStrategy, instances)
 
 	newInfo := &membership.Model{
 		MemberNumber:       selfOrder,
@@ -779,7 +812,8 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 		AssignmentStrategy: effectiveStrategy,
 	}
 
-	if newInfo.IsChanged(h.getInfo()) {
+	forced := h.forceRebalance.Swap(false)
+	if forced || newInfo.IsChanged(h.getInfo()) {
 		logger.Log.Debug(
 			"new info arrived for member",
 			"memberNumber", newInfo.MemberNumber,
@@ -796,7 +830,9 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 
 func (h *cbMembership) isClusterChanged(currentActiveInstances []Instance) bool {
 	return !slices.EqualFunc(h.lastActiveInstances, currentActiveInstances, func(a, b Instance) bool {
-		return instanceIDString(a) == instanceIDString(b) && a.AssignmentStrategy == b.AssignmentStrategy
+		return instanceIDString(a) == instanceIDString(b) &&
+			a.ClusterJoinTime == b.ClusterJoinTime &&
+			a.AssignmentStrategy == b.AssignmentStrategy
 	})
 }
 

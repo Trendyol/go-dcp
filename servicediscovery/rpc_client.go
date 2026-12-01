@@ -146,7 +146,9 @@ func (c *client) handleIncomingRequest(_ *bidiSession, req *sessionMessage) *ses
 			}
 		}
 		if c.serviceDiscovery != nil {
-			applyIncomingRebalance(c.serviceDiscovery, c.myIdentity, req)
+			if sd, ok := c.serviceDiscovery.(*serviceDiscovery); !ok || !sd.amILeader.Load() {
+				applyIncomingRebalance(c.serviceDiscovery, c.myIdentity, req)
+			}
 		}
 		return &sessionMessage{
 			Kind: messageKindRebalanceResponse,
@@ -155,6 +157,9 @@ func (c *client) handleIncomingRequest(_ *bidiSession, req *sessionMessage) *ses
 		}
 	case messageKindBarrierReady:
 		if req.Epoch != 0 && c.serviceDiscovery != nil {
+			if sd, ok := c.serviceDiscovery.(*serviceDiscovery); ok && sd.amILeader.Load() {
+				return nil
+			}
 			if notifier, ok := c.serviceDiscovery.(barrierReadyNotifier); ok {
 				notifier.onBarrierReady(req.Epoch)
 			}

@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/couchbase/gocbcore/v10/connstr"
 	"github.com/couchbase/gocbcore/v10/memd"
 )
 
@@ -388,4 +390,133 @@ func TestClient_ContextStreamAndFailoverLogHelpers(t *testing.T) {
 			t.Fatalf("expected %v to be non-retryable", err)
 		}
 	}
+}
+
+func TestClient_ResolveSeedConfig_SRVAndNSServer(t *testing.T) {
+	origResolve := resolveConnStr
+	t.Cleanup(func() { resolveConnStr = origResolve })
+
+	t.Run("preserves SRVRecord and MemdAddrs", func(t *testing.T) {
+		resolveConnStr = func(spec connstr.ConnSpec) (connstr.ResolvedConnSpec, error) {
+			return connstr.ResolvedConnSpec{
+				MemdHosts: []connstr.Address{
+					{Host: "node1.cb.example.com", Port: 11210},
+					{Host: "[::1]", Port: 11210},
+				},
+				SrvRecord: &connstr.SrvRecord{
+					Proto:  "tcp",
+					Scheme: "couchbase",
+					Host:   "cb.example.com",
+				},
+			}, nil
+		}
+
+		seed := resolveSeedConfig([]string{"couchbase://cb.example.com"}, false)
+		wantSRV := &gocbcore.SRVRecord{Proto: "tcp", Scheme: "couchbase", Host: "cb.example.com"}
+		if !reflect.DeepEqual(seed.SRVRecord, wantSRV) {
+			t.Fatalf("SRVRecord = %+v, want %+v", seed.SRVRecord, wantSRV)
+		}
+		wantMemd := []string{"node1.cb.example.com:11210", "[::1]:11210"}
+		if !reflect.DeepEqual(seed.MemdAddrs, wantMemd) {
+			t.Fatalf("MemdAddrs = %v, want %v", seed.MemdAddrs, wantMemd)
+		}
+		if len(seed.HTTPAddrs) != 0 {
+			t.Fatalf("expected empty HTTPAddrs for pure SRV resolution, got %v", seed.HTTPAddrs)
+		}
+	})
+
+	t.Run("supports ns_server host", func(t *testing.T) {
+		resolveConnStr = func(spec connstr.ConnSpec) (connstr.ResolvedConnSpec, error) {
+			return connstr.ResolvedConnSpec{
+				NSServerHost: &connstr.Address{Host: "127.0.0.1", Port: 8091},
+			}, nil
+		}
+
+		seed := resolveSeedConfig([]string{"ns_server://127.0.0.1:8091"}, false)
+		if !reflect.DeepEqual(seed.HTTPAddrs, []string{"127.0.0.1:8091"}) {
+			t.Fatalf("HTTPAddrs = %v, want [127.0.0.1:8091]", seed.HTTPAddrs)
+		}
+		if seed.SRVRecord != nil {
+			t.Fatalf("expected nil SRVRecord, got %+v", seed.SRVRecord)
+		}
+	})
+}
+
+func TestClient_GetVBucketSeqNosWithContext_RetriesTransientErrors(t *testing.T) {
+	t.Run("retries transient topology errors including per-attempt timeout", func(t *testing.T) {
+		c := NewClient(&config.Dcp{Hosts: []string{"h1:8091"}, BucketName: "b"}).(*client)
+		c.vbSeqNosRetryDelay = time.Millisecond
+
+		transientErrs := []error{
+			gocbcore.ErrSocketClosed,
+			errNoKVServers,
+			context.DeadlineExceeded, // simulates inner attemptCtx timeout while outer ctx is still active
+		}
+		attempts := 0
+		c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+			attempts++
+			if attempts <= len(transientErrs) {
+				return nil, transientErrs[attempts-1]
+			}
+			m := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+			m.Store(0, 42)
+			m.Store(1, 99)
+			return m, nil
+		}
+
+		seqNos, err := c.GetVBucketSeqNosWithContext(context.Background(), false)
+		if err != nil {
+			t.Fatalf("unexpected error after transient retries: %v", err)
+		}
+		if attempts != 4 {
+			t.Fatalf("attempts = %d, want 4", attempts)
+		}
+		if v, ok := seqNos.Load(0); !ok || v != 42 {
+			t.Fatalf("vb 0 seqNo = (%d, %v), want (42, true)", v, ok)
+		}
+		if v, ok := seqNos.Load(1); !ok || v != 99 {
+			t.Fatalf("vb 1 seqNo = (%d, %v), want (99, true)", v, ok)
+		}
+	})
+
+	t.Run("does not retry non-retryable errors", func(t *testing.T) {
+		for _, permanentErr := range []error{
+			errNilAgent,
+			gocbcore.ErrShutdown,
+			gocbcore.ErrInvalidArgument,
+			gocbcore.ErrCollectionsUnsupported,
+		} {
+			c := NewClient(&config.Dcp{Hosts: []string{"h1:8091"}, BucketName: "b"}).(*client)
+			c.vbSeqNosRetryDelay = time.Millisecond
+			attempts := 0
+			c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+				attempts++
+				return nil, permanentErr
+			}
+
+			_, err := c.GetVBucketSeqNosWithContext(context.Background(), false)
+			if !errors.Is(err, permanentErr) {
+				t.Fatalf("err = %v, want %v", err, permanentErr)
+			}
+			if attempts != 1 {
+				t.Fatalf("non-retryable error %v retried: attempts = %d, want 1", permanentErr, attempts)
+			}
+		}
+	})
+
+	t.Run("stops promptly when outer context is canceled", func(t *testing.T) {
+		c := NewClient(&config.Dcp{Hosts: []string{"h1:8091"}, BucketName: "b"}).(*client)
+		c.vbSeqNosRetryDelay = 5 * time.Second
+
+		ctx, cancel := context.WithCancel(context.Background())
+		c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+			cancel()
+			return nil, gocbcore.ErrTemporaryFailure
+		}
+
+		_, err := c.GetVBucketSeqNosWithContext(ctx, false)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }

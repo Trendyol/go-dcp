@@ -33,6 +33,15 @@ const (
 	maxRollbackAttempts           = 5
 	failoverLogRetryBaseDelay     = 50 * time.Millisecond
 	failoverLogRetryMaxDelay      = 500 * time.Millisecond
+	vbSeqNosTotalTimeout          = 60 * time.Second
+	vbSeqNosAttemptTimeout        = 10 * time.Second
+	vbSeqNosRetryBaseDelay        = 100 * time.Millisecond
+	vbSeqNosRetryMaxDelay         = 2 * time.Second
+)
+
+var (
+	resolveConnStr = connstr.Resolve
+	errNoKVServers = errors.New("no kv servers available in cluster config snapshot")
 )
 
 type Client interface {
@@ -64,6 +73,10 @@ type FilteredStreamClient interface {
 
 type FailoverLogContextClient interface {
 	GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error)
+}
+
+type VBucketSeqNosContextClient interface {
+	GetVBucketSeqNosWithContext(ctx context.Context, awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error)
 }
 
 type ContextStreamClient interface {
@@ -118,6 +131,8 @@ type client struct {
 	dcpAgent           *gocbcore.DCPAgent
 	config             *config.Dcp
 	collectionRegistry *CollectionRegistry
+	vbSeqNosAttemptFn  func(ctx context.Context, awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error)
+	vbSeqNosRetryDelay time.Duration
 	registryMu         sync.RWMutex
 	streamRollbacks    atomic.Int64
 }
@@ -298,10 +313,8 @@ func CreateAgent(httpAddresses []string, bucketName string,
 ) (*gocbcore.Agent, error) {
 	agent, err := gocbcore.CreateAgent(
 		&gocbcore.AgentConfig{
-			BucketName: bucketName,
-			SeedConfig: gocbcore.SeedConfig{
-				HTTPAddrs: resolveHostsAsHTTPWithTLS(httpAddresses, secureConnection),
-			},
+			BucketName:     bucketName,
+			SeedConfig:     resolveSeedConfig(httpAddresses, secureConnection),
 			SecurityConfig: CreateSecurityConfig(username, password, secureConnection, rootCAPath),
 			CompressionConfig: gocbcore.CompressionConfig{
 				Enabled: true,
@@ -392,8 +405,10 @@ func sanitizeHostsForLog(hosts []string) []string {
 	return sanitized
 }
 
-func resolveHostsAsHTTPWithTLS(hosts []string, secureConnection bool) []string {
-	httpHosts := make([]string, 0, len(hosts))
+func resolveSeedConfig(hosts []string, secureConnection bool) gocbcore.SeedConfig {
+	seedCfg := gocbcore.SeedConfig{
+		HTTPAddrs: make([]string, 0, len(hosts)),
+	}
 	for _, host := range hosts {
 		parsedConnStr, err := connstr.Parse(host)
 		if err != nil {
@@ -402,11 +417,25 @@ func resolveHostsAsHTTPWithTLS(hosts []string, secureConnection bool) []string {
 			panic(wrappedErr)
 		}
 
-		out, err := connstr.Resolve(parsedConnStr)
+		out, err := resolveConnStr(parsedConnStr)
 		if err != nil {
 			wrappedErr := fmt.Errorf("%s: %w", sanitizeHostForLog(parsedConnStr.String()), err)
 			logger.Log.Error("error while resolving connection string", "error", wrappedErr)
 			panic(wrappedErr)
+		}
+
+		if out.SrvRecord != nil {
+			if seedCfg.SRVRecord == nil {
+				seedCfg.SRVRecord = &gocbcore.SRVRecord{
+					Proto:  out.SrvRecord.Proto,
+					Scheme: out.SrvRecord.Scheme,
+					Host:   out.SrvRecord.Host,
+				}
+			}
+			for _, specHost := range out.MemdHosts {
+				cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
+				seedCfg.MemdAddrs = append(seedCfg.MemdAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(specHost.Port)))
+			}
 		}
 
 		for idx, specHost := range out.HttpHosts {
@@ -416,11 +445,20 @@ func resolveHostsAsHTTPWithTLS(hosts []string, secureConnection bool) []string {
 				port = connstr.DefaultSslHttpPort
 			}
 			cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
-			httpHosts = append(httpHosts, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+			seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+		}
+
+		if out.NSServerHost != nil {
+			cleanHost := strings.TrimSuffix(strings.TrimPrefix(out.NSServerHost.Host, "["), "]")
+			seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(out.NSServerHost.Port)))
 		}
 	}
 
-	return httpHosts
+	return seedCfg
+}
+
+func resolveHostsAsHTTPWithTLS(hosts []string, secureConnection bool) []string {
+	return resolveSeedConfig(hosts, secureConnection).HTTPAddrs
 }
 
 func (s *client) isDcpAndMetadataSameHost() bool {
@@ -548,10 +586,8 @@ func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 
 func (s *client) DcpConnectWithOptions(opts DcpConnectOptions) error {
 	agentConfig := &gocbcore.DCPAgentConfig{
-		BucketName: s.config.BucketName,
-		SeedConfig: gocbcore.SeedConfig{
-			HTTPAddrs: resolveHostsAsHTTPWithTLS(s.config.Hosts, s.config.SecureConnection),
-		},
+		BucketName:     s.config.BucketName,
+		SeedConfig:     resolveSeedConfig(s.config.Hosts, s.config.SecureConnection),
 		SecurityConfig: CreateSecurityConfig(s.config.Username, s.config.Password, s.config.SecureConnection, s.config.RootCAPath),
 		CompressionConfig: gocbcore.CompressionConfig{
 			Enabled: !s.config.Dcp.Config.DisableCompression,
@@ -644,11 +680,11 @@ func extractPipelineQueues(configSnapshot *gocbcore.ConfigSnapshot, isDcp bool) 
 		return nil
 	}
 	snapshot := reflect.ValueOf(configSnapshot)
-	if snapshot.Kind() != reflect.Ptr || snapshot.IsNil() {
+	if snapshot.Kind() != reflect.Pointer || snapshot.IsNil() {
 		return nil
 	}
 	state := snapshot.Elem().FieldByName("state")
-	if !state.IsValid() || state.Kind() != reflect.Ptr || state.IsNil() {
+	if !state.IsValid() || state.Kind() != reflect.Pointer || state.IsNil() {
 		return nil
 	}
 	pipelines := state.Elem().FieldByName("pipelines")
@@ -659,7 +695,7 @@ func extractPipelineQueues(configSnapshot *gocbcore.ConfigSnapshot, isDcp bool) 
 	result := make([]*models.AgentQueue, 0, pipelines.Len())
 	for i := range pipelines.Len() {
 		p := pipelines.Index(i)
-		if p.Kind() != reflect.Ptr || p.IsNil() {
+		if p.Kind() != reflect.Pointer || p.IsNil() {
 			continue
 		}
 		pipeline := p.Elem()
@@ -727,14 +763,19 @@ func (s *client) resolveSeqNoCollectionIDs(awareCollection bool) ([]uint32, bool
 	return nil, false, nil
 }
 
+func isNonRetryableVBSeqNosErr(err error) bool {
+	return errors.Is(err, errNilAgent) ||
+		errors.Is(err, gocbcore.ErrShutdown) ||
+		errors.Is(err, gocbcore.ErrInvalidArgument) ||
+		errors.Is(err, gocbcore.ErrCollectionsUnsupported)
+}
+
 func (s *client) fetchNodeVBucketSeqNos(
+	ctx context.Context,
 	nodeIdx int,
 	opts gocbcore.GetVbucketSeqnoOptions,
 	seqNos *wrapper.ConcurrentSwissMap[uint16, uint64],
 ) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-	defer cancel()
-
 	opm := NewAsyncOp(ctx)
 	errCh := make(chan error, 1)
 
@@ -762,7 +803,10 @@ func (s *client) fetchNodeVBucketSeqNos(
 	return <-errCh
 }
 
-func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+func (s *client) getVBucketSeqNosOnce(
+	ctx context.Context,
+	awareCollection bool,
+) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
 	snapshot, err := s.GetDcpAgentConfigSnapshot()
 	if err != nil {
 		return nil, err
@@ -771,6 +815,9 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 	numNodes, err := snapshot.NumServers()
 	if err != nil {
 		return nil, err
+	}
+	if numNodes <= 0 {
+		return nil, errNoKVServers
 	}
 
 	vBuckets, err := snapshot.NumVbuckets()
@@ -783,8 +830,11 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 		return nil, err
 	}
 
+	attemptCtx, cancel := context.WithTimeout(ctx, vbSeqNosAttemptTimeout)
+	defer cancel()
+
 	collectionIDSize := max(len(collectionIDs), 1)
-	eg := errgroup.Group{}
+	eg, egCtx := errgroup.WithContext(attemptCtx)
 	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(vBuckets))
 
 	for i := 1; i <= numNodes; i++ {
@@ -797,7 +847,7 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 				}
 			}
 			eg.Go(func() error {
-				return s.fetchNodeVBucketSeqNos(nodeIdx, opts, seqNos)
+				return s.fetchNodeVBucketSeqNos(egCtx, nodeIdx, opts, seqNos)
 			})
 		}
 	}
@@ -807,6 +857,65 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 	}
 
 	return seqNos, nil
+}
+
+func (s *client) GetVBucketSeqNosWithContext(
+	ctx context.Context,
+	awareCollection bool,
+) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// DCPAgent.GetVbucketSeqnos uses failFastRetryStrategy internally and targets
+	// server indices from a point-in-time ConfigSnapshot. Retry transient socket
+	// or topology-transition errors with a fresh ConfigSnapshot until ctx expires.
+	delay := s.vbSeqNosRetryDelay
+	fixedDelay := delay > 0
+	if !fixedDelay {
+		delay = vbSeqNosRetryBaseDelay
+	}
+
+	for {
+		var (
+			seqNos *wrapper.ConcurrentSwissMap[uint16, uint64]
+			err    error
+		)
+		if s.vbSeqNosAttemptFn != nil {
+			seqNos, err = s.vbSeqNosAttemptFn(ctx, awareCollection)
+		} else {
+			seqNos, err = s.getVBucketSeqNosOnce(ctx, awareCollection)
+		}
+		if err == nil {
+			return seqNos, nil
+		}
+		if ctx.Err() != nil || isNonRetryableVBSeqNosErr(err) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+
+		logger.Log.Warn("retrying get vBucket seqNos after transient error", "error", err, "retryIn", delay)
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if !fixedDelay && delay < vbSeqNosRetryMaxDelay {
+			delay = min(delay*2, vbSeqNosRetryMaxDelay)
+		}
+	}
+}
+
+func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	ctx, cancel := context.WithTimeout(context.Background(), vbSeqNosTotalTimeout)
+	defer cancel()
+
+	return s.GetVBucketSeqNosWithContext(ctx, awareCollection)
 }
 
 func (s *client) GetNumVBuckets() int {

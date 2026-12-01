@@ -413,3 +413,254 @@ func TestRollbackMitigation_StopCancelsSlowFailoverLog(t *testing.T) {
 		t.Fatal("loadVbUUIDMap did not cancel promptly when stopCh closed")
 	}
 }
+
+func waitForRMCount(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal(msg)
+}
+
+func TestRollbackMitigation_IncrementalReconfigure_UnchangedTopologySkipsReset(t *testing.T) {
+	var failoverCalls atomic.Int32
+	mc := &contextFailoverLogMockClient{
+		mockClient: &mockClient{GetNumVBucketsFunc: func() int { return 2 }},
+		getFailoverLogCtxFn: func(_ context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
+			failoverCalls.Add(1)
+			return []gocbcore.FailoverEntry{{VbUUID: gocbcore.VbUUID(100 + vbID)}}, nil
+		},
+	}
+
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Interval: 20 * time.Millisecond}}
+	rm := NewRollbackMitigation(mc, cfg, []uint16{0, 1}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	defer rm.Stop()
+
+	rm.observeVbFn = func(vbID uint16, _ int, vbUUID gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(&gocbcore.ObserveVbResult{VbUUID: vbUUID, PersistSeqNo: gocbcore.SeqNo(50 + vbID*10)}, nil)
+	}
+	rm.extractTopoFn = func(_ *gocbcore.ConfigSnapshot, _ []uint16) (*vbTopology, bool, error) {
+		return &vbTopology{
+			numReplicas: 1,
+			chains: map[uint16][]string{
+				0: {"nodeA:11210", "nodeB:11210"},
+				1: {"nodeB:11210", "nodeC:11210"},
+			},
+		}, true, nil
+	}
+
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("initial reconfigure failed")
+	}
+	waitForRMCount(t, time.Second, func() bool {
+		return rm.getMinSeqNo(0) == 50 && rm.getMinSeqNo(1) == 60
+	}, "initial watermarks did not converge")
+
+	initialGroup := rm.activeGroupID.Load()
+	initialFailoverCalls := failoverCalls.Load()
+
+	// Unrelated cluster revision with identical KV server chains must be a no-op.
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("unchanged reconfigure returned false")
+	}
+	if rm.activeGroupID.Load() != initialGroup {
+		t.Fatalf("activeGroupID bumped on unchanged topology: got %d, want %d", rm.activeGroupID.Load(), initialGroup)
+	}
+	if failoverCalls.Load() != initialFailoverCalls {
+		t.Fatalf("GetFailOverLogs called on unchanged topology: got %d, want %d", failoverCalls.Load(), initialFailoverCalls)
+	}
+	if rm.getMinSeqNo(0) != 50 || rm.getMinSeqNo(1) != 60 {
+		t.Fatalf("watermarks reset on unchanged topology: vb0=%d vb1=%d", rm.getMinSeqNo(0), rm.getMinSeqNo(1))
+	}
+}
+
+func TestRollbackMitigation_IncrementalReconfigure_ReplicaAndNodeChanges(t *testing.T) {
+	var vb0Failovers, vb1Failovers atomic.Int32
+	var vb1UUID atomic.Uint64
+	vb1UUID.Store(200)
+
+	mc := &contextFailoverLogMockClient{
+		mockClient: &mockClient{GetNumVBucketsFunc: func() int { return 2 }},
+		getFailoverLogCtxFn: func(_ context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
+			if vbID == 0 {
+				vb0Failovers.Add(1)
+				return []gocbcore.FailoverEntry{{VbUUID: 100}}, nil
+			}
+			vb1Failovers.Add(1)
+			return []gocbcore.FailoverEntry{{VbUUID: gocbcore.VbUUID(vb1UUID.Load())}}, nil
+		},
+	}
+
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Interval: time.Hour}}
+	rm := NewRollbackMitigation(mc, cfg, []uint16{0, 1}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	defer rm.Stop()
+
+	// Pause ObserveVb callbacks selectively to verify exact preserved vs reset slots.
+	var blockObserve atomic.Bool
+	rm.observeVbFn = func(vbID uint16, replica int, vbUUID gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		if blockObserve.Load() {
+			cb(nil, gocbcore.ErrUnambiguousTimeout)
+			return
+		}
+		seq := gocbcore.SeqNo(500)
+		if vbID == 1 {
+			seq = 600
+		}
+		if replica > 0 {
+			seq -= 10
+		}
+		cb(&gocbcore.ObserveVbResult{VbUUID: vbUUID, PersistSeqNo: seq}, nil)
+	}
+
+	var curTopo *vbTopology
+	curExact := true
+	rm.extractTopoFn = func(_ *gocbcore.ConfigSnapshot, _ []uint16) (*vbTopology, bool, error) {
+		return curTopo, curExact, nil
+	}
+
+	// Step 1: Initial 3-node topology with 1 replica.
+	curTopo = &vbTopology{
+		numReplicas: 1,
+		chains: map[uint16][]string{
+			0: {"nodeA:11210", "nodeB:11210"},
+			1: {"nodeB:11210", "nodeC:11210"},
+		},
+	}
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("step 1 reconfigure failed")
+	}
+	waitForRMCount(t, time.Second, func() bool {
+		return rm.getMinSeqNo(0) == 490 && rm.getMinSeqNo(1) == 590
+	}, "step 1 watermarks did not converge")
+
+	// Block further observe completions so we directly inspect post-applyTopology state.
+	blockObserve.Store(true)
+
+	// Step 2: Decrease replicas 1 -> 0; active watermarks must stay intact with 0 failover refreshes.
+	curTopo = &vbTopology{
+		numReplicas: 0,
+		chains: map[uint16][]string{
+			0: {"nodeA:11210"},
+			1: {"nodeB:11210"},
+		},
+	}
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("step 2 reconfigure failed")
+	}
+	if rm.getMinSeqNo(0) != 500 || rm.getMinSeqNo(1) != 600 {
+		t.Fatalf("replica 1->0 lost active watermarks: vb0=%d vb1=%d, want 500 and 600", rm.getMinSeqNo(0), rm.getMinSeqNo(1))
+	}
+	if rm.observeCount.Load() != 2 {
+		t.Fatalf("observeCount = %d, want 2", rm.observeCount.Load())
+	}
+	if vb0Failovers.Load() != 1 || vb1Failovers.Load() != 1 {
+		t.Fatalf("unexpected failover log refreshes on replica 1->0: vb0=%d vb1=%d", vb0Failovers.Load(), vb1Failovers.Load())
+	}
+
+	// Step 3: Increase replicas 0 -> 1 where vb0 gets new replica nodeC and vb1 replica is absent ("").
+	// vb0 must pause (0) until nodeC is observed; vb1 must keep active 600 with slot 1 absent.
+	curTopo = &vbTopology{
+		numReplicas: 1,
+		chains: map[uint16][]string{
+			0: {"nodeA:11210", "nodeC:11210"},
+			1: {"nodeB:11210", ""},
+		},
+	}
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("step 3 reconfigure failed")
+	}
+	if rm.getMinSeqNo(0) != 0 {
+		t.Fatalf("vb0 with unobserved new replica should hold at 0, got %d", rm.getMinSeqNo(0))
+	}
+	if rm.getMinSeqNo(1) != 600 {
+		t.Fatalf("vb1 with absent replica should preserve active watermark 600, got %d", rm.getMinSeqNo(1))
+	}
+	if vb0Failovers.Load() != 1 || vb1Failovers.Load() != 1 {
+		t.Fatalf("unexpected failover log refreshes on replica 0->1: vb0=%d vb1=%d", vb0Failovers.Load(), vb1Failovers.Load())
+	}
+
+	// Allow observes to converge on step 3 so vb0 reaches 490.
+	blockObserve.Store(false)
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("no-op check failed")
+	}
+	rm.runObserveSweep(context.Background(), int(rm.activeGroupID.Load()), nil)
+	if rm.getMinSeqNo(0) != 490 {
+		t.Fatalf("vb0 after observing new replica = %d, want 490", rm.getMinSeqNo(0))
+	}
+
+	// Step 4: NodeB fails over -> vb1 active moves nodeB -> nodeC (new VbUUID 201), while vb0 stays [nodeA, nodeC].
+	// Only vb1 should refresh its failover log and reset active slot; vb0 stays at 490 with 0 failover log calls.
+	blockObserve.Store(true)
+	vb1UUID.Store(201)
+	curTopo = &vbTopology{
+		numReplicas: 1,
+		chains: map[uint16][]string{
+			0: {"nodeA:11210", "nodeC:11210"},
+			1: {"nodeC:11210", ""},
+		},
+	}
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("step 4 reconfigure failed")
+	}
+	waitForRMCount(t, time.Second, func() bool {
+		u, ok := rm.vbUUIDMap.Load().Load(1)
+		return ok && u == 201
+	}, "vb1 failover log did not refresh after active node change")
+
+	if vb0Failovers.Load() != 1 {
+		t.Fatalf("unchanged vb0 should not refresh failover log: got %d calls, want 1", vb0Failovers.Load())
+	}
+	if vb1Failovers.Load() != 2 {
+		t.Fatalf("migrated vb1 failover log calls = %d, want 2", vb1Failovers.Load())
+	}
+	if rm.getMinSeqNo(0) != 490 {
+		t.Fatalf("unchanged vb0 watermark = %d, want 490", rm.getMinSeqNo(0))
+	}
+	if rm.getMinSeqNo(1) != 0 {
+		t.Fatalf("migrated vb1 should reset active watermark to 0 until observed, got %d", rm.getMinSeqNo(1))
+	}
+
+	// Step 5: Non-exact topology fallback safely resets all vBuckets and refreshes all failover logs.
+	curExact = false
+	if !rm.reconfigureWithSnapshot(&gocbcore.ConfigSnapshot{}) {
+		t.Fatal("step 5 non-exact reconfigure failed")
+	}
+	waitForRMCount(t, time.Second, func() bool {
+		return vb0Failovers.Load() == 2 && vb1Failovers.Load() == 3
+	}, "non-exact fallback did not refresh all vBuckets")
+	if rm.getMinSeqNo(0) != 0 || rm.getMinSeqNo(1) != 0 {
+		t.Fatalf("non-exact fallback should reset all watermarks to 0, got vb0=%d vb1=%d", rm.getMinSeqNo(0), rm.getMinSeqNo(1))
+	}
+}
+
+func TestRollbackMitigation_TopologyObserveErrTriggersImmediateConfigWatch(t *testing.T) {
+	rm := newTestObserveRM(func(*models.PersistSeqNo) {})
+
+	for _, topoErr := range []error{gocbcore.ErrInvalidReplica, gocbcore.ErrInvalidServer} {
+		// Drain any prior signal.
+		select {
+		case <-rm.configWatchNotifyCh:
+		default:
+		}
+
+		rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+			cb(nil, topoErr)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		rm.observe(0, 1, 1, 10, &wg)
+		wg.Wait()
+
+		select {
+		case <-rm.configWatchNotifyCh:
+		default:
+			t.Fatalf("expected %v to immediately notify configWatchNotifyCh", topoErr)
+		}
+	}
+}

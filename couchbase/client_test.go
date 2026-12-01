@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/connstr"
@@ -519,4 +520,76 @@ func TestClient_GetVBucketSeqNosWithContext_RetriesTransientErrors(t *testing.T)
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 	})
+}
+
+func TestResolveSeedConfig_PreservesMemdHostsWithoutSRV(t *testing.T) {
+	orig := resolveConnStr
+	t.Cleanup(func() { resolveConnStr = orig })
+
+	t.Run("custom KV port without SRV or HTTP hosts", func(t *testing.T) {
+		resolveConnStr = func(spec connstr.ConnSpec) (connstr.ResolvedConnSpec, error) {
+			return connstr.ResolvedConnSpec{
+				MemdHosts: []connstr.Address{{Host: "127.0.0.1", Port: 12000}},
+			}, nil
+		}
+
+		seed := resolveSeedConfig([]string{"couchbase://127.0.0.1:12000"}, false)
+		if !reflect.DeepEqual(seed.MemdAddrs, []string{"127.0.0.1:12000"}) {
+			t.Fatalf("MemdAddrs = %v, want [127.0.0.1:12000]", seed.MemdAddrs)
+		}
+	})
+
+	t.Run("bare host with secureConnection adjusts default MemdPort to TLS", func(t *testing.T) {
+		resolveConnStr = func(spec connstr.ConnSpec) (connstr.ResolvedConnSpec, error) {
+			return connstr.ResolvedConnSpec{
+				MemdHosts: []connstr.Address{{Host: "cb1.internal", Port: connstr.DefaultMemdPort}},
+				HttpHosts: []connstr.Address{{Host: "cb1.internal", Port: connstr.DefaultHttpPort}},
+			}, nil
+		}
+
+		seed := resolveSeedConfig([]string{"cb1.internal"}, true)
+		wantMemd := []string{"cb1.internal:11207"}
+		if !reflect.DeepEqual(seed.MemdAddrs, wantMemd) {
+			t.Fatalf("MemdAddrs = %v, want %v", seed.MemdAddrs, wantMemd)
+		}
+		wantHTTP := []string{"cb1.internal:18091"}
+		if !reflect.DeepEqual(seed.HTTPAddrs, wantHTTP) {
+			t.Fatalf("HTTPAddrs = %v, want %v", seed.HTTPAddrs, wantHTTP)
+		}
+	})
+}
+
+func TestClient_EmptyExplicitCollectionFilterReturnsErrFilterEmpty(t *testing.T) {
+	reg, err := NewCollectionRegistry(&config.Dcp{
+		ScopeName:       "shop",
+		CollectionNames: []string{"orders"},
+	}, &gocbcore.Manifest{
+		UID: 1,
+		Scopes: []gocbcore.ManifestScope{
+			{UID: 8, Name: "shop", Collections: []gocbcore.ManifestCollection{{UID: 10, Name: "orders"}}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+		DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 2, ScopeID: 8, CollectionID: 10},
+	})
+
+	// Test resolveSeqNoCollectionIDs directly when active collection IDs are empty.
+	c := NewClient(&config.Dcp{Hosts: []string{"h1:8091"}, BucketName: "b"}).(*client)
+	c.SetCollectionRegistry(reg)
+
+	// Without a live dcpAgent, verify buildOpenStreamOptionsFromFilter / resolveSeqNoCollectionIDs invariants.
+	filter := reg.ActiveFilter()
+	if filter.Mode != StreamFilterModeCollections || len(filter.CollectionIDs) != 0 {
+		t.Fatalf("expected empty collections filter, got %+v", filter)
+	}
+	if _, filterErr := buildOpenStreamOptionsForFilter(filter, true); !errors.Is(filterErr, gocbcore.ErrDCPStreamFilterEmpty) {
+		t.Fatalf("buildOpenStreamOptionsForFilter(empty) err = %v, want ErrDCPStreamFilterEmpty", filterErr)
+	}
+	bucketOpts, bucketErr := buildOpenStreamOptionsForFilter(StreamFilter{Mode: StreamFilterModeBucket}, true)
+	if bucketErr != nil || bucketOpts.FilterOptions != nil {
+		t.Fatalf("bucket mode should intentionally keep nil FilterOptions: opts=%+v err=%v", bucketOpts, bucketErr)
+	}
 }

@@ -81,23 +81,25 @@ type collectionReadView struct {
 // tombstone name cache for recently dropped collections/scopes so in-flight
 // events still resolve human-readable names, and maintains active stream filters.
 type CollectionRegistry struct {
-	readView            atomic.Pointer[collectionReadView]
-	scopes              map[uint32]string
-	deletedScopes       map[uint32]string
-	collections         map[uint32]CollectionMeta
-	deletedCollections  map[uint32]CollectionMeta
-	activeCollectionIDs map[uint32]struct{}
-	configuredNames     map[string]struct{}
-	seenEvents          map[systemEventKey]struct{}
-	defaultScopeName    string
-	targetScopeName     string
-	metric              CollectionRegistryMetric
-	manifestUID         uint64
-	mode                StreamFilterMode
-	targetScopeID       uint32
-	targetScopeDeleted  bool
-	collectionsTracked  bool
-	mu                  sync.RWMutex
+	readView                atomic.Pointer[collectionReadView]
+	scopes                  map[uint32]string
+	deletedScopes           map[uint32]string
+	collections             map[uint32]CollectionMeta
+	deletedCollections      map[uint32]CollectionMeta
+	activeCollectionIDs     map[uint32]struct{}
+	configuredNames         map[string]struct{}
+	seenEvents              map[systemEventKey]struct{}
+	defaultScopeName        string
+	targetScopeName         string
+	metric                  CollectionRegistryMetric
+	manifestUID             uint64
+	syncedManifestUID       uint64
+	evictedBelowManifestUID uint64
+	mode                    StreamFilterMode
+	targetScopeID           uint32
+	targetScopeDeleted      bool
+	collectionsTracked      bool
+	mu                      sync.RWMutex
 }
 
 func (r *CollectionRegistry) publishReadViewLocked() {
@@ -181,9 +183,12 @@ func NewCollectionRegistry(
 }
 
 func (r *CollectionRegistry) indexManifestEntriesLocked(manifest *gocbcore.Manifest) *gocbcore.ManifestScope {
+	seenScopes := make(map[uint32]struct{}, len(manifest.Scopes))
+	seenCollections := make(map[uint32]struct{})
 	var matchedScope *gocbcore.ManifestScope
 	for i := range manifest.Scopes {
 		sc := &manifest.Scopes[i]
+		seenScopes[sc.UID] = struct{}{}
 		r.scopes[sc.UID] = sc.Name
 		delete(r.deletedScopes, sc.UID)
 
@@ -192,6 +197,7 @@ func (r *CollectionRegistry) indexManifestEntriesLocked(manifest *gocbcore.Manif
 		}
 
 		for _, col := range sc.Collections {
+			seenCollections[col.UID] = struct{}{}
 			var ttl uint32
 			if col.MaxTTL > 0 {
 				ttl = uint32(col.MaxTTL)
@@ -206,6 +212,20 @@ func (r *CollectionRegistry) indexManifestEntriesLocked(manifest *gocbcore.Manif
 			delete(r.deletedCollections, col.UID)
 		}
 	}
+
+	// Prune scopes and collections absent from the authoritative manifest snapshot.
+	for scopeID, scopeName := range r.scopes {
+		if _, ok := seenScopes[scopeID]; !ok {
+			r.deletedScopes[scopeID] = scopeName
+			delete(r.scopes, scopeID)
+		}
+	}
+	for colID, meta := range r.collections {
+		if _, ok := seenCollections[colID]; !ok {
+			r.deletedCollections[colID] = meta
+			delete(r.collections, colID)
+		}
+	}
 	return matchedScope
 }
 
@@ -214,11 +234,13 @@ func (r *CollectionRegistry) resolveExplicitCollectionsLocked(matchedScope *gocb
 		if strict {
 			return fmt.Errorf("scope %q not found in bucket manifest", r.targetScopeName)
 		}
+		r.targetScopeDeleted = true
 		r.activeCollectionIDs = make(map[uint32]struct{})
 		return nil
 	}
 
 	r.targetScopeID = matchedScope.UID
+	r.targetScopeDeleted = false
 	byName := make(map[string]uint32, len(matchedScope.Collections))
 	for _, col := range matchedScope.Collections {
 		byName[col.Name] = col.UID
@@ -242,9 +264,16 @@ func (r *CollectionRegistry) loadFromManifestLocked(manifest *gocbcore.Manifest,
 		return nil
 	}
 
+	if !strict && manifest.UID < r.manifestUID {
+		return nil
+	}
+
 	if manifest.UID > r.manifestUID {
 		r.manifestUID = manifest.UID
 		r.metric.ManifestUID = manifest.UID
+	}
+	if manifest.UID > r.syncedManifestUID {
+		r.syncedManifestUID = manifest.UID
 	}
 
 	matchedScope := r.indexManifestEntriesLocked(manifest)
@@ -410,18 +439,63 @@ func (r *CollectionRegistry) recordManifestLocked(manifestUID uint64, key system
 		r.manifestUID = manifestUID
 		r.metric.ManifestUID = manifestUID
 	}
+	if manifestUID > 0 && manifestUID <= r.evictedBelowManifestUID {
+		return false
+	}
 	if _, seen := r.seenEvents[key]; seen {
 		return false
 	}
 	if len(r.seenEvents) >= maxSeenSystemEvents {
+		var maxEvicted uint64
 		for k := range r.seenEvents {
 			if k.manifestUID < r.manifestUID {
+				if k.manifestUID > maxEvicted {
+					maxEvicted = k.manifestUID
+				}
 				delete(r.seenEvents, k)
 			}
+		}
+		if maxEvicted > r.evictedBelowManifestUID {
+			r.evictedBelowManifestUID = maxEvicted
 		}
 	}
 	r.seenEvents[key] = struct{}{}
 	return true
+}
+
+func (r *CollectionRegistry) shouldTombstoneCollectionCreationLocked(
+	ev models.DcpCollectionCreation,
+	meta CollectionMeta,
+	alreadyActive bool,
+) bool {
+	_, alreadyDeleted := r.deletedCollections[ev.CollectionID]
+	_, scopeDeleted := r.deletedScopes[ev.ScopeID]
+	historicalMissing := r.syncedManifestUID > 0 && ev.ManifestUID > 0 && ev.ManifestUID <= r.syncedManifestUID && !alreadyActive
+	if !alreadyDeleted && !scopeDeleted && !historicalMissing {
+		return false
+	}
+	if !alreadyDeleted {
+		r.deletedCollections[ev.CollectionID] = meta
+		r.publishReadViewLocked()
+	}
+	return true
+}
+
+func (r *CollectionRegistry) activateCollectionLocked(scopeID, collectionID uint32, colName string) {
+	switch r.mode {
+	case StreamFilterModeBucket:
+		r.activeCollectionIDs[collectionID] = struct{}{}
+	case StreamFilterModeScope:
+		if scopeID == r.targetScopeID && !r.targetScopeDeleted {
+			r.activeCollectionIDs[collectionID] = struct{}{}
+		}
+	case StreamFilterModeCollections:
+		if scopeID == r.targetScopeID && !r.targetScopeDeleted {
+			if _, watched := r.configuredNames[colName]; watched {
+				r.activeCollectionIDs[collectionID] = struct{}{}
+			}
+		}
+	}
 }
 
 func (r *CollectionRegistry) ApplyCollectionCreated(ev models.DcpCollectionCreation) (models.DcpCollectionCreation, bool) {
@@ -438,33 +512,6 @@ func (r *CollectionRegistry) ApplyCollectionCreated(ev models.DcpCollectionCreat
 	}
 	scopeName := r.resolveScopeLocked(ev.ScopeID)
 
-	meta := CollectionMeta{
-		ID:        ev.CollectionID,
-		Name:      colName,
-		ScopeID:   ev.ScopeID,
-		ScopeName: scopeName,
-		MaxTTL:    ev.Ttl,
-	}
-	r.collections[ev.CollectionID] = meta
-	delete(r.deletedCollections, ev.CollectionID)
-
-	switch r.mode {
-	case StreamFilterModeBucket:
-		r.activeCollectionIDs[ev.CollectionID] = struct{}{}
-	case StreamFilterModeScope:
-		if ev.ScopeID == r.targetScopeID {
-			r.activeCollectionIDs[ev.CollectionID] = struct{}{}
-		}
-	case StreamFilterModeCollections:
-		if ev.ScopeID == r.targetScopeID {
-			if _, watched := r.configuredNames[colName]; watched {
-				r.activeCollectionIDs[ev.CollectionID] = struct{}{}
-			}
-		}
-	}
-	r.metric.ActiveCollections = len(r.activeCollectionIDs)
-	r.publishReadViewLocked()
-
 	ev.ScopeName = scopeName
 	ev.CollectionName = colName
 
@@ -477,6 +524,33 @@ func (r *CollectionRegistry) ApplyCollectionCreated(ev models.DcpCollectionCreat
 	if first {
 		r.metric.CollectionCreated++
 	}
+
+	meta := CollectionMeta{
+		ID:        ev.CollectionID,
+		Name:      colName,
+		ScopeID:   ev.ScopeID,
+		ScopeName: scopeName,
+		MaxTTL:    ev.Ttl,
+	}
+
+	// Couchbase never reuses CollectionIDs. Never resurrect a collection that has
+	// already been deleted, belongs to a deleted scope, or predates the synced
+	// manifest snapshot without existing in it.
+	_, alreadyActive := r.collections[ev.CollectionID]
+	if r.shouldTombstoneCollectionCreationLocked(ev, meta, alreadyActive) {
+		return ev, first
+	}
+
+	if !first && alreadyActive {
+		return ev, false
+	}
+
+	r.collections[ev.CollectionID] = meta
+	delete(r.deletedCollections, ev.CollectionID)
+	r.activateCollectionLocked(ev.ScopeID, ev.CollectionID, colName)
+	r.metric.ActiveCollections = len(r.activeCollectionIDs)
+	r.publishReadViewLocked()
+
 	return ev, first
 }
 
@@ -500,6 +574,12 @@ func (r *CollectionRegistry) ApplyCollectionDeleted(ev models.DcpCollectionDelet
 	} else {
 		scopeName = r.resolveScopeLocked(ev.ScopeID)
 		colName = ev.CollectionName
+		r.deletedCollections[ev.CollectionID] = CollectionMeta{
+			ID:        ev.CollectionID,
+			Name:      colName,
+			ScopeID:   ev.ScopeID,
+			ScopeName: scopeName,
+		}
 	}
 
 	delete(r.activeCollectionIDs, ev.CollectionID)
@@ -558,10 +638,21 @@ func (r *CollectionRegistry) ApplyCollectionModified(ev models.DcpCollectionModi
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	first := r.recordManifestLocked(ev.ManifestUID, systemEventKey{
+		manifestUID:  ev.ManifestUID,
+		collectionID: ev.CollectionID,
+		kind:         sysEventCollectionModified,
+	})
+	if first {
+		r.metric.CollectionModified++
+	}
+
 	if meta, ok := r.collections[ev.CollectionID]; ok {
-		meta.MaxTTL = ev.Ttl
-		r.collections[ev.CollectionID] = meta
-		r.publishReadViewLocked()
+		if first && (ev.ManifestUID == 0 || ev.ManifestUID >= r.syncedManifestUID) {
+			meta.MaxTTL = ev.Ttl
+			r.collections[ev.CollectionID] = meta
+			r.publishReadViewLocked()
+		}
 		ev.ScopeName = meta.ScopeName
 		ev.CollectionName = meta.Name
 	} else if meta, ok := r.deletedCollections[ev.CollectionID]; ok {
@@ -571,14 +662,6 @@ func (r *CollectionRegistry) ApplyCollectionModified(ev models.DcpCollectionModi
 		ev.ScopeName = r.defaultScopeName
 	}
 
-	first := r.recordManifestLocked(ev.ManifestUID, systemEventKey{
-		manifestUID:  ev.ManifestUID,
-		collectionID: ev.CollectionID,
-		kind:         sysEventCollectionModified,
-	})
-	if first {
-		r.metric.CollectionModified++
-	}
 	return ev, first
 }
 
@@ -594,15 +677,6 @@ func (r *CollectionRegistry) ApplyScopeCreated(ev models.DcpScopeCreation) (mode
 	if scopeName == "" {
 		scopeName = ev.ScopeName
 	}
-	r.scopes[ev.ScopeID] = scopeName
-	delete(r.deletedScopes, ev.ScopeID)
-
-	if r.mode == StreamFilterModeScope && scopeName == r.targetScopeName {
-		r.targetScopeID = ev.ScopeID
-		r.targetScopeDeleted = false
-	}
-	r.publishReadViewLocked()
-
 	ev.ScopeName = scopeName
 
 	first := r.recordManifestLocked(ev.ManifestUID, systemEventKey{
@@ -613,6 +687,33 @@ func (r *CollectionRegistry) ApplyScopeCreated(ev models.DcpScopeCreation) (mode
 	if first {
 		r.metric.ScopeCreated++
 	}
+
+	_, alreadyActive := r.scopes[ev.ScopeID]
+	_, alreadyDeleted := r.deletedScopes[ev.ScopeID]
+	historicalMissing := r.syncedManifestUID > 0 && ev.ManifestUID > 0 && ev.ManifestUID <= r.syncedManifestUID && !alreadyActive
+	if alreadyDeleted || historicalMissing {
+		if !alreadyDeleted {
+			r.deletedScopes[ev.ScopeID] = scopeName
+			r.publishReadViewLocked()
+		}
+		return ev, first
+	}
+
+	if !first && alreadyActive {
+		return ev, false
+	}
+
+	r.scopes[ev.ScopeID] = scopeName
+	delete(r.deletedScopes, ev.ScopeID)
+
+	if (r.mode == StreamFilterModeScope || r.mode == StreamFilterModeCollections) && scopeName == r.targetScopeName {
+		if r.targetScopeDeleted || ev.ScopeID >= r.targetScopeID {
+			r.targetScopeID = ev.ScopeID
+			r.targetScopeDeleted = false
+		}
+	}
+	r.publishReadViewLocked()
+
 	return ev, first
 }
 
@@ -628,7 +729,7 @@ func (r *CollectionRegistry) ApplyScopeDeleted(ev models.DcpScopeDeletion) (mode
 	r.deletedScopes[ev.ScopeID] = scopeName
 	delete(r.scopes, ev.ScopeID)
 
-	if r.mode == StreamFilterModeScope && ev.ScopeID == r.targetScopeID {
+	if (r.mode == StreamFilterModeScope || r.mode == StreamFilterModeCollections) && ev.ScopeID == r.targetScopeID {
 		r.targetScopeDeleted = true
 	}
 

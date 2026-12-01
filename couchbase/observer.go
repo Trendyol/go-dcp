@@ -140,6 +140,7 @@ type observer struct {
 	reusableExpiration       models.ExpirationEvent
 	failoverLog              atomic.Pointer[[]gocbcore.FailoverEntry]
 	vbUUID                   atomic.Uint64
+	streamGenAtomic          atomic.Uint64
 	persistSeqNoAtomic       atomic.Uint64
 	totalMutations           atomic.Uint64
 	totalDeletions           atomic.Uint64
@@ -151,6 +152,7 @@ type observer struct {
 	latestSeqNo              uint64
 	osoMaxSeqNo              uint64
 	persistMu                sync.RWMutex
+	eventMu                  sync.Mutex
 	catchupMu                sync.Mutex
 	closeOnce                sync.Once
 	vbID                     uint16
@@ -243,25 +245,32 @@ func (so *observer) IsStaleOffset(
 	if currentVbUUID == candidateVbUUID {
 		return currentSeqNo > candidateSeqNo
 	}
-	if currentSeqNo <= candidateSeqNo {
-		return false
-	}
-	logPtr := so.failoverLog.Load()
-	if logPtr == nil || len(*logPtr) < 2 {
-		return false
-	}
-	entries := *logPtr
-	curIdx, candIdx := -1, -1
-	for i, e := range entries {
-		if e.VbUUID == currentVbUUID && curIdx == -1 {
-			curIdx = i
+	if logPtr := so.failoverLog.Load(); logPtr != nil && len(*logPtr) >= 2 {
+		entries := *logPtr
+		curIdx, candIdx := -1, -1
+		for i, e := range entries {
+			if e.VbUUID == currentVbUUID && curIdx == -1 {
+				curIdx = i
+			}
+			if e.VbUUID == candidateVbUUID && candIdx == -1 {
+				candIdx = i
+			}
 		}
-		if e.VbUUID == candidateVbUUID && candIdx == -1 {
-			candIdx = i
+		// Failover log is newest-first: smaller index means a newer epoch on the same history.
+		if curIdx != -1 && candIdx != -1 {
+			return curIdx < candIdx
 		}
 	}
-	// Failover log is newest-first: smaller index means a newer epoch on the same history.
-	return curIdx != -1 && candIdx != -1 && curIdx < candIdx
+	if candidateVbUUID != 0 {
+		so.persistMu.RLock()
+		_, candRetired := so.retiredVbUUIDs[candidateVbUUID]
+		_, curRetired := so.retiredVbUUIDs[currentVbUUID]
+		so.persistMu.RUnlock()
+		if candRetired && !curRetired {
+			return true
+		}
+	}
+	return false
 }
 
 func (so *observer) notifyPersist() {
@@ -278,13 +287,13 @@ func (so *observer) SetCatchup(seqNo gocbcore.SeqNo) {
 	so.catchupMu.Unlock()
 }
 
-func (so *observer) checkPersistSeqNo(seqNo uint64) (ready bool, drop bool) {
-	if so.closed.Load() || so.branchInvalidatedAtomic.Load() {
+func (so *observer) checkPersistSeqNoAt(seqNo uint64, expectedGen uint64) (ready bool, drop bool) {
+	if so.closed.Load() || so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != expectedGen {
 		return true, true
 	}
 
 	pSeq := so.persistSeqNoAtomic.Load()
-	if so.branchInvalidatedAtomic.Load() {
+	if so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != expectedGen {
 		return true, true
 	}
 	return seqNo <= pSeq, false
@@ -332,8 +341,8 @@ func (so *observer) completeCatchupIfReached(seqNo uint64) {
 	}
 }
 
-func (so *observer) waitRollbackMitigation(seqNo uint64) bool {
-	if ready, drop := so.checkPersistSeqNo(seqNo); ready {
+func (so *observer) waitRollbackMitigation(seqNo uint64, expectedGen uint64) bool {
+	if ready, drop := so.checkPersistSeqNoAt(seqNo, expectedGen); ready {
 		return !drop
 	}
 
@@ -346,7 +355,7 @@ func (so *observer) waitRollbackMitigation(seqNo uint64) bool {
 	defer timer.Stop()
 
 	for {
-		if ready, drop := so.checkPersistSeqNo(seqNo); ready {
+		if ready, drop := so.checkPersistSeqNoAt(seqNo, expectedGen); ready {
 			return !drop
 		}
 
@@ -360,16 +369,16 @@ func (so *observer) waitRollbackMitigation(seqNo uint64) bool {
 	}
 }
 
-func (so *observer) isActiveForSeqNo(seqNo uint64) bool {
-	if so.closed.Load() {
+func (so *observer) isActiveForSeqNoAt(seqNo uint64, expectedGen uint64) bool {
+	if so.closed.Load() || so.streamGenAtomic.Load() != expectedGen {
 		return false
 	}
 
 	if !so.config.RollbackMitigation.Disabled {
-		if !so.waitRollbackMitigation(seqNo) {
+		if !so.waitRollbackMitigation(seqNo, expectedGen) {
 			return false
 		}
-		if so.closed.Load() {
+		if so.closed.Load() || so.streamGenAtomic.Load() != expectedGen {
 			return false
 		}
 	}
@@ -383,14 +392,27 @@ func (so *observer) recordOSOSeqNo(seqNo uint64) {
 	}
 }
 
-func (so *observer) canForward(seqNo uint64, isControl bool) bool {
-	if !so.isActiveForSeqNo(seqNo) {
+// enterEvent acquires eventMu after rollback mitigation wait completes and
+// verifies the stream generation is unchanged, returning false if the event
+// must be dropped (closed, invalidated, or superseded by End/SetVbUUID).
+func (so *observer) enterEvent(seqNo uint64, isControl bool) bool {
+	gen := so.streamGenAtomic.Load()
+	if !so.isActiveForSeqNoAt(seqNo, gen) {
+		return false
+	}
+
+	so.eventMu.Lock()
+	if so.closed.Load() || so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != gen {
+		so.eventMu.Unlock()
 		return false
 	}
 
 	so.recordOSOSeqNo(seqNo)
-
-	return isControl || !so.needCatchup(seqNo)
+	if !isControl && so.needCatchup(seqNo) {
+		so.eventMu.Unlock()
+		return false
+	}
+	return true
 }
 
 func (so *observer) isBeforeSkipWindow(eventTime time.Time) bool {
@@ -505,9 +527,10 @@ func (so *observer) sendOrSkip(args models.ListenerArgs, eventName string) bool 
 }
 
 func (so *observer) SnapshotMarker(event models.DcpSnapshotMarker) {
-	if !so.canForward(event.StartSeqNo, true) {
+	if !so.enterEvent(event.StartSeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	so.inOSOSnapshot = false
 	so.osoMaxSeqNo = 0
@@ -800,9 +823,10 @@ func (so *observer) handleLegacyExpiration(event gocbcore.DcpExpiration, eventTi
 }
 
 func (so *observer) Mutation(event gocbcore.DcpMutation) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.enterEvent(event.SeqNo, false) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
@@ -819,9 +843,10 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) {
 }
 
 func (so *observer) Deletion(event gocbcore.DcpDeletion) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.enterEvent(event.SeqNo, false) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
@@ -838,9 +863,10 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) {
 }
 
 func (so *observer) Expiration(event gocbcore.DcpExpiration) {
-	if !so.canForward(event.SeqNo, false) {
+	if !so.enterEvent(event.SeqNo, false) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
@@ -857,8 +883,22 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) {
 }
 
 func (so *observer) End(event models.DcpStreamEnd, err error) {
+	// Invalidate the ended stream generation before clearing per-stream state so
+	// any concurrent dcpProc callback wakes from waitRollbackMitigation and drops
+	// instead of panicking on OSO state or emitting stale events under a reopened VbUUID.
+	so.persistMu.Lock()
+	so.streamGen++
+	so.streamGenAtomic.Store(so.streamGen)
+	so.branchInvalidated = true
+	so.branchInvalidatedAtomic.Store(true)
+	so.persistMu.Unlock()
+	so.notifyPersist()
+
+	so.eventMu.Lock()
 	so.inOSOSnapshot = false
 	so.osoMaxSeqNo = 0
+	so.currentSnapshot = nil
+	so.eventMu.Unlock()
 
 	if so.endClosed.Load() {
 		return
@@ -871,9 +911,10 @@ func (so *observer) End(event models.DcpStreamEnd, err error) {
 }
 
 func (so *observer) CreateCollection(event gocbcore.DcpCollectionCreation) {
-	if !so.canForward(event.SeqNo, true) {
+	if !so.enterEvent(event.SeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
 		colName := string(event.Key)
@@ -893,9 +934,10 @@ func (so *observer) CreateCollection(event gocbcore.DcpCollectionCreation) {
 }
 
 func (so *observer) DeleteCollection(event gocbcore.DcpCollectionDeletion) {
-	if !so.canForward(event.SeqNo, true) {
+	if !so.enterEvent(event.SeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
 		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
@@ -912,9 +954,10 @@ func (so *observer) DeleteCollection(event gocbcore.DcpCollectionDeletion) {
 }
 
 func (so *observer) FlushCollection(event gocbcore.DcpCollectionFlush) {
-	if !so.canForward(event.SeqNo, true) {
+	if !so.enterEvent(event.SeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
 		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
@@ -931,9 +974,10 @@ func (so *observer) FlushCollection(event gocbcore.DcpCollectionFlush) {
 }
 
 func (so *observer) CreateScope(event gocbcore.DcpScopeCreation) {
-	if !so.canForward(event.SeqNo, true) {
+	if !so.enterEvent(event.SeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
 		scopeName := string(event.Key)
@@ -952,9 +996,10 @@ func (so *observer) CreateScope(event gocbcore.DcpScopeCreation) {
 }
 
 func (so *observer) DeleteScope(event gocbcore.DcpScopeDeletion) {
-	if !so.canForward(event.SeqNo, true) {
+	if !so.enterEvent(event.SeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
 		so.sendOrSkip(models.ListenerArgs{
@@ -969,9 +1014,10 @@ func (so *observer) DeleteScope(event gocbcore.DcpScopeDeletion) {
 }
 
 func (so *observer) ModifyCollection(event gocbcore.DcpCollectionModification) {
-	if !so.canForward(event.SeqNo, true) {
+	if !so.enterEvent(event.SeqNo, true) {
 		return
 	}
+	defer so.eventMu.Unlock()
 
 	if so.IsInSnapshotMarker(event.SeqNo) {
 		scopeName, colName := so.resolveScopeAndCollection(event.CollectionID)
@@ -988,12 +1034,18 @@ func (so *observer) ModifyCollection(event gocbcore.DcpCollectionModification) {
 }
 
 func (so *observer) OSOSnapshot(event gocbcore.DcpOSOSnapshot) {
-	if so.closed.Load() {
+	gen := so.streamGenAtomic.Load()
+	if so.closed.Load() || so.branchInvalidatedAtomic.Load() {
 		return
 	}
 
 	switch event.SnapshotType {
 	case models.OSOSnapshotStart:
+		so.eventMu.Lock()
+		defer so.eventMu.Unlock()
+		if so.closed.Load() || so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != gen {
+			return
+		}
 		so.inOSOSnapshot = true
 		so.osoMaxSeqNo = 0
 		so.currentSnapshot = nil
@@ -1005,15 +1057,30 @@ func (so *observer) OSOSnapshot(event gocbcore.DcpOSOSnapshot) {
 			InOSOSnapshot: true,
 		}, eventNameOSOSnapshot)
 	case models.OSOSnapshotEnd:
+		so.eventMu.Lock()
+		if so.closed.Load() || so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != gen {
+			so.eventMu.Unlock()
+			return
+		}
 		maxSeq := so.osoMaxSeqNo
 		so.inOSOSnapshot = false
 		so.osoMaxSeqNo = 0
+		so.eventMu.Unlock()
+
+		if maxSeq > 0 {
+			if !so.isActiveForSeqNoAt(maxSeq, gen) {
+				return
+			}
+		}
+
+		so.eventMu.Lock()
+		defer so.eventMu.Unlock()
+		if so.closed.Load() || so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != gen {
+			return
+		}
 
 		var endOffset *models.Offset
 		if maxSeq > 0 {
-			if !so.isActiveForSeqNo(maxSeq) {
-				return
-			}
 			so.completeCatchupIfReached(maxSeq)
 			so.currentSnapshot = &models.SnapshotMarker{
 				StartSeqNo: maxSeq,
@@ -1030,6 +1097,11 @@ func (so *observer) OSOSnapshot(event gocbcore.DcpOSOSnapshot) {
 			},
 		}, eventNameOSOSnapshot)
 	default:
+		so.eventMu.Lock()
+		defer so.eventMu.Unlock()
+		if so.closed.Load() || so.branchInvalidatedAtomic.Load() || so.streamGenAtomic.Load() != gen {
+			return
+		}
 		logger.Log.Warn("unknown oso snapshot type", "vbID", so.vbID, "snapshotType", event.SnapshotType)
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpOSOSnapshot{
@@ -1040,10 +1112,16 @@ func (so *observer) OSOSnapshot(event gocbcore.DcpOSOSnapshot) {
 }
 
 func (so *observer) SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced) {
+	so.eventMu.Lock()
+	inOSO := so.inOSOSnapshot
+	so.eventMu.Unlock()
+
+	if !so.enterEvent(advanced.SeqNo, inOSO) {
+		return
+	}
+	defer so.eventMu.Unlock()
+
 	if so.inOSOSnapshot {
-		if !so.canForward(advanced.SeqNo, true) {
-			return
-		}
 		so.sendOrSkip(models.ListenerArgs{
 			Event: models.InternalDcpSeqNoAdvance{
 				DcpSeqNoAdvanced: &advanced,
@@ -1051,10 +1129,6 @@ func (so *observer) SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced) {
 			},
 			InOSOSnapshot: true,
 		}, eventNameSeqNoAdvance)
-		return
-	}
-
-	if !so.canForward(advanced.SeqNo, false) {
 		return
 	}
 
@@ -1192,6 +1266,7 @@ func (so *observer) Close() {
 func (so *observer) SetVbUUID(vbUUID gocbcore.VbUUID) {
 	so.persistMu.Lock()
 	so.streamGen++
+	so.streamGenAtomic.Store(so.streamGen)
 	prev := gocbcore.VbUUID(so.vbUUID.Swap(uint64(vbUUID)))
 	if prev != vbUUID {
 		so.failoverLog.Store(nil)

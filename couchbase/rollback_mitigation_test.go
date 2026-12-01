@@ -664,3 +664,68 @@ func TestRollbackMitigation_TopologyObserveErrTriggersImmediateConfigWatch(t *te
 		}
 	}
 }
+
+func TestRollbackMitigation_DeadNodeDoesNotStarveHealthyNodes(t *testing.T) {
+	// 150 vBuckets across 3 nodes: first 100 on dead node N3 (which hangs until ctx cancel),
+	// last 50 on healthy nodes N1 and N2. Previously, N3 filled the shared semaphore and
+	// deterministically starved N1/N2 on every sweep.
+	const totalVBs = 150
+	vbIDs := make([]uint16, totalVBs)
+	chains := make(map[uint16][]string, totalVBs)
+	for i := range totalVBs {
+		vb := uint16(i)
+		vbIDs[i] = vb
+		switch {
+		case i < 100:
+			chains[vb] = []string{"n3:11210"}
+		case i < 125:
+			chains[vb] = []string{"n1:11210"}
+		default:
+			chains[vb] = []string{"n2:11210"}
+		}
+	}
+
+	var healthyObserved atomic.Int32
+	rm := newTestObserveRM(func(p *models.PersistSeqNo) {
+		if p.VbID >= 100 {
+			healthyObserved.Add(1)
+		}
+	})
+	rm.vbIds = vbIDs
+	rm.observeSem = make(chan struct{}, 16)
+	rm.extractTopoFn = func(_ *gocbcore.ConfigSnapshot, _ []uint16) (*vbTopology, bool, error) {
+		return &vbTopology{numReplicas: 0, chains: chains}, true, nil
+	}
+
+	persisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](totalVBs)
+	vbUUIDs := wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](totalVBs)
+	for _, vb := range vbIDs {
+		persisted.Store(vb, []*vbUUIDAndSeqNo{{}})
+		vbUUIDs.Store(vb, gocbcore.VbUUID(1000+vb))
+	}
+	rm.persistedSeqNos.Store(persisted)
+	rm.vbUUIDMap.Store(vbUUIDs)
+	rm.topologyChainsAtomic.Store(&chains)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	rm.observeVbFn = func(vbID uint16, _ int, vbUUID gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		if vbID < 100 {
+			// Simulate blackholed node N3 hanging until sweep context cancels.
+			go func() {
+				<-ctx.Done()
+				cb(nil, ctx.Err())
+			}()
+			return
+		}
+		// Healthy nodes N1 and N2 respond immediately.
+		cb(&gocbcore.ObserveVbResult{VbUUID: vbUUID, PersistSeqNo: 42}, nil)
+	}
+
+	rm.runObserveSweep(ctx, 1, make(chan struct{}))
+
+	if got := healthyObserved.Load(); got != 50 {
+		t.Fatalf("expected all 50 healthy-node vBuckets observed despite dead N3, got %d", got)
+	}
+}

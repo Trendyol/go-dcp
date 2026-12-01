@@ -264,10 +264,13 @@ type rollbackMitigation struct {
 	observeVbFn                 func(vbID uint16, replica int, vbUUID gocbcore.VbUUID, callback func(*gocbcore.ObserveVbResult, error))
 	extractTopoFn               func(snapshot *gocbcore.ConfigSnapshot, vbIDs []uint16) (*vbTopology, bool, error)
 	topologyChains              map[uint16][]string
+	topologyChainsAtomic        atomic.Pointer[map[uint16][]string]
 	vbIds                       []uint16
 	topologyReplicas            int
 	lifecycleMu                 sync.Mutex
 	activeGroupID               atomic.Int64
+	sweepCursor                 atomic.Uint64
+	failoverLogCursor           atomic.Uint64
 	closed                      atomic.Bool
 }
 
@@ -489,57 +492,64 @@ func newStopContext(stopCh <-chan struct{}) (context.Context, context.CancelFunc
 	return ctx, cancel
 }
 
-func (r *rollbackMitigation) observeVBReplicas(
+type observeTask struct {
+	vbUUID  gocbcore.VbUUID
+	replica int
+	vbID    uint16
+}
+
+func (r *rollbackMitigation) serverKeyFor(chains map[uint16][]string, vbID uint16, replicaIdx int) string {
+	if chains != nil {
+		if chain := chains[vbID]; replicaIdx >= 0 && replicaIdx < len(chain) && chain[replicaIdx] != "" {
+			return chain[replicaIdx]
+		}
+	}
+	return fmt.Sprintf("replica:%d", replicaIdx)
+}
+
+func (r *rollbackMitigation) dispatchObserveTask(
 	sweepCtx context.Context,
 	stopCh <-chan struct{},
 	sem chan struct{},
 	wg *sync.WaitGroup,
 	groupID int,
-	vbID uint16,
-	vbUUID gocbcore.VbUUID,
-	replicas []*vbUUIDAndSeqNo,
+	task observeTask,
 ) bool {
-	for idx, replica := range replicas {
-		if replica.IsAbsent() {
-			continue
-		}
-
-		if r.closed.Load() || int(r.activeGroupID.Load()) != groupID {
-			logger.Log.Debug(
-				"closed or groupID changed on startObserve",
-				"closed", r.closed.Load(),
-				"activeGroupID", r.activeGroupID.Load(),
-				"groupID", groupID,
-			)
-			return false
-		}
-
-		select {
-		case sem <- struct{}{}:
-		case <-sweepCtx.Done():
-			return false
-		case <-stopCh:
-			return false
-		}
-
-		wg.Add(1)
-		st := acquireObserveOp()
-		st.r = r
-		st.wg = wg
-		st.sem = sem
-		st.onDone = nil
-		st.vbID = vbID
-		st.replica = idx
-		st.groupID = groupID
-		st.vbUUID = vbUUID
-		st.op = nil
-		st.stopCxl = nil
-		st.done = false
-		st.finished = false
-		st.waitingRegister = false
-		st.poolable = true
-		r.startObserveOp(sweepCtx, st)
+	if r.closed.Load() || int(r.activeGroupID.Load()) != groupID {
+		logger.Log.Debug(
+			"closed or groupID changed on startObserve",
+			"closed", r.closed.Load(),
+			"activeGroupID", r.activeGroupID.Load(),
+			"groupID", groupID,
+		)
+		return false
 	}
+
+	select {
+	case sem <- struct{}{}:
+	case <-sweepCtx.Done():
+		return false
+	case <-stopCh:
+		return false
+	}
+
+	wg.Add(1)
+	st := acquireObserveOp()
+	st.r = r
+	st.wg = wg
+	st.sem = sem
+	st.onDone = nil
+	st.vbID = task.vbID
+	st.replica = task.replica
+	st.groupID = groupID
+	st.vbUUID = task.vbUUID
+	st.op = nil
+	st.stopCxl = nil
+	st.done = false
+	st.finished = false
+	st.waitingRegister = false
+	st.poolable = true
+	r.startObserveOp(sweepCtx, st)
 	return true
 }
 
@@ -550,13 +560,28 @@ func (r *rollbackMitigation) runObserveSweep(ctx context.Context, groupID int, s
 		return
 	}
 
-	sweepCtx, sweepCancel := context.WithTimeout(ctx, rollbackMitigationObserveTimeout)
-	defer sweepCancel()
+	var chains map[uint16][]string
+	if cp := r.topologyChainsAtomic.Load(); cp != nil {
+		chains = *cp
+	}
 
-	var wg sync.WaitGroup
-	sem := r.observeSem
-	if sem == nil {
-		sem = make(chan struct{}, rollbackMitigationMaxObserveConc)
+	byServer := make(map[string][]observeTask)
+	collectVB := func(vbID uint16, replicas []*vbUUIDAndSeqNo) {
+		vbUUID, loaded := vbUUIDMap.Load(vbID)
+		if !loaded {
+			return
+		}
+		for idx, replica := range replicas {
+			if replica.IsAbsent() {
+				continue
+			}
+			key := r.serverKeyFor(chains, vbID, idx)
+			byServer[key] = append(byServer[key], observeTask{
+				vbID:    vbID,
+				replica: idx,
+				vbUUID:  vbUUID,
+			})
+		}
 	}
 
 	if len(r.vbIds) > 0 {
@@ -565,25 +590,51 @@ func (r *rollbackMitigation) runObserveSweep(ctx context.Context, groupID int, s
 			if !ok {
 				continue
 			}
-			vbUUID, loaded := vbUUIDMap.Load(vbID)
-			if !loaded {
-				continue
-			}
-			if !r.observeVBReplicas(sweepCtx, stopCh, sem, &wg, groupID, vbID, vbUUID, replicas) {
-				break
-			}
+			collectVB(vbID, replicas)
 		}
 	} else {
 		persisted.Range(func(vbID uint16, replicas []*vbUUIDAndSeqNo) bool {
-			vbUUID, loaded := vbUUIDMap.Load(vbID)
-			if !loaded {
-				return true
-			}
-			return r.observeVBReplicas(sweepCtx, stopCh, sem, &wg, groupID, vbID, vbUUID, replicas)
+			collectVB(vbID, replicas)
+			return true
 		})
 	}
 
-	wg.Wait()
+	if len(byServer) == 0 {
+		return
+	}
+
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, rollbackMitigationObserveTimeout)
+	defer sweepCancel()
+
+	maxTotalConc := rollbackMitigationMaxObserveConc
+	if r.observeSem != nil && cap(r.observeSem) > 0 {
+		maxTotalConc = cap(r.observeSem)
+	}
+	perServerConc := max(maxTotalConc/len(byServer), 1)
+	if len(byServer) > 1 && perServerConc > 32 {
+		perServerConc = 32
+	}
+
+	cursor := r.sweepCursor.Add(1) - 1
+	var serverWG sync.WaitGroup
+	for _, tasks := range byServer {
+		serverWG.Add(1)
+		go func(serverTasks []observeTask) {
+			defer serverWG.Done()
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, perServerConc)
+			n := len(serverTasks)
+			start := int(cursor % uint64(n))
+			for i := range n {
+				task := serverTasks[(start+i)%n]
+				if !r.dispatchObserveTask(sweepCtx, stopCh, sem, &wg, groupID, task) {
+					break
+				}
+			}
+			wg.Wait()
+		}(tasks)
+	}
+	serverWG.Wait()
 }
 
 func (r *rollbackMitigation) startObserve(groupID int, stopCh <-chan struct{}, doneCh chan<- struct{}) {
@@ -749,55 +800,80 @@ func (r *rollbackMitigation) loadVbUUIDsFor(ctx context.Context, refreshVBs []ui
 		return nil
 	}
 
-	// Bound the entire failover-log load pass so a blackholed node cannot delay
-	// healthy vBucket observation across sequential per-vBucket timeout batches.
+	// Bound the entire failover-log load pass and isolate per-server concurrency
+	// with a rotating cursor so a blackholed KV node cannot starve healthy nodes.
 	passCtx, passCancel := context.WithTimeout(ctx, rollbackMitigationFailoverLogTimeout)
 	defer passCancel()
 
-	var (
-		wg      sync.WaitGroup
-		errMu   sync.Mutex
-		loadErr error
-		sem     = make(chan struct{}, rollbackMitigationMaxFailoverLogConc)
-	)
-
-loop:
-	for _, vbID := range targets {
-		select {
-		case sem <- struct{}{}:
-		case <-passCtx.Done():
-			errMu.Lock()
-			if loadErr == nil {
-				loadErr = passCtx.Err()
-			}
-			errMu.Unlock()
-			break loop
-		}
-
-		wg.Add(1)
-		go func(vb uint16) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			if passCtx.Err() != nil {
-				errMu.Lock()
-				if loadErr == nil {
-					loadErr = passCtx.Err()
-				}
-				errMu.Unlock()
-				return
-			}
-			if err := r.loadVbUUIDWithContext(passCtx, vb); err != nil {
-				errMu.Lock()
-				if loadErr == nil {
-					loadErr = err
-				}
-				errMu.Unlock()
-			}
-		}(vbID)
+	var chains map[uint16][]string
+	if cp := r.topologyChainsAtomic.Load(); cp != nil {
+		chains = *cp
 	}
 
-	wg.Wait()
+	byServer := make(map[string][]uint16)
+	for _, vbID := range targets {
+		key := r.serverKeyFor(chains, vbID, 0)
+		byServer[key] = append(byServer[key], vbID)
+	}
+
+	perServerConc := max(rollbackMitigationMaxFailoverLogConc/len(byServer), 1)
+	if len(byServer) > 1 && perServerConc > 16 {
+		perServerConc = 16
+	}
+
+	cursor := r.failoverLogCursor.Add(1) - 1
+	var (
+		serverWG sync.WaitGroup
+		errMu    sync.Mutex
+		loadErr  error
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		if loadErr == nil {
+			loadErr = err
+		}
+		errMu.Unlock()
+	}
+
+	for _, serverTargets := range byServer {
+		serverWG.Add(1)
+		go func(vbs []uint16) {
+			defer serverWG.Done()
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, perServerConc)
+			n := len(vbs)
+			start := int(cursor % uint64(n))
+
+		loop:
+			for i := range n {
+				vbID := vbs[(start+i)%n]
+				select {
+				case sem <- struct{}{}:
+				case <-passCtx.Done():
+					recordErr(passCtx.Err())
+					break loop
+				}
+
+				wg.Add(1)
+				go func(vb uint16) {
+					defer wg.Done()
+					defer func() { <-sem }()
+
+					if passCtx.Err() != nil {
+						recordErr(passCtx.Err())
+						return
+					}
+					if err := r.loadVbUUIDWithContext(passCtx, vb); err != nil {
+						recordErr(err)
+					}
+				}(vbID)
+			}
+
+			wg.Wait()
+		}(serverTargets)
+	}
+
+	serverWG.Wait()
 	if loadErr != nil && !errors.Is(loadErr, context.Canceled) {
 		logger.Log.Error("error while load vbuuid map", "error", loadErr)
 	}
@@ -964,6 +1040,8 @@ func (r *rollbackMitigation) applyTopology(topo *vbTopology, exact bool) []uint1
 
 	r.persistedSeqNos.Store(newPersisted)
 	r.observeCount.Swap(uint32(observeCount))
+	chainsSnapshot := topo.chains
+	r.topologyChainsAtomic.Store(&chainsSnapshot)
 	if exact {
 		r.topologyChains = topo.chains
 		r.topologyReplicas = topo.numReplicas

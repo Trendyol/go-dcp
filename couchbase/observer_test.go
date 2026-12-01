@@ -636,13 +636,20 @@ func TestObserver_FailoverLogVbUUIDResolutionAndOrder(t *testing.T) {
 		t.Fatal("diverged rollback branch (999, 5) must not be treated as stale")
 	}
 
-	// Direct SetVbUUID to a new branch updates offset VbUUID and clears previous failover log.
+	// Direct SetVbUUID to a new branch updates offset VbUUID, clears previous failover log,
+	// and retires the previous active branch (300) so late acks from 300 are treated as stale.
 	obs.SetVbUUID(400)
 	if got := obs.buildOffset(10).VbUUID; got != 400 {
 		t.Fatalf("buildOffset(10).VbUUID after SetVbUUID(400) = %d, want 400", got)
 	}
-	if obs.IsStaleOffset(400, 500, 300, 499) {
+	if obs.failoverLog.Load() != nil {
 		t.Fatal("SetVbUUID to new branch should clear stale failoverLog until SetFailoverLog is called")
+	}
+	if obs.IsStaleOffset(200, 500, 100, 499) {
+		t.Fatal("expected cleared failoverLog not to mark unretired epochs as stale")
+	}
+	if !obs.IsStaleOffset(400, 50, 300, 500) {
+		t.Fatal("expected retired branch 300 to be treated as stale relative to active branch 400 even with higher seqNo")
 	}
 }
 
@@ -928,4 +935,105 @@ func TestObserver_TimestampSeekAndEndTimeWindow(t *testing.T) {
 	if endTimeHits != 1 {
 		t.Fatalf("expected endTimeReachedHandler called once, got %d", endTimeHits)
 	}
+}
+
+func TestObserver_IsStaleOffset_PostRollbackHigherSeqNoAndRetiredBranch(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	obs := newTestObserver(cfg, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {})
+
+	// Post-rollback failover log: active U2@50, ancestor U1@0.
+	obs.SetVbUUID(200)
+	obs.SetFailoverLog([]gocbcore.FailoverEntry{
+		{VbUUID: 200, SeqNo: 50},
+		{VbUUID: 100, SeqNo: 0},
+	})
+	// Late ack from rolled-back branch U1 with higher seqNo (100 > 55) must be rejected as stale.
+	if !obs.IsStaleOffset(200, 55, 100, 100) {
+		t.Fatal("expected pre-rollback (100, 100) to be stale relative to post-rollback (200, 55)")
+	}
+	// Diverged branch retired via SetVbUUID (not present in failover log) must also be rejected.
+	obs.SetVbUUID(300)
+	obs.SetFailoverLog([]gocbcore.FailoverEntry{
+		{VbUUID: 300, SeqNo: 50},
+		{VbUUID: 50, SeqNo: 0},
+	})
+	if !obs.IsStaleOffset(300, 120, 200, 60) {
+		t.Fatal("expected diverged retired branch (200, 60) to be stale relative to active (300, 120)")
+	}
+	if !obs.IsStaleOffset(300, 40, 200, 200) {
+		t.Fatal("expected diverged retired branch (200, 200) to be stale relative to active (300, 40)")
+	}
+}
+
+func TestObserver_ConcurrentEndAndReopenWithInFlightOSOAndRollbackWait(t *testing.T) {
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: false, Interval: 5 * time.Millisecond},
+	}
+
+	var (
+		mu      sync.Mutex
+		emitted []models.InternalDcpMutation
+		nowCas  = uint64(time.Now().UnixNano())
+	)
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		if m, ok := args.Event.(models.InternalDcpMutation); ok {
+			mu.Lock()
+			emitted = append(emitted, m)
+			mu.Unlock()
+		}
+	}, func(models.DcpStreamEndContext) {})
+
+	// Part A: Mutation blocked in waitRollbackMitigation on branch 100 must NOT wake up
+	// and emit under reopened branch 200 after End() + SetVbUUID(200).
+	obs.SetVbUUID(100)
+	obs.SetPersistSeqNoWithUUID(100, 10)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 100})
+
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		// Blocks waiting for persistSeqNo >= 50 on branch 100.
+		obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 50, Key: []byte("stale"), Cas: nowCas})
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	obs.End(models.DcpStreamEnd{VbID: 3}, errors.New("graceful close"))
+	obs.SetVbUUID(200)
+	obs.SetPersistSeqNoWithUUID(200, 100)
+
+	select {
+	case <-staleDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale Mutation goroutine did not exit after End + SetVbUUID")
+	}
+
+	mu.Lock()
+	for _, m := range emitted {
+		if string(m.Key) == "stale" {
+			t.Fatalf("stale mutation from branch 100 leaked after End/reopen with VbUUID=%d", m.Offset.VbUUID)
+		}
+	}
+	mu.Unlock()
+
+	// Part B: Concurrent End() during OSO backfill must not race or panic with "seqNo not in snapshot".
+	obs2 := newTestObserver(&config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+	}, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {})
+	obs2.SetVbUUID(1)
+	obs2.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			obs2.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: uint64(i + 1), Key: []byte("k"), Cas: nowCas})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Millisecond)
+		obs2.End(models.DcpStreamEnd{VbID: 3}, errors.New("node removed"))
+	}()
+	wg.Wait()
 }

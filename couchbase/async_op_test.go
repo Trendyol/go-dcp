@@ -80,6 +80,17 @@ func TestAsyncOp_ResolveIdempotentAndDocOpHelpers(t *testing.T) {
 		t.Fatalf("Wait(nil) = %v, want context.Canceled", err)
 	}
 
+	// Already-resolved signal wins over an already-canceled context without calling op.Cancel().
+	opm3 := NewAsyncOp(ctx)
+	opm3.Resolve()
+	op3 := &fakePendingOp{}
+	if err := opm3.Wait(op3, nil); err != nil {
+		t.Fatalf("Wait(resolved+canceled) = %v, want nil", err)
+	}
+	if op3.canceled.Load() {
+		t.Fatal("expected op.Cancel() not to be called when already resolved")
+	}
+
 	// doc_op nil agent guards & helpers.
 	if err := CreateDocument(context.Background(), nil, "", "", nil, nil, 0, 0); !errors.Is(err, errNilAgent) {
 		t.Fatalf("CreateDocument nil agent = %v", err)

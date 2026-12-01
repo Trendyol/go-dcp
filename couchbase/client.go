@@ -424,18 +424,22 @@ func resolveSeedConfig(hosts []string, secureConnection bool) gocbcore.SeedConfi
 			panic(wrappedErr)
 		}
 
-		if out.SrvRecord != nil {
-			if seedCfg.SRVRecord == nil {
-				seedCfg.SRVRecord = &gocbcore.SRVRecord{
-					Proto:  out.SrvRecord.Proto,
-					Scheme: out.SrvRecord.Scheme,
-					Host:   out.SrvRecord.Host,
-				}
+		if out.SrvRecord != nil && seedCfg.SRVRecord == nil {
+			seedCfg.SRVRecord = &gocbcore.SRVRecord{
+				Proto:  out.SrvRecord.Proto,
+				Scheme: out.SrvRecord.Scheme,
+				Host:   out.SrvRecord.Host,
 			}
-			for _, specHost := range out.MemdHosts {
-				cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
-				seedCfg.MemdAddrs = append(seedCfg.MemdAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(specHost.Port)))
+		}
+
+		for idx, specHost := range out.MemdHosts {
+			port := specHost.Port
+			noExplicitPort := idx < len(parsedConnStr.Addresses) && parsedConnStr.Addresses[idx].Port == -1
+			if secureConnection && parsedConnStr.Scheme == "" && noExplicitPort {
+				port = connstr.DefaultSslMemdPort
 			}
+			cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
+			seedCfg.MemdAddrs = append(seedCfg.MemdAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
 		}
 
 		for idx, specHost := range out.HttpHosts {
@@ -732,7 +736,7 @@ func (s *client) resolveSeqNoCollectionIDs(awareCollection bool) ([]uint32, bool
 		filter := reg.ActiveFilter()
 		switch filter.Mode {
 		case StreamFilterModeCollections:
-			return filter.CollectionIDs, len(filter.CollectionIDs) > 0, nil
+			return filter.CollectionIDs, true, nil
 		case StreamFilterModeScope:
 			// Scope-wide streams cover all active collections in the target scope;
 			// fall back to bucket-wide seqNos if the scope currently has no collections.
@@ -830,12 +834,16 @@ func (s *client) getVBucketSeqNosOnce(
 		return nil, err
 	}
 
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(vBuckets))
+	if hasCollectionSupport && len(collectionIDs) == 0 {
+		return seqNos, nil
+	}
+
 	attemptCtx, cancel := context.WithTimeout(ctx, vbSeqNosAttemptTimeout)
 	defer cancel()
 
 	collectionIDSize := max(len(collectionIDs), 1)
 	eg, egCtx := errgroup.WithContext(attemptCtx)
-	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(vBuckets))
 
 	for i := 1; i <= numNodes; i++ {
 		for j := range collectionIDSize {
@@ -1148,6 +1156,14 @@ func (s *client) openStreamAttempt(
 		},
 	)
 	if waitErr := opm.Wait(op, err); waitErr != nil {
+		if op != nil && (errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitErr, context.Canceled)) {
+			// gocbcore's op.Cancel() removes the pending open locally without sending
+			// CmdDcpCloseStream; issue a bounded best-effort CloseStream so a late
+			// server-side accept cannot leak the stream and trigger ErrDocumentExists.
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = s.CloseStreamWithContext(cleanupCtx, vbID)
+			cleanupCancel()
+		}
 		return waitErr
 	}
 	return <-ch
@@ -1162,16 +1178,22 @@ func (s *client) buildOpenStreamOptions(collectionIDs map[uint32]string) gocbcor
 	for id := range collectionIDs {
 		ids = append(ids, id)
 	}
-	return s.buildOpenStreamOptionsFromFilter(StreamFilter{
+	opts, _ := s.buildOpenStreamOptionsFromFilter(StreamFilter{
 		Mode:          StreamFilterModeCollections,
 		CollectionIDs: ids,
 	})
+	return opts
 }
 
-func (s *client) buildOpenStreamOptionsFromFilter(filter StreamFilter) gocbcore.OpenStreamOptions {
+func (s *client) buildOpenStreamOptionsFromFilter(filter StreamFilter) (gocbcore.OpenStreamOptions, error) {
+	hasCollections := s.dcpAgent != nil && s.dcpAgent.HasCollectionsSupport()
+	return buildOpenStreamOptionsForFilter(filter, hasCollections)
+}
+
+func buildOpenStreamOptionsForFilter(filter StreamFilter, hasCollections bool) (gocbcore.OpenStreamOptions, error) {
 	openStreamOptions := gocbcore.OpenStreamOptions{}
-	if s.dcpAgent == nil || !s.dcpAgent.HasCollectionsSupport() {
-		return openStreamOptions
+	if !hasCollections {
+		return openStreamOptions, nil
 	}
 
 	openStreamOptions.ManifestOptions = &gocbcore.OpenStreamManifestOptions{ManifestUID: 0}
@@ -1181,11 +1203,12 @@ func (s *client) buildOpenStreamOptionsFromFilter(filter StreamFilter) gocbcore.
 	case StreamFilterModeScope:
 		openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{ScopeID: filter.ScopeID}
 	case StreamFilterModeCollections:
-		if len(filter.CollectionIDs) > 0 {
-			openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{CollectionIDs: filter.CollectionIDs}
+		if len(filter.CollectionIDs) == 0 {
+			return gocbcore.OpenStreamOptions{}, gocbcore.ErrDCPStreamFilterEmpty
 		}
+		openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{CollectionIDs: filter.CollectionIDs}
 	}
-	return openStreamOptions
+	return openStreamOptions, nil
 }
 
 func (s *client) openStreamWithRollback(
@@ -1220,8 +1243,22 @@ func (s *client) openStreamWithRollback(
 		}
 
 		targetUUID, effectiveSeqNo := selectRollbackVbUUID(failOverLogs, currentRollbackSeqNo)
+		attemptLatestSeqNo := latestSeqNo
+		// In finite mode, checkpoint.Load() may temporarily bump latestSeqNo to failedSeqNo
+		// so Couchbase performs DCP rollback instead of returning ENGINE_ERANGE. Clamp the
+		// rolled-back stream's end seqNo back to the server's actual current high seqNo so
+		// finite mode terminates promptly instead of waiting indefinitely for future writes.
+		if latestSeqNo != gocbcore.SeqNo(helpers.MaxIntValue) && failedSeqNo >= latestSeqNo {
+			seqCtx, seqCancel := context.WithTimeout(ctx, 5*time.Second)
+			if seqNos, seqErr := s.GetVBucketSeqNosWithContext(seqCtx, true); seqErr == nil && seqNos != nil {
+				if serverSeq, ok := seqNos.Load(vbID); ok {
+					attemptLatestSeqNo = max(effectiveSeqNo, gocbcore.SeqNo(serverSeq))
+				}
+			}
+			seqCancel()
+		}
 		err = s.openStreamAttempt(
-			ctx, vbID, targetUUID, effectiveSeqNo, latestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions, true,
+			ctx, vbID, targetUUID, effectiveSeqNo, attemptLatestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions, true,
 		)
 		if err == nil {
 			return nil
@@ -1328,7 +1365,11 @@ func (s *client) OpenStreamWithFilterContext(
 	if s.dcpAgent == nil {
 		return errNilAgent
 	}
-	return s.openStreamWithOptions(ctx, vbID, s.buildOpenStreamOptionsFromFilter(filter), offset, observer)
+	opts, err := s.buildOpenStreamOptionsFromFilter(filter)
+	if err != nil {
+		return err
+	}
+	return s.openStreamWithOptions(ctx, vbID, opts, offset, observer)
 }
 
 func (s *client) CloseStream(vbID uint16) error {

@@ -222,3 +222,94 @@ func TestCollectionRegistry_ExplicitDropAndSyncManifestRecreate(t *testing.T) {
 		t.Fatalf("expected recreated collection 42 active after SyncManifest, got %+v", f2)
 	}
 }
+
+func TestCollectionRegistry_NoResurrectionPruningAndRecreatedScopeInExplicitMode(t *testing.T) {
+	t.Run("deleted collection cannot be resurrected by lagging vBucket or historical backfill", func(t *testing.T) {
+		cfg := &config.Dcp{ScopeName: config.WildcardScopeName}
+		reg, err := NewCollectionRegistry(cfg, sampleManifest(), nil) // UID=10, orders=10, items=11
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Delete collection 10 at UID=11.
+		reg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+			DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 11, ScopeID: 8, CollectionID: 10},
+		})
+		// Lagging vBucket replays CreateCollection(10, UID=5): must NOT resurrect cid=10.
+		reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 5, ScopeID: 8, CollectionID: 10, Key: []byte(testColOrders)},
+		})
+		if _, ok := reg.ActiveCollectionIDsMap()[10]; ok {
+			t.Fatal("deleted collection 10 must not be resurrected by lagging CreateCollection")
+		}
+
+		// Historical backfill event for an already-dropped collection (cid=99, UID=4 <= syncedManifestUID=10).
+		reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 4, ScopeID: 8, CollectionID: 99, Key: []byte("ancient")},
+		})
+		if _, ok := reg.ActiveCollectionIDsMap()[99]; ok {
+			t.Fatal("historical dropped collection 99 (UID <= syncedManifestUID) must not enter activeCollectionIDs")
+		}
+		if _, name := reg.ResolveCollection(99); name != "ancient" {
+			t.Fatalf("expected tombstone name resolution for historical cid=99, got %q", name)
+		}
+	})
+
+	t.Run("SyncManifest prunes dropped collections and ignores stale manifest UID", func(t *testing.T) {
+		cfg := &config.Dcp{ScopeName: config.WildcardScopeName}
+		reg, err := NewCollectionRegistry(cfg, sampleManifest(), nil) // UID=10
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Newer manifest UID=15 drops collection 11 ("items").
+		reg.SyncManifest(&gocbcore.Manifest{
+			UID: 15,
+			Scopes: []gocbcore.ManifestScope{
+				{UID: 8, Name: testScopeShop, Collections: []gocbcore.ManifestCollection{{UID: 10, Name: testColOrders}}},
+			},
+		})
+		active := reg.ActiveCollectionIDsMap()
+		if _, stillActive := active[11]; stillActive {
+			t.Fatal("expected SyncManifest to prune dropped collection 11 from bucket-wide activeCollectionIDs")
+		}
+
+		// Stale manifest UID=10 must be ignored and not resurrect collection 11.
+		reg.SyncManifest(sampleManifest())
+		if _, resurrected := reg.ActiveCollectionIDsMap()[11]; resurrected {
+			t.Fatal("stale SyncManifest must not resurrect pruned collection 11")
+		}
+	})
+
+	t.Run("recreated scope updates targetScopeID in explicit collections mode", func(t *testing.T) {
+		cfg := &config.Dcp{ScopeName: testScopeShop, CollectionNames: []string{testColOrders}}
+		reg, err := NewCollectionRegistry(cfg, sampleManifest(), nil) // scope shop=8, orders=10
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reg.ApplyScopeDeleted(models.DcpScopeDeletion{
+			DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 11, ScopeID: 8},
+		})
+		if reg.HasActiveTargets() {
+			t.Fatal("expected HasActiveTargets=false after target scope deleted")
+		}
+
+		// Recreate scope "shop" with new ScopeID=20 and collection "orders" with new CollectionID=30.
+		reg.ApplyScopeCreated(models.DcpScopeCreation{
+			DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 12, ScopeID: 20, Key: []byte(testScopeShop)},
+		})
+		// Lagging old CreateScope(8, UID=3) must NOT overwrite targetScopeID=20.
+		reg.ApplyScopeCreated(models.DcpScopeCreation{
+			DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 3, ScopeID: 8, Key: []byte(testScopeShop)},
+		})
+		reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 13, ScopeID: 20, CollectionID: 30, Key: []byte(testColOrders)},
+		})
+
+		f := reg.ActiveFilter()
+		if !reg.HasActiveTargets() || len(f.CollectionIDs) != 1 || f.CollectionIDs[0] != 30 {
+			t.Fatalf("expected recreated collection 30 under new scope 20 active, got %+v", f)
+		}
+	})
+}

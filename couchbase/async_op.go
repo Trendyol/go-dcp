@@ -28,8 +28,20 @@ func (m *asyncOp) Wait(op gocbcore.PendingOp, err error) error {
 		return err
 	}
 
+	// Prefer an already-completed operation over a simultaneously canceled context.
+	select {
+	case <-m.signal:
+		return nil
+	default:
+	}
+
 	select {
 	case <-m.ctx.Done():
+		select {
+		case <-m.signal:
+			return nil
+		default:
+		}
 		if op != nil {
 			op.Cancel()
 		}

@@ -3,7 +3,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	godcp "github.com/Trendyol/go-dcp"
 	"os"
 	"strconv"
 	"strings"
@@ -12,19 +11,15 @@ import (
 	"testing"
 	"time"
 
+	godcp "github.com/Trendyol/go-dcp"
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/couchbase/gocbcore/v10"
-	"github.com/testcontainers/testcontainers-go"
-
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/go-connections/nat"
-
-	"github.com/Trendyol/go-dcp/models"
-
-	"github.com/Trendyol/go-dcp/logger"
-
-	"github.com/Trendyol/go-dcp/config"
-
-	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
@@ -78,7 +73,7 @@ func getConfig() *config.Dcp {
 	}
 }
 
-func setupContainer(c *config.Dcp, ctx context.Context, version string) (testcontainers.Container, error) {
+func setupContainer(ctx context.Context, c *config.Dcp, version string) (testcontainers.Container, error) {
 	var entrypoint string
 	if isVersion5xx(version) {
 		entrypoint = "./../../scripts/entrypoint_5.sh"
@@ -135,7 +130,8 @@ func setupContainer(c *config.Dcp, ctx context.Context, version string) (testcon
 	})
 }
 
-func insertDataToContainer(c *config.Dcp, t *testing.T, iteration int, chunkSize int, bulkSize int) {
+func insertDataToContainer(t *testing.T, c *config.Dcp, iteration int, chunkSize int, bulkSize int) {
+	t.Helper()
 	logger.Log.Info("mock data stream started", "iteration", iteration)
 
 	client := couchbase.NewClient(c)
@@ -148,11 +144,11 @@ func insertDataToContainer(c *config.Dcp, t *testing.T, iteration int, chunkSize
 	var iter int
 
 	for iteration > iter {
-		for chunk := 0; chunk < chunkSize; chunk++ {
+		for chunk := range chunkSize {
 			wg := &sync.WaitGroup{}
 			wg.Add(bulkSize)
 
-			for id := 0; id < bulkSize; id++ {
+			for id := range bulkSize {
 				go func(id int, chunk int) {
 					ch := make(chan error, 1)
 
@@ -194,8 +190,8 @@ func insertDataToContainer(c *config.Dcp, t *testing.T, iteration int, chunkSize
 	logger.Log.Info("mock data stream finished", "totalSize", iteration)
 }
 
-//nolint:funlen
 func test(t *testing.T, version string) {
+	t.Helper()
 	chunkSize := 4
 	bulkSize := 1024
 	iteration := 512
@@ -208,7 +204,7 @@ func test(t *testing.T, version string) {
 
 	ctx := context.Background()
 
-	container, err := setupContainer(c, ctx, version)
+	container, err := setupContainer(ctx, c, version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +233,7 @@ func test(t *testing.T, version string) {
 
 	go func() {
 		<-dcp.WaitUntilReady()
-		insertDataToContainer(c, t, iteration, chunkSize, bulkSize)
+		insertDataToContainer(t, c, iteration, chunkSize, bulkSize)
 	}()
 
 	go func() {
@@ -270,6 +266,7 @@ func testTraces(ctx *models.ListenerContext) {
 }
 
 func testWithTraces(t *testing.T, version string) {
+	t.Helper()
 	chunkSize := 4
 	bulkSize := 1024
 	iteration := 512
@@ -282,7 +279,7 @@ func testWithTraces(t *testing.T, version string) {
 
 	ctx := context.Background()
 
-	container, err := setupContainer(c, ctx, version)
+	container, err := setupContainer(ctx, c, version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +309,7 @@ func testWithTraces(t *testing.T, version string) {
 
 	go func() {
 		<-dcp.WaitUntilReady()
-		insertDataToContainer(c, t, iteration, chunkSize, bulkSize)
+		insertDataToContainer(t, c, iteration, chunkSize, bulkSize)
 	}()
 
 	go func() {

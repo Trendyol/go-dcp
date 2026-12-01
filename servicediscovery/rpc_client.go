@@ -1,6 +1,7 @@
 package servicediscovery
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -68,7 +69,8 @@ func (c *client) connect() error {
 			c.mu.Unlock()
 
 			connectAddress := net.JoinHostPort(c.targetIdentity.IP, strconv.Itoa(c.port))
-			conn, err := net.DialTimeout("tcp", connectAddress, dialTimeout)
+			dialer := &net.Dialer{Timeout: dialTimeout}
+			conn, err := dialer.DialContext(context.Background(), "tcp", connectAddress)
 			if err != nil {
 				return err
 			}
@@ -171,7 +173,7 @@ func (c *client) call(serviceMethod string, args any, replyFactory func() any) e
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if attempt > 0 {
 			time.Sleep(retryDelay)
 		}

@@ -1,48 +1,124 @@
 version: "2"
+
 linters:
   default: none
   enable:
     - bodyclose
+    - copyloopvar
     - dupl
+    - durationcheck
     - errcheck
+    - errname
+    - errorlint
     - exhaustive
+    - fatcontext
     - funlen
+    - gocheckcompilerdirectives
     - goconst
     - gocritic
     - gocyclo
+    - gosec
     - govet
     - ineffassign
+    - intrange
     - lll
+    - makezero
     - misspell
     - nakedret
+    - nilerr
+    - noctx
+    - nolintlint
+    - perfsprint
     - prealloc
+    - revive
     - staticcheck
+    - thelper
     - unconvert
     - unparam
     - unused
+    - usestdlibvars
+    - usetesting
     - whitespace
   settings:
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
     funlen:
-      lines: 70
+      lines: 100
+      statements: 60
+      ignore-comments: true
+    gocyclo:
+      min-complexity: 20
+    gosec:
+      excludes:
+        - G115
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
     lll:
       line-length: 140
+      tab-width: 4
+    nakedret:
+      max-func-lines: 30
+    nolintlint:
+      allow-unused: false
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: empty-block
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: indent-error-flow
+        - name: increment-decrement
+        - name: range
+        - name: receiver-naming
+        - name: superfluous-else
+        - name: time-naming
+        - name: unreachable-code
+        - name: var-declaration
   exclusions:
     generated: lax
     presets:
       - comments
       - common-false-positives
-      - legacy
       - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - dupl
+          - errcheck
+          - funlen
+          - goconst
+          - gocyclo
+          - gosec
+          - lll
+          - noctx
+          - perfsprint
+          - unparam
     paths:
       - third_party$
       - builtin$
+      - ^example(/|$)
       - examples$
+
 formatters:
   enable:
     - gofumpt
+    - goimports
   exclusions:
     generated: lax
     paths:
       - third_party$
       - builtin$
+      - ^example(/|$)
       - examples$

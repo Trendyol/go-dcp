@@ -36,11 +36,12 @@ func mustCreateDocWithXattr(t *testing.T, agent *gocbcore.Agent, key, path strin
 		Deadline:      time.Now().Add(15 * time.Second),
 		RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(res *gocbcore.MutateInResult, cbErr error) {
-		if cbErr != nil {
+		switch {
+		case cbErr != nil:
 			errCh <- cbErr
-		} else if res != nil && len(res.Ops) > 0 && res.Ops[0].Err != nil {
+		case res != nil && len(res.Ops) > 0 && res.Ops[0].Err != nil:
 			errCh <- res.Ops[0].Err
-		} else {
+		default:
 			errCh <- nil
 		}
 		opm.Resolve()

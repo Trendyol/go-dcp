@@ -40,7 +40,7 @@ func TestHealthCheck_Start_Stop(t *testing.T) {
 
 	expectedPings := 3
 	timeout := time.After(2 * time.Second)
-	for i := 0; i < expectedPings; i++ {
+	for i := range expectedPings {
 		select {
 		case <-pingCh:
 		case <-timeout:
@@ -82,7 +82,7 @@ func TestHealthCheck_PingFailure(t *testing.T) {
 
 	expectedPings := 3
 	timeout := time.After(5 * time.Second)
-	for i := 0; i < expectedPings; i++ {
+	for i := range expectedPings {
 		select {
 		case <-pingCh:
 		case <-timeout:
@@ -130,7 +130,7 @@ func TestHealthCheck_PanicFailure(t *testing.T) {
 
 	expectedPings := 5
 	timeout := time.After(5 * time.Second)
-	for i := 0; i < expectedPings; i++ {
+	for i := range expectedPings {
 		select {
 		case <-pingCh:
 		case <-timeout:

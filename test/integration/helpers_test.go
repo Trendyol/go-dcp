@@ -249,7 +249,7 @@ func (e *clusterEnv) loadServerVersion() {
 			e.verMajor, e.verMinor, e.verPatch, e.verErr = parseServerVersion(envVer)
 			return
 		}
-		e.verErr = fmt.Errorf("could not determine Couchbase server version from /pools or CB_VERSION: %v", err)
+		e.verErr = fmt.Errorf("could not determine Couchbase server version from /pools or CB_VERSION: %w", err)
 	})
 }
 
@@ -415,23 +415,6 @@ func (e *clusterEnv) createCollectionWithTTL(t *testing.T, bucket, scope, collec
 	}
 	e.mustREST(t, http.MethodPost, colPath, form)
 	time.Sleep(time.Second)
-}
-
-func (e *clusterEnv) modifyCollectionTTL(t *testing.T, bucket, scope, collection string, maxTTL int) bool {
-	t.Helper()
-	colPath := fmt.Sprintf(
-		"/pools/default/buckets/%s/scopes/%s/collections/%s",
-		url.PathEscape(bucket), url.PathEscape(scope), url.PathEscape(collection),
-	)
-	form := url.Values{"maxTTL": {fmt.Sprintf("%d", maxTTL)}}
-	resp, err := e.doREST(http.MethodPatch, colPath, "application/x-www-form-urlencoded", form.Encode())
-	if err != nil {
-		t.Fatalf("PATCH %s failed: %v", colPath, err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	// PATCH collection maxTTL is supported in Couchbase Server 7.6+.
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
 func (e *clusterEnv) deleteCollection(t *testing.T, bucket, scope, collection string) {
@@ -806,7 +789,11 @@ func putMembershipInfoHTTP(t *testing.T, port, memberNumber, totalMembers int) {
 func triggerRebalanceHTTP(t *testing.T, port int) {
 	t.Helper()
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/rebalance", port)
-	resp, err := http.Get(endpoint) //nolint:gosec
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		t.Fatalf("new request GET %s failed: %v", endpoint, err)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s failed: %v", endpoint, err)
 	}

@@ -308,7 +308,10 @@ func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) e
 		return err
 	}
 
-	return createPathFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, h.id, payload, memd.SubdocDocFlagMkDoc) //nolint:lll
+	return createPathFn(
+		ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName,
+		h.instanceAll, h.id, payload, memd.SubdocDocFlagMkDoc,
+	)
 }
 
 func (h *cbMembership) Close() {

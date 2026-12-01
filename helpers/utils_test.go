@@ -67,7 +67,7 @@ func TestIsMetadata_ReturnsFalse_WhenStructHasNoKeyPrefix(t *testing.T) {
 func TestChunkSlice(t *testing.T) {
 	size := 1009
 	slice := make([]int, size)
-	for i := 0; i < size; i++ {
+	for i := range size {
 		slice[i] = 0
 	}
 
@@ -93,7 +93,7 @@ func TestChunkSlice(t *testing.T) {
 func TestChunkSliceWithSize(t *testing.T) {
 	size := 1001
 	slice := make([]int, size)
-	for i := 0; i < size; i++ {
+	for i := range size {
 		slice[i] = 0
 	}
 

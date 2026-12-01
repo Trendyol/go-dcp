@@ -351,7 +351,8 @@ func (c *Dcp) GetKubernetesLeaderElector() *KubernetesLeaderElector {
 		RetryPeriod:   1 * time.Second,
 	}
 
-	if leaseLockName, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNameConfig]; ok && strings.TrimSpace(leaseLockName) != "" {
+	leaseLockName, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNameConfig]
+	if ok && strings.TrimSpace(leaseLockName) != "" {
 		kubernetesLeaderElector.LeaseLockName = leaseLockName
 	} else {
 		err := errors.New("leaseLockName is not defined")
@@ -359,7 +360,8 @@ func (c *Dcp) GetKubernetesLeaderElector() *KubernetesLeaderElector {
 		panic(err)
 	}
 
-	if leaseLockNamespace, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNamespaceConfig]; ok && strings.TrimSpace(leaseLockNamespace) != "" { //nolint:lll
+	leaseLockNamespace, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNamespaceConfig]
+	if ok && strings.TrimSpace(leaseLockNamespace) != "" {
 		kubernetesLeaderElector.LeaseLockNamespace = leaseLockNamespace
 	} else {
 		err := errors.New("leaseLockNamespace is not defined")

@@ -41,7 +41,7 @@ func (s *fakeStream) GetOffsets() (
 	bool,
 ) {
 	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](uint64(s.assignedVbIDs))
-	for i := 0; i < s.assignedVbIDs; i++ {
+	for i := range s.assignedVbIDs {
 		offsets.Store(uint16(i), &models.Offset{})
 	}
 	return offsets, nil, false

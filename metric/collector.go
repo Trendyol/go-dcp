@@ -331,240 +331,63 @@ func (s *metricCollector) Collect(ch chan<- prometheus.Metric) {
 	s.collectCheckpointAndCollections(ch)
 }
 
-//nolint:funlen
+func newMetricDesc(subsystem, name, help string, labels ...string) *prometheus.Desc {
+	if labels == nil {
+		labels = []string{}
+	}
+	return prometheus.NewDesc(prometheus.BuildFQName(helpers.Name, subsystem, name), help, labels, nil)
+}
+
 func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDiscovery stream.VBucketDiscovery) *metricCollector {
 	return &metricCollector{
-		stream:           stream,
-		client:           client,
-		vBucketDiscovery: vBucketDiscovery,
-
-		mutation: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "mutation", "total"),
-			"Mutation count",
-			[]string{"vbId"},
-			nil,
+		stream:               stream,
+		client:               client,
+		vBucketDiscovery:     vBucketDiscovery,
+		mutation:             newMetricDesc("mutation", "total", "Mutation count", "vbId"),
+		deletion:             newMetricDesc("deletion", "total", "Deletion count", "vbId"),
+		expiration:           newMetricDesc("expiration", "total", "Expiration count", "vbId"),
+		agentQueueCurrent:    newMetricDesc("agent_queue", "current", "Client queue current", "address", "is_dcp"),
+		agentQueueMax:        newMetricDesc("agent_queue", "max", "Client queue max", "address", "is_dcp"),
+		streamRollback:       newMetricDesc("stream_rollback", "total", "Total DCP stream rollbacks encountered while opening streams"),
+		currentSeqNo:         newMetricDesc("seq_no", "current", "Current seq no", "vbId"),
+		startSeqNo:           newMetricDesc("start_seq_no", "current", "Start seq no", "vbId"),
+		endSeqNo:             newMetricDesc("end_seq_no", "current", "End seq no", "vbId"),
+		persistSeqNo:         newMetricDesc("persist_seq_no", "current", "Persist seq no", "vbId"),
+		lag:                  newMetricDesc("lag", "current", "Lag", "vbId"),
+		totalLag:             newMetricDesc("total_lag", "current", "Total Lag"),
+		processLatency:       newMetricDesc("process_latency_ms", "current", "Latest process latency ms"),
+		dcpLatency:           newMetricDesc("dcp_latency_ms", "current", "Latest consumed dcp message latency ms"),
+		rebalance:            newMetricDesc("rebalance", "current", "Rebalance count"),
+		rebalancing:          newMetricDesc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
+		rebalanceDuration:    newMetricDesc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),
+		unackedEvent:         newMetricDesc("unacked_event", "current", "Current number of delivered events awaiting consumer Ack"),
+		streamEnd:            newMetricDesc("stream_end", "total", "Total organic DCP stream end events by reason", "reason"),
+		osoSnapshot:          newMetricDesc("oso_snapshot", "total", "Total completed OSO backfill snapshots"),
+		activeStream:         newMetricDesc("active_stream", "current", "Active stream"),
+		totalMembers:         newMetricDesc("total_members", "current", "Total members"),
+		memberNumber:         newMetricDesc("member_number", "current", "Member number"),
+		membershipType:       newMetricDesc("membership_type", "current", "Membership type", "type"),
+		vBucketCount:         newMetricDesc("vbucket_count", "current", "Total bucket vBucket count"),
+		assignedVBucketCount: newMetricDesc("assigned_vbucket_count", "current", "Number of vBuckets assigned to this member"),
+		vBucketRangeStart:    newMetricDesc("vbucket_range_start", "current", "VBucket range start"),
+		vBucketRangeEnd:      newMetricDesc("vbucket_range_end", "current", "VBucket range end"),
+		membershipDeadPruned: newMetricDesc(
+			"membership_dead_pruned", "total", "Total dead member entries pruned from Couchbase membership",
 		),
-		deletion: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "deletion", "total"),
-			"Deletion count",
-			[]string{"vbId"},
-			nil,
+		membershipSelfReregister: newMetricDesc(
+			"membership_self_reregister", "total", "Total times this member re-registered itself in Couchbase membership",
 		),
-		expiration: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "expiration", "total"),
-			"Expiration count",
-			[]string{"vbId"},
-			nil,
+		membershipError: newMetricDesc(
+			"membership_error", "total", "Total Couchbase membership operation errors by operation", "op",
 		),
-		agentQueueCurrent: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "agent_queue", "current"),
-			"Client queue current",
-			[]string{"address", "is_dcp"},
-			nil,
+		offsetWrite:              newMetricDesc("offset_write", "current", "Latest checkpoint offset write count"),
+		offsetWriteLatency:       newMetricDesc("offset_write_latency_ms", "current", "Latest checkpoint offset write latency ms"),
+		checkpointSave:           newMetricDesc("checkpoint_save", "total", "Total checkpoint save attempts by status", "status"),
+		checkpointCorruptedReset: newMetricDesc("checkpoint_corrupted_reset", "total", "Total corrupted checkpoint resets to seqNo 0"),
+		collectionEvent: newMetricDesc(
+			"collection_event", "total", "Cluster-deduplicated Couchbase scope and collection lifecycle events", "type",
 		),
-		agentQueueMax: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "agent_queue", "max"),
-			"Client queue max",
-			[]string{"address", "is_dcp"},
-			nil,
-		),
-		streamRollback: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "stream_rollback", "total"),
-			"Total DCP stream rollbacks encountered while opening streams",
-			[]string{},
-			nil,
-		),
-		currentSeqNo: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "seq_no", "current"),
-			"Current seq no",
-			[]string{"vbId"},
-			nil,
-		),
-		startSeqNo: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "start_seq_no", "current"),
-			"Start seq no",
-			[]string{"vbId"},
-			nil,
-		),
-		endSeqNo: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "end_seq_no", "current"),
-			"End seq no",
-			[]string{"vbId"},
-			nil,
-		),
-		persistSeqNo: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "persist_seq_no", "current"),
-			"Persist seq no",
-			[]string{"vbId"},
-			nil,
-		),
-		lag: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "lag", "current"),
-			"Lag",
-			[]string{"vbId"},
-			nil,
-		),
-		totalLag: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "total_lag", "current"),
-			"Total Lag",
-			[]string{},
-			nil,
-		),
-		processLatency: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "process_latency_ms", "current"),
-			"Latest process latency ms",
-			[]string{},
-			nil,
-		),
-		dcpLatency: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "dcp_latency_ms", "current"),
-			"Latest consumed dcp message latency ms",
-			[]string{},
-			nil,
-		),
-		rebalance: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "rebalance", "current"),
-			"Rebalance count",
-			[]string{},
-			nil,
-		),
-		rebalancing: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "rebalancing", "current"),
-			"Whether a rebalance is currently in progress (1=yes, 0=no)",
-			[]string{},
-			nil,
-		),
-		rebalanceDuration: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "rebalance_duration_ms", "current"),
-			"Duration of the last completed rebalance in ms",
-			[]string{},
-			nil,
-		),
-		unackedEvent: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "unacked_event", "current"),
-			"Current number of delivered events awaiting consumer Ack",
-			[]string{},
-			nil,
-		),
-		streamEnd: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "stream_end", "total"),
-			"Total organic DCP stream end events by reason",
-			[]string{"reason"},
-			nil,
-		),
-		osoSnapshot: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "oso_snapshot", "total"),
-			"Total completed OSO backfill snapshots",
-			[]string{},
-			nil,
-		),
-		activeStream: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "active_stream", "current"),
-			"Active stream",
-			[]string{},
-			nil,
-		),
-		totalMembers: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "total_members", "current"),
-			"Total members",
-			[]string{},
-			nil,
-		),
-		memberNumber: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "member_number", "current"),
-			"Member number",
-			[]string{},
-			nil,
-		),
-		membershipType: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "membership_type", "current"),
-			"Membership type",
-			[]string{"type"},
-			nil,
-		),
-		vBucketCount: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "vbucket_count", "current"),
-			"Total bucket vBucket count",
-			[]string{},
-			nil,
-		),
-		assignedVBucketCount: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "assigned_vbucket_count", "current"),
-			"Number of vBuckets assigned to this member",
-			[]string{},
-			nil,
-		),
-		vBucketRangeStart: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "vbucket_range_start", "current"),
-			"VBucket range start",
-			[]string{},
-			nil,
-		),
-		vBucketRangeEnd: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "vbucket_range_end", "current"),
-			"VBucket range end",
-			[]string{},
-			nil,
-		),
-		membershipDeadPruned: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "membership_dead_pruned", "total"),
-			"Total dead member entries pruned from Couchbase membership",
-			[]string{},
-			nil,
-		),
-		membershipSelfReregister: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "membership_self_reregister", "total"),
-			"Total times this member re-registered itself in Couchbase membership",
-			[]string{},
-			nil,
-		),
-		membershipError: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "membership_error", "total"),
-			"Total Couchbase membership operation errors by operation",
-			[]string{"op"},
-			nil,
-		),
-		offsetWrite: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "offset_write", "current"),
-			"Latest checkpoint offset write count",
-			[]string{},
-			nil,
-		),
-		offsetWriteLatency: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "offset_write_latency_ms", "current"),
-			"Latest checkpoint offset write latency ms",
-			[]string{},
-			nil,
-		),
-		checkpointSave: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "checkpoint_save", "total"),
-			"Total checkpoint save attempts by status",
-			[]string{"status"},
-			nil,
-		),
-		checkpointCorruptedReset: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "checkpoint_corrupted_reset", "total"),
-			"Total corrupted checkpoint resets to seqNo 0",
-			[]string{},
-			nil,
-		),
-		collectionEvent: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "collection_event", "total"),
-			"Cluster-deduplicated Couchbase scope and collection lifecycle events",
-			[]string{"type"},
-			nil,
-		),
-		collectionManifestUID: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "collection_manifest_uid", "current"),
-			"Latest observed Couchbase collection manifest UID",
-			[]string{},
-			nil,
-		),
-		activeCollectionCount: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "active_collection_count", "current"),
-			"Number of active subscribed collections",
-			[]string{},
-			nil,
-		),
+		collectionManifestUID: newMetricDesc("collection_manifest_uid", "current", "Latest observed Couchbase collection manifest UID"),
+		activeCollectionCount: newMetricDesc("active_collection_count", "current", "Number of active subscribed collections"),
 	}
 }

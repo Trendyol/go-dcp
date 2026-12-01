@@ -46,7 +46,7 @@ func TestLevelsAndWarn(t *testing.T) {
 	l.Debug("d")
 	l.Info("i")
 	l.Warn("w")
-	l.Error("e", "error", errString("dial failed"))
+	l.Error("e", "error", stringError("dial failed"))
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != 5 {
@@ -103,7 +103,7 @@ func TestFieldTypesAndEdgeCases(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	l.Info(
 		"all-types",
-		"err", errString("boom"),
+		"err", stringError("boom"),
 		"str", "v",
 		"bool", true,
 		"int", int(-1),
@@ -264,6 +264,6 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-type errString string
+type stringError string
 
-func (e errString) Error() string { return string(e) }
+func (e stringError) Error() string { return string(e) }

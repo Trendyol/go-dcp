@@ -1,7 +1,7 @@
 package servicediscovery
 
 import (
-	"fmt"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,7 +139,7 @@ func (s *serviceDiscovery) RemoveLeader() {
 
 func (s *serviceDiscovery) reassignLeaderService(leader *Service) error {
 	if leader == nil || leader.Client == nil {
-		return fmt.Errorf("leader is not assigned")
+		return errors.New("leader is not assigned")
 	}
 
 	err := leader.Client.Reconnect()

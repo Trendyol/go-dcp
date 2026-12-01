@@ -654,7 +654,7 @@ func extractPipelineQueues(configSnapshot *gocbcore.ConfigSnapshot, isDcp bool) 
 	}
 
 	result := make([]*models.AgentQueue, 0, pipelines.Len())
-	for i := 0; i < pipelines.Len(); i++ {
+	for i := range pipelines.Len() {
 		p := pipelines.Index(i)
 		if p.Kind() != reflect.Ptr || p.IsNil() {
 			continue
@@ -684,7 +684,81 @@ func (s *client) DcpClose() {
 	logger.Log.Info("dcp connection closed", "hosts", sanitizeHostsForLog(s.config.Hosts))
 }
 
-//nolint:funlen
+func (s *client) resolveSeqNoCollectionIDs(awareCollection bool) ([]uint32, bool, error) {
+	if !awareCollection || s.dcpAgent == nil || !s.dcpAgent.HasCollectionsSupport() {
+		return nil, false, nil
+	}
+
+	if reg := s.getCollectionRegistry(); reg != nil {
+		filter := reg.ActiveFilter()
+		switch filter.Mode {
+		case StreamFilterModeCollections:
+			return filter.CollectionIDs, len(filter.CollectionIDs) > 0, nil
+		case StreamFilterModeScope:
+			// Scope-wide streams cover all active collections in the target scope;
+			// fall back to bucket-wide seqNos if the scope currently has no collections.
+			activeIDs := reg.ActiveCollectionIDsMap()
+			collectionIDs := make([]uint32, 0, len(activeIDs))
+			for id := range activeIDs {
+				collectionIDs = append(collectionIDs, id)
+			}
+			return collectionIDs, len(collectionIDs) > 0, nil
+		case StreamFilterModeBucket:
+			// Bucket-wide streams measure bucket-level seqNos directly.
+			return nil, false, nil
+		}
+	}
+
+	if !s.config.IsAllScopes() && !s.config.IsAllCollections() && len(s.config.CollectionNames) > 0 {
+		cIds, cidErr := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
+		if cidErr != nil {
+			return nil, false, cidErr
+		}
+		collectionIDs := make([]uint32, 0, len(cIds))
+		for collectionID := range cIds {
+			collectionIDs = append(collectionIDs, collectionID)
+		}
+		return collectionIDs, len(collectionIDs) > 0, nil
+	}
+
+	return nil, false, nil
+}
+
+func (s *client) fetchNodeVBucketSeqNos(
+	nodeIdx int,
+	opts gocbcore.GetVbucketSeqnoOptions,
+	seqNos *wrapper.ConcurrentSwissMap[uint16, uint64],
+) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+	defer cancel()
+
+	opm := NewAsyncOp(ctx)
+	errCh := make(chan error, 1)
+
+	op, opErr := s.dcpAgent.GetVbucketSeqnos(
+		nodeIdx, memd.VbucketStateActive, opts,
+		func(entries []gocbcore.VbSeqNoEntry, cbErr error) {
+			if cbErr == nil {
+				for _, entry := range entries {
+					entrySeq := uint64(entry.SeqNo)
+					seqNos.StoreIf(entry.VbID, func(prev uint64, found bool) (uint64, bool) {
+						if !found || entrySeq > prev {
+							return entrySeq, true
+						}
+						return prev, false
+					})
+				}
+			}
+			errCh <- cbErr
+			opm.Resolve()
+		},
+	)
+	if waitErr := opm.Wait(op, opErr); waitErr != nil {
+		return waitErr
+	}
+	return <-errCh
+}
+
 func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
 	snapshot, err := s.GetDcpAgentConfigSnapshot()
 	if err != nil {
@@ -701,87 +775,27 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 		return nil, err
 	}
 
+	collectionIDs, hasCollectionSupport, err := s.resolveSeqNoCollectionIDs(awareCollection)
+	if err != nil {
+		return nil, err
+	}
+
+	collectionIDSize := max(len(collectionIDs), 1)
 	eg := errgroup.Group{}
 	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(vBuckets))
 
-	hasCollectionSupport := awareCollection && s.dcpAgent != nil && s.dcpAgent.HasCollectionsSupport()
-	var collectionIDs []uint32
-
-	if hasCollectionSupport {
-		if reg := s.getCollectionRegistry(); reg != nil {
-			filter := reg.ActiveFilter()
-			switch filter.Mode {
-			case StreamFilterModeCollections:
-				collectionIDs = filter.CollectionIDs
-			case StreamFilterModeScope:
-				// Scope-wide streams cover all active collections in the target scope;
-				// fall back to bucket-wide seqNos if the scope currently has no collections.
-				for id := range reg.ActiveCollectionIDsMap() {
-					collectionIDs = append(collectionIDs, id)
-				}
-			case StreamFilterModeBucket:
-				// Bucket-wide streams measure bucket-level seqNos directly.
-				hasCollectionSupport = false
-			}
-		} else if !s.config.IsAllScopes() && !s.config.IsAllCollections() && len(s.config.CollectionNames) > 0 {
-			cIds, cidErr := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
-			if cidErr != nil {
-				return nil, cidErr
-			}
-			collectionIDs = make([]uint32, 0, len(cIds))
-			for collectionID := range cIds {
-				collectionIDs = append(collectionIDs, collectionID)
-			}
-		}
-	}
-
-	collectionIDSize := len(collectionIDs)
-	if collectionIDSize == 0 {
-		hasCollectionSupport = false
-		collectionIDSize = 1
-	}
-
 	for i := 1; i <= numNodes; i++ {
-		for j := 0; j < collectionIDSize; j++ {
-			eg.Go(func(nodeIdx int, colIdx int) func() error {
-				return func() error {
-					ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-					defer cancel()
-
-					opm := NewAsyncOp(ctx)
-					errCh := make(chan error, 1)
-
-					opts := gocbcore.GetVbucketSeqnoOptions{}
-					if hasCollectionSupport {
-						opts.FilterOptions = &gocbcore.GetVbucketSeqnoFilterOptions{
-							CollectionID: collectionIDs[colIdx],
-						}
-					}
-
-					op, opErr := s.dcpAgent.GetVbucketSeqnos(
-						nodeIdx, memd.VbucketStateActive, opts,
-						func(entries []gocbcore.VbSeqNoEntry, cbErr error) {
-							if cbErr == nil {
-								for _, entry := range entries {
-									entrySeq := uint64(entry.SeqNo)
-									seqNos.StoreIf(entry.VbID, func(prev uint64, found bool) (uint64, bool) {
-										if !found || entrySeq > prev {
-											return entrySeq, true
-										}
-										return prev, false
-									})
-								}
-							}
-							errCh <- cbErr
-							opm.Resolve()
-						},
-					)
-					if waitErr := opm.Wait(op, opErr); waitErr != nil {
-						return waitErr
-					}
-					return <-errCh
+		for j := range collectionIDSize {
+			nodeIdx := i
+			opts := gocbcore.GetVbucketSeqnoOptions{}
+			if hasCollectionSupport {
+				opts.FilterOptions = &gocbcore.GetVbucketSeqnoFilterOptions{
+					CollectionID: collectionIDs[j],
 				}
-			}(i, j))
+			}
+			eg.Go(func() error {
+				return s.fetchNodeVBucketSeqNos(nodeIdx, opts, seqNos)
+			})
 		}
 	}
 
@@ -808,14 +822,14 @@ func (s *client) GetNumVBuckets() int {
 	return vBuckets
 }
 
-func (s *client) GetAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) { //nolint:unused
+func (s *client) GetAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
 	if s.agent == nil {
 		return nil, errNilAgent
 	}
 	return s.agent.ConfigSnapshot()
 }
 
-func (s *client) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) { //nolint:unused
+func (s *client) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
 	if s.dcpAgent == nil {
 		return nil, errNilAgent
 	}
@@ -1076,7 +1090,7 @@ func (s *client) openStreamWithRollback(
 	}
 	currentRollbackSeqNo := rollbackSeqNo
 
-	for attempt := 0; attempt < maxRollbackAttempts; attempt++ {
+	for attempt := range maxRollbackAttempts {
 		logger.Log.Info(
 			"open stream with rollback",
 			"vbID", vbID,

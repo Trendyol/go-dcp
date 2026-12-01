@@ -1,7 +1,7 @@
 package kubernetes
 
 import (
-	"fmt"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -38,7 +38,7 @@ func getPodOrdinalFromHostname() (int, error) {
 	separatorIndex := strings.LastIndex(hostname, "-")
 
 	if separatorIndex == -1 {
-		return -1, fmt.Errorf("hostname is not in statefulSet format")
+		return -1, errors.New("hostname is not in statefulSet format")
 	}
 
 	podOrdinal, err := strconv.Atoi(hostname[separatorIndex+1:])
@@ -59,7 +59,7 @@ func NewStatefulSetMembership(config *config.Dcp) membership.Membership {
 	memberNumber := podOrdinal + 1
 
 	if memberNumber > config.Dcp.Group.Membership.TotalMembers {
-		err := fmt.Errorf("memberNumber is greater than totalMembers")
+		err := errors.New("memberNumber is greater than totalMembers")
 		logger.Log.Error(
 			"error while statefulSet membership",
 			"memberNumber", memberNumber,

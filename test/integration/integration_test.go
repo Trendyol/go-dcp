@@ -19,8 +19,7 @@ func TestCouchbase(t *testing.T) {
 	seenKeys := make(map[string]struct{}, 31591)
 
 	newDcp, err := dcp.NewDcp("config.yml", func(ctx *models.ListenerContext) {
-		switch ev := ctx.Event.(type) {
-		case models.DcpMutation:
+		if ev, ok := ctx.Event.(models.DcpMutation); ok {
 			mu.Lock()
 			if _, exists := seenKeys[string(ev.Key)]; !exists {
 				seenKeys[string(ev.Key)] = struct{}{}

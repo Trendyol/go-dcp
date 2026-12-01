@@ -13,12 +13,12 @@ import (
 	"github.com/bytedance/sonic"
 )
 
-type fileMetadata struct { //nolint:unused
+type fileMetadata struct {
 	fileName string
 	vBuckets int
 }
 
-func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error { //nolint:unused
+func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error {
 	data, err := sonic.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -60,7 +60,10 @@ func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[u
 	return nil
 }
 
-func (s *fileMetadata) Load(vbIds []uint16, bucketUUID string) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) { //nolint:lll,unused
+func (s *fileMetadata) Load(
+	vbIds []uint16,
+	bucketUUID string,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
 	file, err := os.ReadFile(s.fileName)
 
 	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(s.vBuckets))
@@ -100,7 +103,7 @@ func (s *fileMetadata) Load(vbIds []uint16, bucketUUID string) (*wrapper.Concurr
 	return state, exist, nil
 }
 
-func (s *fileMetadata) Clear(_ []uint16) error { //nolint:unused
+func (s *fileMetadata) Clear(_ []uint16) error {
 	err := os.Remove(s.fileName)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -108,7 +111,7 @@ func (s *fileMetadata) Clear(_ []uint16) error { //nolint:unused
 	return nil
 }
 
-func NewFSMetadata(config *config.Dcp, vBuckets int) Metadata { //nolint:unused
+func NewFSMetadata(config *config.Dcp, vBuckets int) Metadata {
 	if !config.IsFileMetadata() {
 		err := errors.New("unsupported metadata type")
 		logger.Log.Error("error while initialize file metadata", "error", err)

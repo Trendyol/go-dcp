@@ -77,7 +77,7 @@ func ChunkSlice[T any](slice []T, chunks int) [][]T {
 
 	startIndex := 0
 
-	for i := 0; i < chunks; i++ {
+	for i := range chunks {
 		endIndex := startIndex + maxChunkSize
 
 		if i >= numFullChunks {
@@ -112,7 +112,7 @@ func ChunkSliceWithSize[T any](slice []T, chunkSize int) [][]T {
 }
 
 func Retry(f func() error, attempts int, sleep time.Duration) (err error) {
-	for i := 0; i < attempts; i++ {
+	for i := range attempts {
 		if i > 0 {
 			time.Sleep(sleep)
 		}

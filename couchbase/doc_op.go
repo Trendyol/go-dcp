@@ -199,7 +199,14 @@ func UpsertXattrs(ctx context.Context,
 	return <-ch
 }
 
-func GetXattrs(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte, path string) ([]byte, error) { //nolint:lll
+func GetXattrs(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	path string,
+) ([]byte, error) {
 	if agent == nil {
 		return nil, errNilAgent
 	}

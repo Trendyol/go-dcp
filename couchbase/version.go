@@ -1,7 +1,7 @@
 package couchbase
 
 import (
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 )
@@ -66,14 +66,14 @@ func nodeVersionFromString(version string) (*Version, error) {
 	vSplit := strings.Split(version, ".")
 	lenSplit := len(vSplit)
 	if lenSplit == 0 {
-		return nil, fmt.Errorf("must provide at least a major version")
+		return nil, errors.New("must provide at least a major version")
 	}
 
 	var err error
 	nodeVersion := Version{}
 	nodeVersion.Major, err = strconv.Atoi(vSplit[0])
 	if err != nil {
-		return nil, fmt.Errorf("major version is not a valid integer")
+		return nil, errors.New("major version is not a valid integer")
 	}
 	if lenSplit == 1 {
 		return &nodeVersion, nil
@@ -81,7 +81,7 @@ func nodeVersionFromString(version string) (*Version, error) {
 
 	nodeVersion.Minor, err = strconv.Atoi(vSplit[1])
 	if err != nil {
-		return nil, fmt.Errorf("minor version is not a valid integer")
+		return nil, errors.New("minor version is not a valid integer")
 	}
 	if lenSplit == 2 {
 		return &nodeVersion, nil
@@ -90,19 +90,15 @@ func nodeVersionFromString(version string) (*Version, error) {
 	nodeBuild := strings.Split(vSplit[2], "-")
 	nodeVersion.Patch, err = strconv.Atoi(nodeBuild[0])
 	if err != nil {
-		return nil, fmt.Errorf("patch version is not a valid integer")
+		return nil, errors.New("patch version is not a valid integer")
 	}
 	if len(nodeBuild) == 1 {
 		return &nodeVersion, nil
 	}
 
 	buildEdition := strings.Split(nodeBuild[1], "-")
-	nodeVersion.Build, err = strconv.Atoi(buildEdition[0])
-	if err != nil {
-		return &nodeVersion, nil
-	}
-	if len(buildEdition) == 1 {
-		return &nodeVersion, nil
+	if build, buildErr := strconv.Atoi(buildEdition[0]); buildErr == nil {
+		nodeVersion.Build = build
 	}
 
 	return &nodeVersion, nil

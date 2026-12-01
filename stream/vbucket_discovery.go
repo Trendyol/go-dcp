@@ -57,7 +57,7 @@ func (s *vBucketDiscovery) Get() []uint16 {
 		}
 	} else {
 		vBuckets := make([]uint16, s.vBucketNumber)
-		for i := 0; i < s.vBucketNumber; i++ {
+		for i := range s.vBucketNumber {
 			vBuckets[i] = uint16(i)
 		}
 		chunks := helpers.ChunkSlice[uint16](vBuckets, receivedInfo.TotalMembers)

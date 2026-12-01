@@ -1,6 +1,7 @@
 package servicediscovery
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -134,7 +135,7 @@ func (s *server) Listen() {
 		panic(err)
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", s.port))
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.port))
 	if err != nil {
 		logger.Log.Error("error while listening rpc server", "error", err)
 		panic(err)

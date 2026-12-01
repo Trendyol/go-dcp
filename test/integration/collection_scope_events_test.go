@@ -75,18 +75,6 @@ func (r *liveSystemEventRecorder) countDeletedCol(scope, col string) int {
 	return n
 }
 
-func (r *liveSystemEventRecorder) countModifiedCol(scope, col string, ttl uint32) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := 0
-	for _, ev := range r.modCols {
-		if ev.ScopeName == scope && ev.CollectionName == col && ev.Ttl == ttl {
-			n++
-		}
-	}
-	return n
-}
-
 func (r *liveSystemEventRecorder) countCreatedScope(scope string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

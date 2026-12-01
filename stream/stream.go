@@ -986,7 +986,49 @@ func (s *stream) Open() {
 	s.openLocked()
 }
 
-//nolint:funlen
+func (s *stream) buildObservers(
+	vBuckets int,
+	offsets *wrapper.ConcurrentSwissMap[uint16, *models.Offset],
+	rollbackDisabled bool,
+	lifecycle *streamLifecycle,
+) *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer] {
+	observerCfg := *s.config
+	observerCfg.RollbackMitigation.Disabled = rollbackDisabled
+
+	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
+	offsets.Range(func(vbID uint16, off *models.Offset) bool {
+		obs := couchbase.NewObserver(&observerCfg,
+			vbID, off.LatestSeqNo, s.listen,
+			func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) },
+			s.collectionIDs, s.tracerComponent,
+		)
+		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
+			setter.SetCollectionRegistry(s.collectionRegistry)
+		}
+		if openSetter, ok := obs.(couchbase.StreamOpenHandlerSetter); ok {
+			openSetter.SetStreamOpenHandler(s.onStreamOpen)
+		}
+		if invalidSetter, ok := obs.(couchbase.BranchInvalidationHandlerSetter); ok {
+			invalidSetter.SetBranchInvalidatedHandler(func(vb uint16, streamGen uint64) {
+				s.onBranchInvalidated(vb, streamGen, lifecycle)
+			})
+		}
+		if baseSetter, ok := obs.(couchbase.ObserverMetricBaseSetter); ok {
+			s.stateMu.RLock()
+			base := s.observerMetricTotals[vbID]
+			s.stateMu.RUnlock()
+			if base.mutations > 0 || base.deletions > 0 || base.expirations > 0 {
+				baseSetter.SetMetricBase(base.mutations, base.deletions, base.expirations)
+			}
+		}
+		observers.Store(vbID, obs)
+
+		return true
+	})
+
+	return observers
+}
+
 func (s *stream) openLocked() {
 	if s.closed.Load() {
 		return
@@ -1030,39 +1072,7 @@ func (s *stream) openLocked() {
 		rollbackDisabled = true
 	}
 
-	observerCfg := *s.config
-	observerCfg.RollbackMitigation.Disabled = rollbackDisabled
-
-	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
-	offsets.Range(func(vbID uint16, off *models.Offset) bool {
-		obs := couchbase.NewObserver(&observerCfg,
-			vbID, off.LatestSeqNo, s.listen,
-			func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) },
-			s.collectionIDs, s.tracerComponent,
-		)
-		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
-			setter.SetCollectionRegistry(s.collectionRegistry)
-		}
-		if openSetter, ok := obs.(couchbase.StreamOpenHandlerSetter); ok {
-			openSetter.SetStreamOpenHandler(s.onStreamOpen)
-		}
-		if invalidSetter, ok := obs.(couchbase.BranchInvalidationHandlerSetter); ok {
-			invalidSetter.SetBranchInvalidatedHandler(func(vb uint16, streamGen uint64) {
-				s.onBranchInvalidated(vb, streamGen, lifecycle)
-			})
-		}
-		if baseSetter, ok := obs.(couchbase.ObserverMetricBaseSetter); ok {
-			s.stateMu.RLock()
-			base := s.observerMetricTotals[vbID]
-			s.stateMu.RUnlock()
-			if base.mutations > 0 || base.deletions > 0 || base.expirations > 0 {
-				baseSetter.SetMetricBase(base.mutations, base.deletions, base.expirations)
-			}
-		}
-		observers.Store(vbID, obs)
-
-		return true
-	})
+	observers := s.buildObservers(vBuckets, offsets, rollbackDisabled, lifecycle)
 
 	if s.pendingAcks != nil {
 		s.pendingAcks.reset()
@@ -1550,7 +1560,6 @@ func (s *stream) Close(closeWithCancel bool) {
 	s.closeLocked(false)
 }
 
-//nolint:funlen
 func (s *stream) closeLocked(closeWithCancel bool) {
 	vBuckets := s.client.GetNumVBuckets()
 	s.stateMu.Lock()

@@ -285,7 +285,92 @@ func (s *checkpoint) rollbackAllToZero(
 	return offsets, dirtyOffsets, anyDirtyOffset
 }
 
-//nolint:funlen
+func (s *checkpoint) buildLoadedOffset(
+	vbID uint16,
+	doc *models.CheckpointDocument,
+	currentSeqNo uint64,
+	exist bool,
+) (*models.Offset, bool, error) {
+	if doc == nil || doc.Checkpoint == nil || doc.Checkpoint.Snapshot == nil {
+		doc = models.NewEmptyCheckpointDocument(s.bucketUUID)
+	}
+
+	if doc.BucketUUID != "" && s.bucketUUID != "" && doc.BucketUUID != s.bucketUUID {
+		logger.Log.Warn(
+			"checkpoint bucketUUID mismatch, resetting checkpoint",
+			"vbID", vbID,
+			"checkpointBucketUUID", doc.BucketUUID,
+			"currentBucketUUID", s.bucketUUID,
+		)
+		doc = models.NewEmptyCheckpointDocument(s.bucketUUID)
+	}
+
+	isEmptyCheckpoint := doc.Checkpoint.VbUUID == 0 && doc.Checkpoint.SeqNo == 0
+	if isEmptyCheckpoint && s.config.Checkpoint.AutoReset == CheckpointAutoResetTypeLatest {
+		return s.initLatestOffset(vbID, currentSeqNo, exist)
+	}
+
+	latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
+	if doc.Checkpoint.SeqNo > currentSeqNo {
+		logger.Log.Warn(
+			"checkpoint seqNo is greater than vBucket latest seqNo, deferring to DCP rollback",
+			"vbID", vbID,
+			"checkpointSeqNo", doc.Checkpoint.SeqNo,
+			"latestSeqNo", currentSeqNo,
+		)
+		// Ensure startSeqNo <= endSeqNo in finite mode so Couchbase performs DCP rollback
+		// instead of rejecting OpenStream with ENGINE_ERANGE.
+		if latestOffsetSeqNo < doc.Checkpoint.SeqNo {
+			latestOffsetSeqNo = doc.Checkpoint.SeqNo
+		}
+	}
+
+	return &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{
+			StartSeqNo: doc.Checkpoint.Snapshot.StartSeqNo,
+			EndSeqNo:   doc.Checkpoint.Snapshot.EndSeqNo,
+		},
+		VbUUID:      gocbcore.VbUUID(doc.Checkpoint.VbUUID),
+		SeqNo:       doc.Checkpoint.SeqNo,
+		LatestSeqNo: latestOffsetSeqNo,
+	}, false, nil
+}
+
+func (s *checkpoint) initLatestOffset(vbID uint16, currentSeqNo uint64, exist bool) (*models.Offset, bool, error) {
+	if exist {
+		logger.Log.Warn(
+			"partial checkpoint detected, resetting to latest",
+			"vbID", vbID,
+			"seqNo", currentSeqNo,
+		)
+	}
+
+	failOverLogs, err := s.client.GetFailOverLogs(vbID)
+	if err != nil {
+		logger.Log.Error("error while get failOver logs when initialize latest", "error", err)
+		return nil, false, err
+	}
+	if len(failOverLogs) == 0 {
+		err = fmt.Errorf("empty failover logs for vbID %d when initializing latest checkpoint", vbID)
+		logger.Log.Error("error while get failOver logs when initialize latest", "error", err)
+		return nil, false, err
+	}
+
+	vbUUID := failOverLogs[0].VbUUID
+	dirty := currentSeqNo != 0 || vbUUID != 0
+	latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
+
+	return &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{
+			StartSeqNo: currentSeqNo,
+			EndSeqNo:   currentSeqNo,
+		},
+		VbUUID:      vbUUID,
+		SeqNo:       currentSeqNo,
+		LatestSeqNo: latestOffsetSeqNo,
+	}, dirty, nil
+}
+
 func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
 	s.loadLock.Lock()
 	defer s.loadLock.Unlock()
@@ -340,92 +425,16 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 
 	dump.Range(func(vbID uint16, doc *models.CheckpointDocument) bool {
 		currentSeqNo, _ := seqNoMap.Load(vbID)
-
-		if doc == nil || doc.Checkpoint == nil || doc.Checkpoint.Snapshot == nil {
-			doc = models.NewEmptyCheckpointDocument(s.bucketUUID)
+		off, dirty, err := s.buildLoadedOffset(vbID, doc, currentSeqNo, exist)
+		if err != nil {
+			loadErr = err
+			return false
 		}
-
-		if doc.BucketUUID != "" && s.bucketUUID != "" && doc.BucketUUID != s.bucketUUID {
-			logger.Log.Warn(
-				"checkpoint bucketUUID mismatch, resetting checkpoint",
-				"vbID", vbID,
-				"checkpointBucketUUID", doc.BucketUUID,
-				"currentBucketUUID", s.bucketUUID,
-			)
-			doc = models.NewEmptyCheckpointDocument(s.bucketUUID)
+		if dirty {
+			dirtyOffsets.Store(vbID, true)
+			anyDirtyOffset = true
 		}
-
-		isEmptyCheckpoint := doc.Checkpoint.VbUUID == 0 && doc.Checkpoint.SeqNo == 0
-
-		if isEmptyCheckpoint && s.config.Checkpoint.AutoReset == CheckpointAutoResetTypeLatest {
-			if exist {
-				logger.Log.Warn(
-					"partial checkpoint detected, resetting to latest",
-					"vbID", vbID,
-					"seqNo", currentSeqNo,
-				)
-			}
-
-			failOverLogs, err := s.client.GetFailOverLogs(vbID)
-			if err != nil {
-				logger.Log.Error("error while get failOver logs when initialize latest", "error", err)
-				loadErr = err
-				return false
-			}
-			if len(failOverLogs) == 0 {
-				loadErr = fmt.Errorf("empty failover logs for vbID %d when initializing latest checkpoint", vbID)
-				logger.Log.Error("error while get failOver logs when initialize latest", "error", loadErr)
-				return false
-			}
-
-			vbUUID := failOverLogs[0].VbUUID
-
-			if currentSeqNo != 0 || vbUUID != 0 {
-				dirtyOffsets.Store(vbID, true)
-				anyDirtyOffset = true
-			}
-
-			latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
-
-			offsets.Store(vbID, &models.Offset{
-				SnapshotMarker: &models.SnapshotMarker{
-					StartSeqNo: currentSeqNo,
-					EndSeqNo:   currentSeqNo,
-				},
-				VbUUID:      vbUUID,
-				SeqNo:       currentSeqNo,
-				LatestSeqNo: latestOffsetSeqNo,
-			})
-
-			return true
-		}
-
-		latestOffsetSeqNo := s.offsetLatestSeqNoInit.InitializeLatestSeqNo(currentSeqNo)
-
-		if doc.Checkpoint.SeqNo > currentSeqNo {
-			logger.Log.Warn(
-				"checkpoint seqNo is greater than vBucket latest seqNo, deferring to DCP rollback",
-				"vbID", vbID,
-				"checkpointSeqNo", doc.Checkpoint.SeqNo,
-				"latestSeqNo", currentSeqNo,
-			)
-			// Ensure startSeqNo <= endSeqNo in finite mode so Couchbase performs DCP rollback
-			// instead of rejecting OpenStream with ENGINE_ERANGE.
-			if latestOffsetSeqNo < doc.Checkpoint.SeqNo {
-				latestOffsetSeqNo = doc.Checkpoint.SeqNo
-			}
-		}
-
-		offsets.Store(vbID, &models.Offset{
-			SnapshotMarker: &models.SnapshotMarker{
-				StartSeqNo: doc.Checkpoint.Snapshot.StartSeqNo,
-				EndSeqNo:   doc.Checkpoint.Snapshot.EndSeqNo,
-			},
-			VbUUID:      gocbcore.VbUUID(doc.Checkpoint.VbUUID),
-			SeqNo:       doc.Checkpoint.SeqNo,
-			LatestSeqNo: latestOffsetSeqNo,
-		})
-
+		offsets.Store(vbID, off)
 		return true
 	})
 

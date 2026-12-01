@@ -183,7 +183,59 @@ func (s *dcp) initMetadata(vBuckets int) {
 	logger.Log.Info("using metadata", "metadata", reflect.TypeOf(s.metadata))
 }
 
-//nolint:funlen
+func (s *dcp) startOptionalServices(st stream.Stream, vbd stream.VBucketDiscovery) {
+	if s.config.LeaderElection.Enabled {
+		s.serviceDiscovery = servicediscovery.NewServiceDiscovery(s.config, s.bus)
+		s.serviceDiscovery.StartHeartbeat()
+		s.serviceDiscovery.StartMonitor()
+
+		s.leaderElection = stream.NewLeaderElection(s.config, s.serviceDiscovery, s.bus)
+		s.leaderElection.Start()
+	}
+
+	if !s.config.API.Disabled {
+		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, st, vbd))
+		s.api = api.NewAPI(s.config, s.client, st, s.serviceDiscovery, s.metricCollectors, s.bus)
+		apiInstance := s.api
+		apiDone := make(chan struct{})
+		s.apiDoneCh = apiDone
+
+		go func() {
+			defer close(apiDone)
+			apiInstance.Listen()
+		}()
+	}
+}
+
+// startOpenCancelGuard unblocks vBucketDiscovery.Get() if SIGTERM/Close arrives while waiting for initial membership.
+func (s *dcp) startOpenCancelGuard(vbd stream.VBucketDiscovery) func() {
+	openDone := make(chan struct{})
+	openGuardDone := make(chan struct{})
+	var openDoneOnce sync.Once
+
+	go func() {
+		defer close(openGuardDone)
+		select {
+		case <-openDone:
+		case sig := <-s.cancelCh:
+			s.mu.Lock()
+			s.closing = true
+			s.closeWithCancel = true
+			s.mu.Unlock()
+			vbd.Close()
+			select {
+			case s.cancelCh <- sig:
+			default:
+			}
+		}
+	}()
+
+	return func() {
+		openDoneOnce.Do(func() { close(openDone) })
+		<-openGuardDone
+	}
+}
+
 func (s *dcp) Start() {
 	s.mu.Lock()
 	if s.closedCh == nil {
@@ -237,55 +289,13 @@ func (s *dcp) Start() {
 	s.stream = st
 	s.mu.Unlock()
 
-	if s.config.LeaderElection.Enabled {
-		s.serviceDiscovery = servicediscovery.NewServiceDiscovery(s.config, s.bus)
-		s.serviceDiscovery.StartHeartbeat()
-		s.serviceDiscovery.StartMonitor()
+	s.startOptionalServices(st, vbd)
 
-		s.leaderElection = stream.NewLeaderElection(s.config, s.serviceDiscovery, s.bus)
-		s.leaderElection.Start()
-	}
-
-	if !s.config.API.Disabled {
-		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, st, vbd))
-		s.api = api.NewAPI(s.config, s.client, st, s.serviceDiscovery, s.metricCollectors, s.bus)
-		apiInstance := s.api
-		apiDone := make(chan struct{})
-		s.apiDoneCh = apiDone
-
-		go func() {
-			defer close(apiDone)
-			apiInstance.Listen()
-		}()
-	}
-
-	// Unblock vBucketDiscovery.Get() if SIGTERM/Close arrives while waiting for initial membership.
-	openDone := make(chan struct{})
-	openGuardDone := make(chan struct{})
-	var openDoneOnce sync.Once
-	closeOpenDone := func() { openDoneOnce.Do(func() { close(openDone) }) }
-	defer closeOpenDone()
-
-	go func() {
-		defer close(openGuardDone)
-		select {
-		case <-openDone:
-		case sig := <-s.cancelCh:
-			s.mu.Lock()
-			s.closing = true
-			s.closeWithCancel = true
-			s.mu.Unlock()
-			vbd.Close()
-			select {
-			case s.cancelCh <- sig:
-			default:
-			}
-		}
-	}()
+	stopOpenGuard := s.startOpenCancelGuard(vbd)
+	defer stopOpenGuard()
 
 	st.Open()
-	closeOpenDone()
-	<-openGuardDone
+	stopOpenGuard()
 
 	s.mu.Lock()
 	s.opened = true

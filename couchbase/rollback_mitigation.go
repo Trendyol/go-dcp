@@ -287,13 +287,9 @@ func (r *rollbackMitigation) getMinSeqNoAndVbUUID(vbID uint16) (gocbcore.SeqNo, 
 	return minSeqNo, vbUUID
 }
 
-func (r *rollbackMitigation) getMinSeqNo(vbID uint16) gocbcore.SeqNo { //nolint:unused
+func (r *rollbackMitigation) getMinSeqNo(vbID uint16) gocbcore.SeqNo {
 	minSeqNo, _ := r.getMinSeqNoAndVbUUID(vbID)
 	return minSeqNo
-}
-
-func (r *rollbackMitigation) markAbsentInstances() error { //nolint:unused
-	return r.markAbsentInstancesWithSnapshot(r.configSnapshot)
 }
 
 func (r *rollbackMitigation) markAbsentInstancesWithSnapshot(snapshot *gocbcore.ConfigSnapshot) error {
@@ -706,10 +702,6 @@ func (r *rollbackMitigation) observeWithContext(
 		return
 	}
 	r.observeVbIDContext(ctx, vbID, replica, vbUUID, cb)
-}
-
-func (r *rollbackMitigation) reset() error { //nolint:unused
-	return r.resetWithSnapshot(r.configSnapshot)
 }
 
 func (r *rollbackMitigation) resetWithSnapshot(snapshot *gocbcore.ConfigSnapshot) error {

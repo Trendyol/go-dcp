@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -57,7 +58,7 @@ type api struct {
 func (s *api) Listen() {
 	logger.Log.Info("api starting", "port", s.config.API.Port)
 
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", s.config.API.Port))
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.config.API.Port))
 	if err != nil {
 		logger.Log.Error("api cannot start", "port", s.config.API.Port, "error", err)
 		return

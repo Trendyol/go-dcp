@@ -55,7 +55,6 @@ var (
 	defaultNoopSpan        = noopSpan{}
 )
 
-//nolint:unused
 type NoopTracer struct{}
 
 // RequestSpan creates a new RequestSpan.

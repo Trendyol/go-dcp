@@ -364,7 +364,6 @@ func (so *observer) resolveScopeName(scopeID uint32) string {
 	return dcp.DefaultScopeName
 }
 
-// nolint:staticcheck
 func (so *observer) sendOrSkip(args models.ListenerArgs) bool {
 	if so.closed.Load() {
 		return false
@@ -444,7 +443,7 @@ func (so *observer) decodeEventPayload(seqNo uint64, value []byte, datatype uint
 	return body, xattrs, outDatatype
 }
 
-func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
+func (so *observer) Mutation(event gocbcore.DcpMutation) {
 	if !so.canForward(event.SeqNo, false) {
 		return
 	}
@@ -476,7 +475,7 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 	}
 }
 
-func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
+func (so *observer) Deletion(event gocbcore.DcpDeletion) {
 	if !so.canForward(event.SeqNo, false) {
 		return
 	}
@@ -508,7 +507,7 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 	}
 }
 
-func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
+func (so *observer) Expiration(event gocbcore.DcpExpiration) {
 	if !so.canForward(event.SeqNo, false) {
 		return
 	}
@@ -536,7 +535,6 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
 	}
 }
 
-// nolint:staticcheck
 func (so *observer) End(event models.DcpStreamEnd, err error) {
 	so.inOSOSnapshot = false
 	so.osoMaxSeqNo = 0
@@ -857,7 +855,6 @@ func (so *observer) retireFailoverAncestors(ancestors []gocbcore.FailoverEntry) 
 	so.persistMu.Unlock()
 }
 
-// nolint:staticcheck
 func (so *observer) Close() {
 	logger.Log.Debug("observer closing")
 	so.closed.Store(true)
@@ -896,7 +893,6 @@ func (so *observer) SetVbUUID(vbUUID gocbcore.VbUUID) {
 	so.notifyPersist()
 }
 
-// nolint:staticcheck
 func (so *observer) CloseEnd() {
 	so.endClosed.Store(true)
 }

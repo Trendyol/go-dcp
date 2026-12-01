@@ -331,6 +331,7 @@ func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
 	}
 
 	runFailoverMode := func(t *testing.T, mode, endpoint string) {
+		t.Helper()
 		env.waitClusterActiveAndHealthy(t, 30*time.Second)
 
 		srcBucket := "dcp-it-fo-" + mode

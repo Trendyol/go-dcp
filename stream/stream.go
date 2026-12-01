@@ -1939,38 +1939,7 @@ func (s *stream) buildObservers(
 		}
 	}
 
-	var typedHandlers couchbase.TypedEventHandlers
-	hasTyped := s.typedConsumer != nil
-	if hasTyped {
-		if eventDisp != nil {
-			eventDisp.setTypedHandlers(s.handleTypedMutation, s.handleTypedDeletion, s.handleTypedExpiration)
-			typedHandlers = couchbase.TypedEventHandlers{
-				OnMutation: func(ev *models.MutationEvent, inOSO bool, snappyBuf *[]byte) {
-					eventDisp.enqueueTypedMutation(ev, inOSO, snappyBuf)
-				},
-				OnDeletion: func(ev *models.DeletionEvent, inOSO bool, snappyBuf *[]byte) {
-					eventDisp.enqueueTypedDeletion(ev, inOSO, snappyBuf)
-				},
-				OnExpiration: func(ev *models.ExpirationEvent, inOSO bool) {
-					eventDisp.enqueueTypedExpiration(ev, inOSO)
-				},
-				PoolSnappy: true,
-			}
-		} else {
-			typedHandlers = couchbase.TypedEventHandlers{
-				OnMutation: func(ev *models.MutationEvent, inOSO bool, _ *[]byte) {
-					s.handleTypedMutation(ev, inOSO)
-				},
-				OnDeletion: func(ev *models.DeletionEvent, inOSO bool, _ *[]byte) {
-					s.handleTypedDeletion(ev, inOSO)
-				},
-				OnExpiration: func(ev *models.ExpirationEvent, inOSO bool) {
-					s.handleTypedExpiration(ev, inOSO)
-				},
-				PoolSnappy: false,
-			}
-		}
-	}
+	typedHandlers, hasTyped := s.buildTypedEventHandlers(eventDisp)
 
 	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
 	offsets.Range(func(vbID uint16, off *models.Offset) bool {
@@ -2014,6 +1983,41 @@ func (s *stream) buildObservers(
 	})
 
 	return observers
+}
+
+func (s *stream) buildTypedEventHandlers(eventDisp *eventDispatcher) (couchbase.TypedEventHandlers, bool) {
+	if s.typedConsumer == nil {
+		return couchbase.TypedEventHandlers{}, false
+	}
+
+	if eventDisp != nil {
+		eventDisp.setTypedHandlers(s.handleTypedMutation, s.handleTypedDeletion, s.handleTypedExpiration)
+		return couchbase.TypedEventHandlers{
+			OnMutation: func(ev *models.MutationEvent, inOSO bool, snappyBuf *[]byte) {
+				eventDisp.enqueueTypedMutation(ev, inOSO, snappyBuf)
+			},
+			OnDeletion: func(ev *models.DeletionEvent, inOSO bool, snappyBuf *[]byte) {
+				eventDisp.enqueueTypedDeletion(ev, inOSO, snappyBuf)
+			},
+			OnExpiration: func(ev *models.ExpirationEvent, inOSO bool) {
+				eventDisp.enqueueTypedExpiration(ev, inOSO)
+			},
+			PoolSnappy: true,
+		}, true
+	}
+
+	return couchbase.TypedEventHandlers{
+		OnMutation: func(ev *models.MutationEvent, inOSO bool, _ *[]byte) {
+			s.handleTypedMutation(ev, inOSO)
+		},
+		OnDeletion: func(ev *models.DeletionEvent, inOSO bool, _ *[]byte) {
+			s.handleTypedDeletion(ev, inOSO)
+		},
+		OnExpiration: func(ev *models.ExpirationEvent, inOSO bool) {
+			s.handleTypedExpiration(ev, inOSO)
+		},
+		PoolSnappy: false,
+	}, true
 }
 
 func (s *stream) resolveRollbackDisabled() bool {

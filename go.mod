@@ -20,7 +20,6 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
-	github.com/rs/zerolog v1.35.1
 	github.com/valyala/fasthttp v1.69.0
 	golang.org/x/sync v0.19.0
 	google.golang.org/grpc v1.79.3

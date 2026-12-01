@@ -10,10 +10,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/couchbase/gocbcore/v10"
-	"github.com/rs/zerolog"
 )
 
 const (
@@ -22,78 +20,82 @@ const (
 	INFO  = "info"
 	DEBUG = "debug"
 	TRACE = "trace"
+
+	// LevelTrace is the custom slog level corresponding to go-dcp's trace verbosity
+	// (4 below slog.LevelDebug, following log/slog's level spacing convention).
+	LevelTrace = slog.LevelDebug - 4
 )
 
 type Logger struct {
-	z      zerolog.Logger
 	s      *slog.Logger
 	mu     sync.RWMutex
 	custom bool
 }
 
-var Log = &Logger{z: newZerolog(os.Stdout, zerolog.InfoLevel)}
+var Log = &Logger{s: newDefaultSlog(os.Stdout, slog.LevelInfo)}
 
-func newZerolog(w io.Writer, level zerolog.Level) zerolog.Logger {
-	return zerolog.New(w).Level(level).With().Timestamp().Logger()
+func replaceTraceLevel(_ []string, a slog.Attr) slog.Attr {
+	if a.Key == slog.LevelKey {
+		if lvl, ok := a.Value.Any().(slog.Level); ok && lvl == LevelTrace {
+			a.Value = slog.StringValue("TRACE")
+		}
+	}
+	return a
 }
 
-func (l *Logger) getBackend() (zerolog.Logger, *slog.Logger) {
+func newDefaultSlog(w io.Writer, level slog.Level) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{
+		Level:       level,
+		ReplaceAttr: replaceTraceLevel,
+	}))
+}
+
+// New creates a standalone Logger backed by the standard library *slog.Logger.
+// If l is nil, slog.Default() is used.
+func New(l *slog.Logger) *Logger {
+	if l == nil {
+		l = slog.Default()
+	}
+	return &Logger{s: l, custom: true}
+}
+
+func (l *Logger) getBackend() *slog.Logger {
 	l.mu.RLock()
-	z, s := l.z, l.s
+	s := l.s
 	l.mu.RUnlock()
-	return z, s
+	if s == nil {
+		return slog.Default()
+	}
+	return s
+}
+
+func (l *Logger) write(level slog.Level, msg string, args []any) {
+	s := l.getBackend()
+	ctx := context.Background()
+	if !s.Enabled(ctx, level) {
+		return
+	}
+	s.Log(ctx, level, msg, args...)
 }
 
 func (l *Logger) Trace(msg string, args ...any) {
-	z, s := l.getBackend()
-	if s != nil {
-		writeSlog(s, LevelTrace, msg, args)
-		return
-	}
-	l.write(z.Trace(), msg, args)
+	l.write(LevelTrace, msg, args)
 }
 
 func (l *Logger) Debug(msg string, args ...any) {
-	z, s := l.getBackend()
-	if s != nil {
-		writeSlog(s, slog.LevelDebug, msg, args)
-		return
-	}
-	l.write(z.Debug(), msg, args)
+	l.write(slog.LevelDebug, msg, args)
 }
 
 func (l *Logger) Info(msg string, args ...any) {
-	z, s := l.getBackend()
-	if s != nil {
-		writeSlog(s, slog.LevelInfo, msg, args)
-		return
-	}
-	l.write(z.Info(), msg, args)
+	l.write(slog.LevelInfo, msg, args)
 }
 
 func (l *Logger) Warn(msg string, args ...any) {
-	z, s := l.getBackend()
-	if s != nil {
-		writeSlog(s, slog.LevelWarn, msg, args)
-		return
-	}
-	l.write(z.Warn(), msg, args)
+	l.write(slog.LevelWarn, msg, args)
 }
 
 func (l *Logger) Error(msg string, args ...any) {
-	z, s := l.getBackend()
-	if s != nil {
-		writeSlog(s, slog.LevelError, msg, args)
-		return
-	}
-	l.write(z.Error(), msg, args)
-}
-
-func (l *Logger) write(event *zerolog.Event, msg string, args []any) {
-	if event == nil {
-		return
-	}
-	fields(event, args).Msg(msg)
+	l.write(slog.LevelError, msg, args)
 }
 
 func IsCustom() bool {
@@ -115,21 +117,18 @@ func syncGoCbCoreLoggerLevel(level gocbcore.LogLevel) {
 	})
 }
 
-func syncGoCbCoreLogger(level zerolog.Level) {
-	effective := level
-	if global := zerolog.GlobalLevel(); global > effective {
-		effective = global
+// Set configures go-dcp's global logger (and the underlying gocbcore logger)
+// to emit structured logs through the provided standard library *slog.Logger.
+// If l is nil, slog.Default() is used.
+func Set(l *slog.Logger) {
+	if l == nil {
+		l = slog.Default()
 	}
-	syncGoCbCoreLoggerLevel(zeroToCore(effective))
-}
-
-func Set(l zerolog.Logger) {
 	Log.mu.Lock()
-	Log.z = l
-	Log.s = nil
+	Log.s = l
 	Log.custom = true
 	Log.mu.Unlock()
-	syncGoCbCoreLogger(l.GetLevel())
+	syncGoCbCoreLoggerLevel(slogToCore(l))
 }
 
 func InitDefaultLogger(logLevel string) {
@@ -139,118 +138,66 @@ func InitDefaultLogger(logLevel string) {
 		panic(err)
 	}
 
+	s := newDefaultSlog(os.Stdout, level)
 	Log.mu.Lock()
-	Log.z = newZerolog(os.Stdout, level)
-	Log.s = nil
+	Log.s = s
 	Log.custom = false
 	Log.mu.Unlock()
-	syncGoCbCoreLogger(level)
+	syncGoCbCoreLoggerLevel(slogToCore(s))
 }
 
-func ParseLevel(level string) (zerolog.Level, error) {
+// ParseLevel converts a go-dcp log level string ("error", "warn", "warning",
+// "info", "debug", "trace") into its corresponding slog.Level.
+func ParseLevel(level string) (slog.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case ERROR:
-		return zerolog.ErrorLevel, nil
+		return slog.LevelError, nil
 	case WARN, "warning":
-		return zerolog.WarnLevel, nil
+		return slog.LevelWarn, nil
 	case "", INFO:
-		return zerolog.InfoLevel, nil
+		return slog.LevelInfo, nil
 	case DEBUG:
-		return zerolog.DebugLevel, nil
+		return slog.LevelDebug, nil
 	case TRACE:
-		return zerolog.TraceLevel, nil
+		return LevelTrace, nil
 	default:
 		return 0, errors.New("unknown log level: " + level)
 	}
 }
 
-func fields(event *zerolog.Event, args []any) *zerolog.Event {
-	for i := 0; i < len(args); i += 2 {
-		if i+1 >= len(args) {
-			return event.Interface("args", args[i])
-		}
-
-		key, ok := args[i].(string)
-		if !ok {
-			event = event.Interface("invalidKey", args[i])
-			event = field(event, "invalidValue", args[i+1])
-			continue
-		}
-		event = field(event, key, args[i+1])
-	}
-	return event
-}
-
-func field(event *zerolog.Event, key string, value any) *zerolog.Event {
-	switch v := value.(type) {
-	case error:
-		return event.AnErr(key, v)
-	case string:
-		return event.Str(key, v)
-	case bool:
-		return event.Bool(key, v)
-	case int:
-		return event.Int(key, v)
-	case int8:
-		return event.Int8(key, v)
-	case int16:
-		return event.Int16(key, v)
-	case int32:
-		return event.Int32(key, v)
-	case int64:
-		return event.Int64(key, v)
-	case uint:
-		return event.Uint(key, v)
-	case uint8:
-		return event.Uint8(key, v)
-	case uint16:
-		return event.Uint16(key, v)
-	case uint32:
-		return event.Uint32(key, v)
-	case uint64:
-		return event.Uint64(key, v)
-	case float32:
-		return event.Float32(key, v)
-	case float64:
-		return event.Float64(key, v)
-	case time.Duration:
-		return event.Dur(key, v)
-	case time.Time:
-		return event.Time(key, v)
-	case fmt.Stringer:
-		return event.Stringer(key, v)
-	default:
-		return event.Interface(key, v)
-	}
-}
-
-func zeroToCore(level zerolog.Level) gocbcore.LogLevel {
-	switch level {
-	case zerolog.TraceLevel:
+func slogToCore(l *slog.Logger) gocbcore.LogLevel {
+	ctx := context.Background()
+	switch {
+	case l.Enabled(ctx, LevelTrace):
 		return gocbcore.LogMaxVerbosity
-	case zerolog.DebugLevel:
+	case l.Enabled(ctx, slog.LevelDebug):
 		return gocbcore.LogDebug
-	case zerolog.InfoLevel:
+	case l.Enabled(ctx, slog.LevelInfo):
 		return gocbcore.LogInfo
-	case zerolog.WarnLevel:
+	case l.Enabled(ctx, slog.LevelWarn):
 		return gocbcore.LogWarn
-	case zerolog.ErrorLevel, zerolog.FatalLevel, zerolog.PanicLevel:
+	case l.Enabled(ctx, slog.LevelError):
 		return gocbcore.LogError
-	case zerolog.NoLevel, zerolog.Disabled:
-		return gocbcore.LogLevel(-1)
 	default:
-		return gocbcore.LogError
+		return gocbcore.LogLevel(-1)
 	}
 }
 
-var coreToZero = map[gocbcore.LogLevel]zerolog.Level{
-	gocbcore.LogError:        zerolog.ErrorLevel,
-	gocbcore.LogWarn:         zerolog.WarnLevel,
-	gocbcore.LogInfo:         zerolog.InfoLevel,
-	gocbcore.LogDebug:        zerolog.DebugLevel,
-	gocbcore.LogTrace:        zerolog.TraceLevel,
-	gocbcore.LogSched:        zerolog.TraceLevel,
-	gocbcore.LogMaxVerbosity: zerolog.TraceLevel,
+func coreToSlogLevel(level gocbcore.LogLevel) slog.Level {
+	switch level {
+	case gocbcore.LogError:
+		return slog.LevelError
+	case gocbcore.LogWarn:
+		return slog.LevelWarn
+	case gocbcore.LogInfo:
+		return slog.LevelInfo
+	case gocbcore.LogDebug:
+		return slog.LevelDebug
+	case gocbcore.LogTrace, gocbcore.LogSched, gocbcore.LogMaxVerbosity:
+		return LevelTrace
+	default:
+		return LevelTrace
+	}
 }
 
 type goCbCoreLogger struct {
@@ -266,27 +213,12 @@ func (l *goCbCoreLogger) Log(level gocbcore.LogLevel, _ int, format string, v ..
 		return nil
 	}
 
-	z, s := Log.getBackend()
-	if s != nil {
-		sLevel := coreToSlogLevel(level)
-		ctx := context.Background()
-		if !s.Enabled(ctx, sLevel) {
-			return nil
-		}
-		s.Log(ctx, sLevel, fmt.Sprintf(format, v...), "component", "gocbcore")
+	s := Log.getBackend()
+	sLevel := coreToSlogLevel(level)
+	ctx := context.Background()
+	if !s.Enabled(ctx, sLevel) {
 		return nil
 	}
-
-	zLevel, ok := coreToZero[level]
-	if !ok {
-		zLevel = zerolog.TraceLevel
-	}
-
-	event := z.WithLevel(zLevel)
-	if !event.Enabled() {
-		return nil
-	}
-
-	event.Str("component", "gocbcore").Msg(fmt.Sprintf(format, v...))
+	s.Log(ctx, sLevel, fmt.Sprintf(format, v...), "component", "gocbcore")
 	return nil
 }

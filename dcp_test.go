@@ -28,7 +28,6 @@ import (
 	"github.com/asaskevich/EventBus"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/rs/zerolog"
 )
 
 func TestNewDcpConfigWithEnvVariables(t *testing.T) {
@@ -105,7 +104,7 @@ func TestConstructorsInvalidInputsAndSimpleConsumer(t *testing.T) {
 
 	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })
 	var buf bytes.Buffer
-	if _, err := NewDcpWithLogger(12345, func(*models.ListenerContext) {}, zerolog.New(&buf)); err == nil {
+	if _, err := NewDcpWithLogger(12345, func(*models.ListenerContext) {}, slog.New(slog.NewJSONHandler(&buf, nil))); err == nil {
 		t.Fatal("expected error from NewDcpWithLogger on invalid config")
 	}
 	if !logger.IsCustom() {
@@ -144,7 +143,7 @@ func (*noopTypedConsumer) OnExpiration(*models.ExpirationEvent) bool { return tr
 func TestPrintConfigurationMasksPassword(t *testing.T) {
 	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })
 	var buf bytes.Buffer
-	logger.Set(zerolog.New(&buf).Level(zerolog.InfoLevel))
+	logger.Set(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	cfg := config.Dcp{
 		Hosts:    []string{"http://admin:hostsecret@cb-1:8091"},
@@ -866,7 +865,7 @@ func TestDcp_MultipleInstancesShareMetricsPort(t *testing.T) {
 	}
 }
 
-func TestNewDcpWithSlogAndTypedDcpWithSlog(t *testing.T) {
+func TestNewDcpWithLoggerAndTypedDcpWithLogger(t *testing.T) {
 	t.Cleanup(func() {
 		logger.InitDefaultLogger(logger.INFO)
 	})
@@ -874,7 +873,7 @@ func TestNewDcpWithSlogAndTypedDcpWithSlog(t *testing.T) {
 	var buf bytes.Buffer
 	sl := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	if _, err := NewDcpWithSlog(12345, func(*models.ListenerContext) {}, sl); err == nil {
+	if _, err := NewDcpWithLogger(12345, func(*models.ListenerContext) {}, sl); err == nil {
 		t.Fatal("expected invalid config error")
 	}
 	if !logger.IsCustom() {
@@ -886,7 +885,7 @@ func TestNewDcpWithSlogAndTypedDcpWithSlog(t *testing.T) {
 		t.Fatalf("expected slog output, got %q", buf.String())
 	}
 
-	if _, err := NewTypedDcpWithSlog(&config.Dcp{}, nil, sl); err == nil {
+	if _, err := NewTypedDcpWithLogger(&config.Dcp{}, nil, sl); err == nil {
 		t.Fatal("expected nil consumer error")
 	}
 }

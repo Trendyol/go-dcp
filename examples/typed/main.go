@@ -67,7 +67,7 @@ func main() {
 	slogger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	consumer := &typedConsumer{log: slogger}
 
-	connector, err := dcp.NewTypedDcpWithSlog("config.yml", consumer, slogger)
+	connector, err := dcp.NewTypedDcpWithLogger("config.yml", consumer, slogger)
 	if err != nil {
 		panic(err)
 	}

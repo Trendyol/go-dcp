@@ -29,7 +29,6 @@ import (
 	"github.com/asaskevich/EventBus"
 	"github.com/bytedance/sonic"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
 
@@ -719,21 +718,16 @@ func newDcpConfig(path string) (config.Dcp, error) {
 	return c, nil
 }
 
-func NewDcpWithLogger(cfg any, listener models.Listener, log zerolog.Logger) (Dcp, error) {
+// NewDcpWithLogger creates a new Dcp client configured to log through the standard library *slog.Logger.
+func NewDcpWithLogger(cfg any, listener models.Listener, log *slog.Logger) (Dcp, error) {
 	logger.Set(log)
 	return NewDcp(cfg, listener)
 }
 
-// NewDcpWithSlog creates a new Dcp client configured to log through the standard library *slog.Logger.
-func NewDcpWithSlog(cfg any, listener models.Listener, log *slog.Logger) (Dcp, error) {
-	logger.SetSlog(log)
-	return NewDcp(cfg, listener)
-}
-
-// NewTypedDcpWithSlog creates a new zero-allocation TypedConsumer Dcp client configured to log
+// NewTypedDcpWithLogger creates a new zero-allocation TypedConsumer Dcp client configured to log
 // through the standard library *slog.Logger.
-func NewTypedDcpWithSlog(cfg any, consumer models.TypedConsumer, log *slog.Logger) (Dcp, error) {
-	logger.SetSlog(log)
+func NewTypedDcpWithLogger(cfg any, consumer models.TypedConsumer, log *slog.Logger) (Dcp, error) {
+	logger.Set(log)
 	return NewTypedDcp(cfg, consumer)
 }
 

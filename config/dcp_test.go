@@ -2,13 +2,13 @@ package config
 
 import (
 	"bytes"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/couchbase/gocbcore/v10"
-	"github.com/rs/zerolog"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -626,7 +626,7 @@ func TestApplyLogging_CustomLoggerSkipped(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	logger.Set(zerolog.New(&buf))
+	logger.Set(slog.New(slog.NewJSONHandler(&buf, nil)))
 
 	c := &Dcp{}
 	c.applyLogging()

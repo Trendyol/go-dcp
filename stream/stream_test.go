@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,6 @@ import (
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 	"github.com/couchbase/gocbcore/v10"
-	"github.com/rs/zerolog"
 )
 
 // Embedding an uninitialized interface makes unexpected network calls fail
@@ -1025,21 +1025,21 @@ func TestStream_CloseStreamErrorSeverity(t *testing.T) {
 		{
 			name:      "key_enoent_kv_error",
 			err:       &gocbcore.KeyValueError{InnerError: gocbcore.ErrDocumentNotFound, StatusCode: 1},
-			wantLevel: "debug",
+			wantLevel: "DEBUG",
 		},
-		{name: "dcp_stream_closed", err: gocbcore.ErrDCPStreamClosed, wantLevel: "debug"},
-		{name: "shutdown", err: gocbcore.ErrShutdown, wantLevel: "debug"},
-		{name: "socket_closed", err: gocbcore.ErrSocketClosed, wantLevel: "debug"},
-		{name: "socket_closed_by_client", err: gocbcore.ErrSocketClosedByClient, wantLevel: "debug"},
-		{name: "request_canceled", err: gocbcore.ErrRequestCanceled, wantLevel: "debug"},
-		{name: "unexpected_timeout", err: gocbcore.ErrTimeout, wantLevel: "warn"},
-		{name: "unexpected_generic", err: errors.New("boom"), wantLevel: "warn"},
+		{name: "dcp_stream_closed", err: gocbcore.ErrDCPStreamClosed, wantLevel: "DEBUG"},
+		{name: "shutdown", err: gocbcore.ErrShutdown, wantLevel: "DEBUG"},
+		{name: "socket_closed", err: gocbcore.ErrSocketClosed, wantLevel: "DEBUG"},
+		{name: "socket_closed_by_client", err: gocbcore.ErrSocketClosedByClient, wantLevel: "DEBUG"},
+		{name: "request_canceled", err: gocbcore.ErrRequestCanceled, wantLevel: "DEBUG"},
+		{name: "unexpected_timeout", err: gocbcore.ErrTimeout, wantLevel: "WARN"},
+		{name: "unexpected_generic", err: errors.New("boom"), wantLevel: "WARN"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			logger.Set(zerolog.New(&buf).Level(zerolog.DebugLevel))
+			logger.Set(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 			logCloseStreamError("cannot close stream", 42, tc.err)
 
@@ -1690,6 +1690,10 @@ func TestStream_LegacyBranchResyncSyntheticClosedAfterCloseErrorReopens(t *testi
 	// the CloseStream error, listenEnd must still reopen the vBucket instead of killing it.
 	st, baseClient, _ := newFullTestStream(&couchbase.Version{Major: 5, Minor: 0}, &couchbase.BucketInfo{})
 	st.reopenRetryDelay = time.Millisecond
+	st.streamEndNotSupportedData.resyncQuietWindow = time.Millisecond
+	st.streamEndNotSupportedData.resyncCloseGap = time.Millisecond
+	st.streamEndNotSupportedData.resyncQuietWindow = time.Millisecond
+	st.streamEndNotSupportedData.resyncCloseGap = time.Millisecond
 
 	var (
 		mu          sync.Mutex
@@ -1788,6 +1792,68 @@ func TestStream_LegacyBranchResyncSyntheticClosedAfterCloseErrorReopens(t *testi
 	}
 }
 
+func TestStream_LegacyBranchResyncWaitsForStreamEndQuietWindow(t *testing.T) {
+	st, baseClient, _ := newFullTestStream(&couchbase.Version{Major: 5, Minor: 0}, &couchbase.BucketInfo{})
+	st.reopenRetryDelay = time.Millisecond
+	st.streamEndNotSupportedData.resyncQuietWindow = 60 * time.Millisecond
+	st.streamEndNotSupportedData.resyncCloseGap = 20 * time.Millisecond
+
+	var (
+		mu            sync.Mutex
+		obsByVb       = make(map[uint16]couchbase.Observer)
+		closeCalls    atomic.Int32
+		reopenedVb0Ch = make(chan struct{}, 1)
+	)
+	mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+	mockClient.onOpen = func(_ context.Context, vbID uint16, _ *models.Offset, obs couchbase.Observer) error {
+		mu.Lock()
+		prev := obsByVb[vbID]
+		obsByVb[vbID] = obs
+		mu.Unlock()
+		if prev == nil {
+			obs.SetVbUUID(100)
+		} else {
+			obs.SetVbUUID(200)
+			if vbID == 0 {
+				select {
+				case reopenedVb0Ch <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return nil
+	}
+	mockClient.onClose = func(_ context.Context, _ uint16) error {
+		closeCalls.Add(1)
+		return nil
+	}
+	st.client = mockClient
+	st.Open()
+	defer st.Close(true)
+
+	// Trigger branch invalidation on vb 0 (simulating ObserveVb during graceful failover).
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 200, SeqNo: 2})
+
+	// Before the quiet window expires, server sends DCP_STREAM_END (StateChanged) and vb 0 reopens on VbUUID 200.
+	time.Sleep(15 * time.Millisecond)
+	mu.Lock()
+	obs0 := obsByVb[0]
+	mu.Unlock()
+	obs0.End(models.DcpStreamEnd{VbID: 0}, gocbcore.ErrDCPStreamStateChanged)
+
+	select {
+	case <-reopenedVb0Ch:
+	case <-time.After(time.Second):
+		t.Fatal("vb 0 did not reopen after server-initiated StreamEnd")
+	}
+
+	// Wait past the quiet window: resyncBranchInvalidated must observe vb 0 is already healed and issue 0 CloseStream calls.
+	st.lifecycle.wg.Wait()
+	if got := closeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 CloseStream calls when server StreamEnd healed stream during quiet window, got %d", got)
+	}
+}
+
 func TestStream_LegacyBranchResyncSerializesCloseStream(t *testing.T) {
 	const numVBs = 16
 	cfg := &config.Dcp{
@@ -1817,6 +1883,8 @@ func TestStream_LegacyBranchResyncSerializesCloseStream(t *testing.T) {
 		&models.EmptyEventHandler{}, tracing.NewTracerComponent(),
 	).(*stream)
 	st.reopenRetryDelay = time.Millisecond
+	st.streamEndNotSupportedData.resyncQuietWindow = time.Millisecond
+	st.streamEndNotSupportedData.resyncCloseGap = time.Millisecond
 
 	var (
 		mu              sync.Mutex

@@ -3,18 +3,18 @@ package logger
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/couchbase/gocbcore/v10"
-	"github.com/rs/zerolog"
 )
 
 func TestJSONShape(t *testing.T) {
 	var buf bytes.Buffer
-	l := &Logger{z: newZerolog(&buf, zerolog.InfoLevel)}
+	l := New(newDefaultSlog(&buf, slog.LevelInfo))
 	l.Info("connected", "hosts", "localhost", "bucket", "beer")
 	l.Debug("hidden")
 	l.Trace("also hidden")
@@ -28,7 +28,7 @@ func TestJSONShape(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec["message"] != "connected" || rec["level"] != INFO {
+	if rec["msg"] != "connected" || rec["level"] != "INFO" {
 		t.Fatalf("unexpected record: %v", rec)
 	}
 	if rec["hosts"] != "localhost" || rec["bucket"] != "beer" {
@@ -41,7 +41,7 @@ func TestJSONShape(t *testing.T) {
 
 func TestLevelsAndWarn(t *testing.T) {
 	var buf bytes.Buffer
-	l := &Logger{z: newZerolog(&buf, zerolog.TraceLevel)}
+	l := New(newDefaultSlog(&buf, LevelTrace))
 	l.Trace("t", "vbID", uint16(3))
 	l.Debug("d")
 	l.Info("i")
@@ -53,7 +53,7 @@ func TestLevelsAndWarn(t *testing.T) {
 		t.Fatalf("got %d lines: %s", len(lines), buf.String())
 	}
 
-	wantLevels := []string{TRACE, DEBUG, INFO, WARN, ERROR}
+	wantLevels := []string{"TRACE", "DEBUG", "INFO", "WARN", "ERROR"}
 	for i, want := range wantLevels {
 		var rec map[string]any
 		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
@@ -68,16 +68,16 @@ func TestLevelsAndWarn(t *testing.T) {
 func TestParseLevel(t *testing.T) {
 	cases := []struct {
 		in      string
-		want    zerolog.Level
+		want    slog.Level
 		wantErr bool
 	}{
-		{"error", zerolog.ErrorLevel, false},
-		{" WARN ", zerolog.WarnLevel, false},
-		{"warning", zerolog.WarnLevel, false},
-		{"", zerolog.InfoLevel, false},
-		{"info", zerolog.InfoLevel, false},
-		{"debug", zerolog.DebugLevel, false},
-		{"trace", zerolog.TraceLevel, false},
+		{"error", slog.LevelError, false},
+		{" WARN ", slog.LevelWarn, false},
+		{"warning", slog.LevelWarn, false},
+		{"", slog.LevelInfo, false},
+		{"info", slog.LevelInfo, false},
+		{"debug", slog.LevelDebug, false},
+		{"trace", LevelTrace, false},
 		{"verbose", 0, true},
 	}
 
@@ -96,9 +96,9 @@ type sampleStringer string
 
 func (s sampleStringer) String() string { return string(s) }
 
-func TestFieldTypesAndEdgeCases(t *testing.T) {
+func TestFieldTypesAndNilFallback(t *testing.T) {
 	var buf bytes.Buffer
-	l := &Logger{z: newZerolog(&buf, zerolog.InfoLevel)}
+	l := New(newDefaultSlog(&buf, slog.LevelInfo))
 
 	now := time.Unix(1700000000, 0).UTC()
 	l.Info(
@@ -107,22 +107,12 @@ func TestFieldTypesAndEdgeCases(t *testing.T) {
 		"str", "v",
 		"bool", true,
 		"int", int(-1),
-		"int8", int8(-2),
-		"int16", int16(-3),
-		"int32", int32(-4),
-		"int64", int64(-5),
-		"uint", uint(1),
-		"uint8", uint8(2),
 		"uint16", uint16(3),
-		"uint32", uint32(4),
-		"uint64", uint64(5),
-		"f32", float32(1.5),
 		"f64", float64(2.5),
 		"dur", 250*time.Millisecond,
 		"tm", now,
 		"stringer", sampleStringer("hello"),
 		"iface", map[string]int{"a": 1},
-		123, "bad-key-val",
 		"dangling",
 	)
 
@@ -131,9 +121,18 @@ func TestFieldTypesAndEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	if rec["err"] != "boom" || rec["str"] != "v" || rec["bool"] != true ||
-		rec["stringer"] != "hello" || rec["invalidValue"] != "bad-key-val" ||
-		rec["args"] != "dangling" {
+		rec["stringer"] != "hello" || rec["!BADKEY"] != "dangling" {
 		t.Fatalf("unexpected fields: %v", rec)
+	}
+
+	// Nil logger falls back to slog.Default() without panicking.
+	nilLogger := New(nil)
+	if nilLogger.getBackend() == nil {
+		t.Fatal("expected non-nil default backend from New(nil)")
+	}
+	var zeroLogger Logger
+	if zeroLogger.getBackend() == nil {
+		t.Fatal("expected non-nil default backend from zero-value Logger")
 	}
 }
 
@@ -143,14 +142,20 @@ func TestSetAndInitDefaultLogger(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	Set(newZerolog(&buf, zerolog.DebugLevel))
+	Set(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	if !IsCustom() {
 		t.Fatal("expected IsCustom() to be true after Set")
 	}
 
-	Log.Debug("custom-msg")
+	Log.Debug("custom-msg", "bucket", "orders")
 	if !strings.Contains(buf.String(), "custom-msg") {
 		t.Fatalf("expected custom logger output, got %q", buf.String())
+	}
+
+	// Set(nil) falls back to slog.Default() cleanly.
+	Set(nil)
+	if !IsCustom() {
+		t.Fatal("expected IsCustom() to be true after Set(nil)")
 	}
 
 	InitDefaultLogger(WARN)
@@ -169,34 +174,51 @@ func TestInitDefaultLogger_PanicsOnInvalidLevel(t *testing.T) {
 	InitDefaultLogger("invalid-level")
 }
 
-func TestZeroToCoreAndGoCbCoreLogger(t *testing.T) {
+func TestSlogToCoreAndGoCbCoreLogger(t *testing.T) {
 	t.Cleanup(func() {
 		InitDefaultLogger(INFO)
 	})
 
 	levelCases := []struct {
-		in   zerolog.Level
-		want gocbcore.LogLevel
+		level slog.Level
+		want  gocbcore.LogLevel
 	}{
-		{zerolog.TraceLevel, gocbcore.LogMaxVerbosity},
-		{zerolog.DebugLevel, gocbcore.LogDebug},
-		{zerolog.InfoLevel, gocbcore.LogInfo},
-		{zerolog.WarnLevel, gocbcore.LogWarn},
-		{zerolog.ErrorLevel, gocbcore.LogError},
-		{zerolog.FatalLevel, gocbcore.LogError},
-		{zerolog.PanicLevel, gocbcore.LogError},
-		{zerolog.NoLevel, gocbcore.LogLevel(-1)},
-		{zerolog.Disabled, gocbcore.LogLevel(-1)},
-		{zerolog.Level(99), gocbcore.LogError},
+		{LevelTrace, gocbcore.LogMaxVerbosity},
+		{slog.LevelDebug, gocbcore.LogDebug},
+		{slog.LevelInfo, gocbcore.LogInfo},
+		{slog.LevelWarn, gocbcore.LogWarn},
+		{slog.LevelError, gocbcore.LogError},
+		{slog.LevelError + 8, gocbcore.LogLevel(-1)},
 	}
 	for _, tc := range levelCases {
-		if got := zeroToCore(tc.in); got != tc.want {
-			t.Errorf("zeroToCore(%v) = %v, want %v", tc.in, got, tc.want)
+		var sink bytes.Buffer
+		sl := slog.New(slog.NewJSONHandler(&sink, &slog.HandlerOptions{Level: tc.level}))
+		if got := slogToCore(sl); got != tc.want {
+			t.Errorf("slogToCore(%v) = %v, want %v", tc.level, got, tc.want)
 		}
 	}
 
+	if got := coreToSlogLevel(gocbcore.LogError); got != slog.LevelError {
+		t.Errorf("coreToSlogLevel(LogError) = %v", got)
+	}
+	if got := coreToSlogLevel(gocbcore.LogWarn); got != slog.LevelWarn {
+		t.Errorf("coreToSlogLevel(LogWarn) = %v", got)
+	}
+	if got := coreToSlogLevel(gocbcore.LogInfo); got != slog.LevelInfo {
+		t.Errorf("coreToSlogLevel(LogInfo) = %v", got)
+	}
+	if got := coreToSlogLevel(gocbcore.LogDebug); got != slog.LevelDebug {
+		t.Errorf("coreToSlogLevel(LogDebug) = %v", got)
+	}
+	if got := coreToSlogLevel(gocbcore.LogTrace); got != LevelTrace {
+		t.Errorf("coreToSlogLevel(LogTrace) = %v", got)
+	}
+	if got := coreToSlogLevel(gocbcore.LogLevel(99)); got != LevelTrace {
+		t.Errorf("coreToSlogLevel(99) = %v", got)
+	}
+
 	var buf bytes.Buffer
-	Set(newZerolog(&buf, zerolog.TraceLevel))
+	Set(newDefaultSlog(&buf, LevelTrace))
 
 	cbLogger := &goCbCoreLogger{}
 	cbLogger.setMaxLevel(gocbcore.LogInfo)
@@ -210,7 +232,7 @@ func TestZeroToCoreAndGoCbCoreLogger(t *testing.T) {
 	if err := cbLogger.Log(gocbcore.LogInfo, 0, "hello %s", "cb"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "hello cb") || !strings.Contains(buf.String(), "gocbcore") {
+	if !strings.Contains(buf.String(), "hello cb") || !strings.Contains(buf.String(), `"component":"gocbcore"`) {
 		t.Fatalf("unexpected gocbcore log output: %q", buf.String())
 	}
 
@@ -220,7 +242,7 @@ func TestZeroToCoreAndGoCbCoreLogger(t *testing.T) {
 	if err := cbLoggerAll.Log(gocbcore.LogLevel(99), 0, "unknown level"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "unknown level") {
+	if !strings.Contains(buf.String(), "unknown level") || !strings.Contains(buf.String(), `"level":"TRACE"`) {
 		t.Fatalf("expected fallback trace log, got %q", buf.String())
 	}
 }
@@ -246,7 +268,7 @@ func TestLogger_ConcurrentSetAndLog(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 20 {
-			Set(newZerolog(&syncBuffer{}, zerolog.DebugLevel))
+			Set(slog.New(slog.NewJSONHandler(&syncBuffer{}, &slog.HandlerOptions{Level: slog.LevelDebug})))
 		}
 	}()
 

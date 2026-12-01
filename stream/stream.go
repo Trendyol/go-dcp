@@ -23,13 +23,15 @@ import (
 )
 
 const (
-	defaultReopenMaxRetries = 30
-	defaultReopenBaseDelay  = 500 * time.Millisecond
-	defaultReopenMaxDelay   = 5 * time.Second
-	stateChangedReopenDelay = 50 * time.Millisecond
-	resyncCloseTimeout      = 10 * time.Second
-	resyncPendingEndTimeout = 5 * time.Second
-	barrierMarkTimeout      = 5 * time.Second
+	defaultReopenMaxRetries        = 30
+	defaultReopenBaseDelay         = 500 * time.Millisecond
+	defaultReopenMaxDelay          = 5 * time.Second
+	stateChangedReopenDelay        = 50 * time.Millisecond
+	resyncCloseTimeout             = 10 * time.Second
+	resyncPendingEndTimeout        = 5 * time.Second
+	defaultLegacyResyncQuietWindow = 2 * time.Second
+	defaultLegacyResyncCloseGap    = 200 * time.Millisecond
+	barrierMarkTimeout             = 5 * time.Second
 )
 
 type Stream interface {
@@ -581,10 +583,14 @@ func (l *streamLifecycle) isClosing() bool {
 }
 
 type streamEndNotSupportedData struct {
-	queue    chan struct{}
-	closeSem chan struct{}
-	ending   atomic.Bool
-	opMu     sync.RWMutex
+	queue             chan struct{}
+	closeSem          chan struct{}
+	resyncQuietWindow time.Duration
+	resyncCloseGap    time.Duration
+	lastStreamEndNano atomic.Int64
+	lastCloseNano     atomic.Int64
+	ending            atomic.Bool
+	opMu              sync.RWMutex
 }
 
 func (s *stream) isStaleOffset(
@@ -1538,6 +1544,89 @@ func (s *stream) canResyncBranch(vbID uint16, streamGen uint64, lifecycle *strea
 	return !s.closed.Load() && !lifecycle.isClosing() && !lifecycle.isVBRemoved(vbID) && s.isObserverBranchInvalidatedAt(vbID, streamGen)
 }
 
+func (s *stream) waitForLegacyResyncQuiet(
+	ctx context.Context,
+	vbID uint16,
+	streamGen uint64,
+	lifecycle *streamLifecycle,
+) bool {
+	if s.streamEndNotSupportedData == nil {
+		return true
+	}
+	window := s.streamEndNotSupportedData.resyncQuietWindow
+	if window <= 0 {
+		return true
+	}
+
+	// On Couchbase < 5.5.0, gocbcore's MB-26363 workaround reads client.opList
+	// without client.lock on CmdDcpCloseStream responses. Waiting for a quiet
+	// StreamEnd window lets server-initiated failover StreamEnds heal streams
+	// without calling CloseStream and avoids racing with dcpBufferQ removals.
+	minReadyAt := time.Now().Add(window)
+	for {
+		if !s.canResyncBranch(vbID, streamGen, lifecycle) {
+			return false
+		}
+		target := minReadyAt
+		if lastEnd := s.streamEndNotSupportedData.lastStreamEndNano.Load(); lastEnd > 0 {
+			if endQuietAt := time.Unix(0, lastEnd).Add(window); endQuietAt.After(target) {
+				target = endQuietAt
+			}
+		}
+		remaining := time.Until(target)
+		if remaining <= 0 {
+			return s.canResyncBranch(vbID, streamGen, lifecycle)
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *stream) waitForLegacyCloseGap(
+	ctx context.Context,
+	vbID uint16,
+	streamGen uint64,
+	lifecycle *streamLifecycle,
+) bool {
+	if s.streamEndNotSupportedData == nil {
+		return true
+	}
+	gap := s.streamEndNotSupportedData.resyncCloseGap
+	if gap <= 0 {
+		return true
+	}
+	for {
+		if !s.canResyncBranch(vbID, streamGen, lifecycle) {
+			return false
+		}
+		var target time.Time
+		if lastClose := s.streamEndNotSupportedData.lastCloseNano.Load(); lastClose > 0 {
+			target = time.Unix(0, lastClose).Add(gap)
+		}
+		if lastEnd := s.streamEndNotSupportedData.lastStreamEndNano.Load(); lastEnd > 0 {
+			if endQuietAt := time.Unix(0, lastEnd).Add(gap); endQuietAt.After(target) {
+				target = endQuietAt
+			}
+		}
+		remaining := time.Until(target)
+		if remaining <= 0 {
+			return s.canResyncBranch(vbID, streamGen, lifecycle)
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
 func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycle *streamLifecycle) {
 	if !s.canResyncBranch(vbID, streamGen, lifecycle) {
 		return
@@ -1545,6 +1634,10 @@ func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycl
 
 	ctx, cancel := s.newVBOpenContext(lifecycle, vbID)
 	defer cancel()
+
+	if !s.waitForLegacyResyncQuiet(ctx, vbID, streamGen, lifecycle) {
+		return
+	}
 
 	// On Couchbase < 5.5.0, gocbcore's MB-26363 workaround reads client.opList
 	// (Find / FindOpenStream) without holding client.lock on CmdDcpCloseStream
@@ -1555,7 +1648,7 @@ func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycl
 	}
 	defer s.releaseLegacyResyncSlot()
 
-	if !s.canResyncBranch(vbID, streamGen, lifecycle) {
+	if !s.waitForLegacyCloseGap(ctx, vbID, streamGen, lifecycle) {
 		return
 	}
 
@@ -1589,6 +1682,9 @@ func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycl
 	closeCtx, closeCancel := context.WithTimeout(ctx, resyncCloseTimeout)
 	err := s.closeStreamWithContext(closeCtx, vbID)
 	closeCancel()
+	if s.streamEndNotSupportedData != nil {
+		s.streamEndNotSupportedData.lastCloseNano.Store(time.Now().UnixNano())
+	}
 
 	if err != nil {
 		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, gocbcore.ErrAmbiguousTimeout) {
@@ -1709,10 +1805,13 @@ func (s *stream) recordStreamEnd(err error) {
 }
 
 func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *streamLifecycle) {
-	if s.streamEndNotSupportedData != nil && s.streamEndNotSupportedData.ending.Load() {
-		select {
-		case <-s.streamEndNotSupportedData.queue:
-		default:
+	if s.streamEndNotSupportedData != nil {
+		s.streamEndNotSupportedData.lastStreamEndNano.Store(time.Now().UnixNano())
+		if s.streamEndNotSupportedData.ending.Load() {
+			select {
+			case <-s.streamEndNotSupportedData.queue:
+			default:
+			}
 		}
 	}
 	lifecycle.mu.Lock()
@@ -1827,10 +1926,13 @@ func (s *stream) buildObservers(
 	if eventDisp != nil {
 		listenFn = func(args models.ListenerArgs) { eventDisp.enqueueEvent(args) }
 		endFn = func(ctx models.DcpStreamEndContext) {
-			if s.streamEndNotSupportedData != nil && s.streamEndNotSupportedData.ending.Load() {
-				select {
-				case <-s.streamEndNotSupportedData.queue:
-				default:
+			if s.streamEndNotSupportedData != nil {
+				s.streamEndNotSupportedData.lastStreamEndNano.Store(time.Now().UnixNano())
+				if s.streamEndNotSupportedData.ending.Load() {
+					select {
+					case <-s.streamEndNotSupportedData.queue:
+					default:
+					}
 				}
 			}
 			eventDisp.enqueueEnd(ctx, lifecycle)
@@ -3383,8 +3485,10 @@ func NewStream(client couchbase.Client,
 
 	if version != nil && version.Lower(couchbase.SrvVer550) {
 		st.streamEndNotSupportedData = &streamEndNotSupportedData{
-			queue:    make(chan struct{}, 1),
-			closeSem: make(chan struct{}, 1),
+			queue:             make(chan struct{}, 1),
+			closeSem:          make(chan struct{}, 1),
+			resyncQuietWindow: defaultLegacyResyncQuietWindow,
+			resyncCloseGap:    defaultLegacyResyncCloseGap,
 		}
 	}
 

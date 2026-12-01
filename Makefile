@@ -34,7 +34,6 @@ tidy:
 	cd examples/typed && go mod tidy && cd ../..
 	cd examples/grafana && go mod tidy && cd ../..
 	cd test/integration && go mod tidy && cd ../..
-	cd test/compatibility/go-dcp-redis && go mod tidy && cd ../../..
 
 create-cluster:
 	bash scripts/create_cluster.sh --version $(version) $(if $(hosts_path),--hosts-path $(hosts_path),)

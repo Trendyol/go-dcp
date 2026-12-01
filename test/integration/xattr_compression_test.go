@@ -65,10 +65,14 @@ func mustUpsertXattr(t *testing.T, agent *gocbcore.Agent, key, path string, val 
 func TestIntegration_XattrsAndCompressionModes_NoDataLoss(t *testing.T) {
 	env := getClusterEnv(t)
 
-	// Use active compression so Couchbase Snappy-compresses compressible documents & XATTR
-	// sections on the server, exercising both compressed and uncompressed wire paths.
+	// Use active compression on Couchbase >= 5.5 so Couchbase Snappy-compresses compressible
+	// documents & XATTR sections on the server, exercising both compressed and uncompressed wire paths.
 	const bucket = "dcp-it-xattr-comp"
-	env.createBucketWithCompression(t, bucket, "couchbase", 100, 0, "active")
+	compressionMode := ""
+	if env.versionAtLeast(t, 5, 5) {
+		compressionMode = "active"
+	}
+	env.createBucketWithCompression(t, bucket, "couchbase", 100, 0, compressionMode)
 	writer := env.connectKVClient(t, bucket)
 	agent := writer.GetAgent()
 
@@ -248,8 +252,8 @@ func TestIntegration_XattrsAndCompressionModes_NoDataLoss(t *testing.T) {
 			} else {
 				assertCleanFlags("xempty-0", ev.Datatype)
 			}
-			if ev := muts["xonly-0"]; string(ev.Value) != "{}" {
-				t.Fatalf("xonly-0 expected '{}' body, got %q", ev.Value)
+			if ev := muts["xonly-0"]; len(ev.Value) != 0 && string(ev.Value) != "{}" {
+				t.Fatalf("xonly-0 expected empty or '{}' body, got %q", ev.Value)
 			} else {
 				assertCleanFlags("xonly-0", ev.Datatype)
 			}

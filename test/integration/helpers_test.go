@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,10 +26,16 @@ import (
 )
 
 type clusterEnv struct {
-	hosts    []string
-	username string
-	password string
-	http     *http.Client
+	hosts       []string
+	username    string
+	password    string
+	http        *http.Client
+	versionOnce sync.Once
+	verRaw      string
+	verMajor    int
+	verMinor    int
+	verPatch    int
+	verErr      error
 }
 
 type cbNodeInfo struct {
@@ -171,6 +178,88 @@ func (e *clusterEnv) getPoolsDefault(t *testing.T) cbPoolsDefault {
 	return pd
 }
 
+func parseServerVersion(raw string) (int, int, int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if dash := strings.IndexByte(trimmed, '-'); dash != -1 {
+		trimmed = trimmed[:dash]
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 2 {
+		return 0, 0, 0, fmt.Errorf("invalid server version %q", raw)
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("invalid major version in %q: %w", raw, err)
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("invalid minor version in %q: %w", raw, err)
+	}
+	patch := 0
+	if len(parts) >= 3 {
+		patch, err = strconv.Atoi(parts[2])
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("invalid patch version in %q: %w", raw, err)
+		}
+	}
+	return major, minor, patch, nil
+}
+
+func (e *clusterEnv) loadServerVersion() {
+	e.versionOnce.Do(func() {
+		resp, err := e.doREST(http.MethodGet, "/pools", "", "")
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				b, readErr := io.ReadAll(resp.Body)
+				if readErr == nil {
+					var pools struct {
+						ImplementationVersion string `json:"implementationVersion"`
+					}
+					if json.Unmarshal(b, &pools) == nil && pools.ImplementationVersion != "" {
+						e.verRaw = pools.ImplementationVersion
+						e.verMajor, e.verMinor, e.verPatch, e.verErr = parseServerVersion(pools.ImplementationVersion)
+						return
+					}
+				}
+			}
+		}
+		if envVer := strings.TrimSpace(os.Getenv("CB_VERSION")); envVer != "" {
+			e.verRaw = envVer
+			e.verMajor, e.verMinor, e.verPatch, e.verErr = parseServerVersion(envVer)
+			return
+		}
+		e.verErr = fmt.Errorf("could not determine Couchbase server version from /pools or CB_VERSION: %v", err)
+	})
+}
+
+func (e *clusterEnv) serverVersion(t *testing.T) (int, int, int) {
+	t.Helper()
+	e.loadServerVersion()
+	if e.verErr != nil {
+		t.Fatalf("determine server version: %v", e.verErr)
+	}
+	return e.verMajor, e.verMinor, e.verPatch
+}
+
+func (e *clusterEnv) serverVersionString(t *testing.T) string {
+	t.Helper()
+	e.loadServerVersion()
+	if e.verErr != nil {
+		t.Fatalf("determine server version: %v", e.verErr)
+	}
+	return e.verRaw
+}
+
+func (e *clusterEnv) versionAtLeast(t *testing.T, major, minor int) bool {
+	t.Helper()
+	gotMajor, gotMinor, _ := e.serverVersion(t)
+	if gotMajor != major {
+		return gotMajor > major
+	}
+	return gotMinor >= minor
+}
+
 func (e *clusterEnv) createBucket(t *testing.T, name, bucketType string, ramMB, replicas int) {
 	t.Helper()
 	e.createBucketWithCompression(t, name, bucketType, ramMB, replicas, "")
@@ -188,6 +277,9 @@ func (e *clusterEnv) createBucketWithCompression(t *testing.T, name, bucketType 
 		"ramQuotaMB":    {fmt.Sprintf("%d", ramMB)},
 		"replicaNumber": {fmt.Sprintf("%d", replicas)},
 		"flushEnabled":  {"1"},
+	}
+	if !e.versionAtLeast(t, 6, 0) {
+		form.Set("authType", "sasl")
 	}
 	if compressionMode != "" {
 		form.Set("compressionMode", compressionMode)

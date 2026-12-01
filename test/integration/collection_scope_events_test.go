@@ -112,6 +112,9 @@ func (r *liveSystemEventRecorder) countDeletedScope(scope string) int {
 
 func TestIntegration_CollectionAndScopeSystemEvents_NoDataLoss(t *testing.T) {
 	env := getClusterEnv(t)
+	if !env.versionAtLeast(t, 7, 0) {
+		t.Skipf("Couchbase %s does not support scopes and collections (requires >= 7.0)", env.serverVersionString(t))
+	}
 
 	t.Run("scope wildcard dynamically streams new modified and dropped collections", func(t *testing.T) {
 		bucket := "dcp-it-scope-wild"

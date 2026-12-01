@@ -1,13 +1,17 @@
 #!/bin/bash
 
+DOCKER="${DOCKER:-docker}"
+
 echo "deleting nodes"
 
-NODES=$(docker network inspect couchbase --format '{{range .Containers}}{{printf "%s\n" .Name}}{{end}}')
+NODES=$($DOCKER network inspect couchbase --format '{{range .Containers}}{{printf "%s\n" .Name}}{{end}}' 2>/dev/null || true)
 
-echo "$NODES" | while read -r NAME ; do
-   docker rm -f "$NAME"
-done
+if [ -n "$NODES" ]; then
+  echo "$NODES" | while read -r NAME ; do
+    [ -n "$NAME" ] && $DOCKER rm -f "$NAME"
+  done
+fi
 
 echo "deleting network"
 
-docker network rm couchbase
+$DOCKER network rm couchbase || true

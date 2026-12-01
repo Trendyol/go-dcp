@@ -1,5 +1,10 @@
 #!/bin/bash
 
+set -euo pipefail
+
+DOCKER="${DOCKER:-docker}"
+COUCHBASE_IMAGE="${COUCHBASE_IMAGE:-couchbase/server}"
+
 POSITIONAL_ARGS=()
 
 VERSION=7.6.5
@@ -76,78 +81,119 @@ MASTER=""
 KNOWN_NODES=""
 
 echo "creating network"
-docker network create couchbase --subnet=$SUBNET
+$DOCKER network create couchbase --subnet="$SUBNET"
 
 check_db() {
   URL="http://$1:$REST_PORT/pools"
-  curl --silent --max-time 5 "$URL" > /dev/null
-  echo $?
+  curl --silent --fail --max-time 5 "$URL" > /dev/null
 }
 
 get_buckets() {
   URL="http://$1:$REST_PORT/pools/default/buckets"
-  RESPONSE=$(curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD")
-  echo "$RESPONSE"
+  curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD" || true
 }
 
-get_rebalance_logs() {
-  URL="http://$1:$REST_PORT/logs/rebalanceReport"
-  RESPONSE=$(curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD")
-  echo "$RESPONSE"
+get_tasks() {
+  URL="http://$1:$REST_PORT/pools/default/tasks"
+  curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD" || true
 }
 
-# url, data
+get_rebalance_progress() {
+  URL="http://$1:$REST_PORT/pools/default/rebalanceProgress"
+  curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD" || true
+}
+
+get_pools_default() {
+  URL="http://$1:$REST_PORT/pools/default"
+  curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD" || true
+}
+
+# auth_mode (auth|unauth), url, data
+do_post_impl() {
+  local mode="$1"
+  local url="$2"
+  local data="$3"
+  local attempt response
+
+  for attempt in 1 2 3 4 5; do
+    if [ "$mode" = "auth" ]; then
+      response=$(curl -s --max-time 30 -w ",status_code_%{http_code}" "$url" -X 'POST' -u "$USERNAME:$PASSWORD" --data "$data" || true)
+    else
+      response=$(curl -s --max-time 30 -w ",status_code_%{http_code}" "$url" -X 'POST' --data "$data" || true)
+    fi
+
+    if [[ "$response" == *"status_code_200" ]] || [[ "$response" == *"status_code_202" ]]; then
+      echo "$response"
+      return 0
+    fi
+
+    >&2 echo "attempt $attempt failed when POST $url = $response"
+    sleep 2
+  done
+
+  >&2 echo "ERROR: POST $url failed after retries"
+  return 1
+}
+
 do_post() {
-  RESPONSE=$(curl -s -w ",status_code_%{http_code}" "$1" -X 'POST' -u "$USERNAME:$PASSWORD" --data "$2")
-  if [[ "$RESPONSE" == *"status_code_200" ]] || [[ "$RESPONSE" == *"status_code_202" ]]; then
-    echo "$RESPONSE"
-  else
-    echo "error when POST $1 with $2 = $RESPONSE"
-  fi
+  do_post_impl "auth" "$1" "$2"
+}
+
+do_post_unauth() {
+  do_post_impl "unauth" "$1" "$2"
 }
 
 install_travel_sample() {
-  URL="http://$1:$REST_PORT/sampleBuckets/install"
-  RESPONSE=$(do_post "$URL" '["travel-sample"]')
-  echo "install_travel_sample > $RESPONSE"
+  local response
+  response=$(do_post "http://$1:$REST_PORT/sampleBuckets/install" '["travel-sample"]')
+  echo "install_travel_sample > $response"
 }
 
 node_init() {
-  URL="http://$1:$REST_PORT/nodeInit"
-  RESPONSE=$(do_post "$URL" "hostname=$1&dataPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&indexPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&eventingPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&javaHome=&analyticsPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata")
-  echo "node_init > $RESPONSE"
+  local response
+  response=$(do_post_unauth "http://$1:$REST_PORT/node/controller/rename" "hostname=$1")
+  echo "node_init rename > $response"
 }
 
 create_cluster() {
-  URL="http://$1:$REST_PORT/clusterInit"
-  RESPONSE=$(do_post "$URL" "hostname=$1&dataPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&indexPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&eventingPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&sendStats=false&services=kv&analyticsPath=%2Fopt%2Fcouchbase%2Fvar%2Flib%2Fcouchbase%2Fdata&javaHome=&clusterName=home&memoryQuota=$MEMORY_AS_MB&afamily=ipv4&afamilyOnly=false&nodeEncryption=off&username=$USERNAME&password=$PASSWORD&port=SAME")
-  echo "create_cluster > $RESPONSE"
+  local response
+  response=$(do_post_unauth "http://$1:$REST_PORT/node/controller/rename" "hostname=$1")
+  echo "create_cluster rename > $response"
+
+  response=$(do_post_unauth "http://$1:$REST_PORT/pools/default" "memoryQuota=$MEMORY_AS_MB")
+  echo "create_cluster memoryQuota > $response"
+
+  response=$(do_post_unauth "http://$1:$REST_PORT/node/controller/setupServices" "services=kv")
+  echo "create_cluster setupServices > $response"
+
+  response=$(do_post_unauth "http://$1:$REST_PORT/settings/web" "port=SAME&username=$USERNAME&password=$PASSWORD")
+  echo "create_cluster settings/web > $response"
 }
 
 join_cluster() {
-  URL="http://$2:$REST_PORT/node/controller/doJoinCluster"
-  RESPONSE=$(do_post "$URL" "hostname=$1&user=$USERNAME&password=$PASSWORD&newNodeHostname=$2&services=kv")
-  echo "join_cluster > $RESPONSE"
+  local response
+  response=$(do_post_unauth "http://$2:$REST_PORT/node/controller/doJoinCluster" "hostname=$1&user=$USERNAME&password=$PASSWORD&services=kv")
+  echo "join_cluster > $response"
 }
 
 rebalance() {
-  URL="http://$1:$REST_PORT/controller/rebalance"
-  RESPONSE=$(do_post "$URL" "knownNodes=$2&ejectedNodes=")
-  echo "rebalance > $RESPONSE"
+  local response
+  response=$(do_post "http://$1:$REST_PORT/controller/rebalance" "knownNodes=$2&ejectedNodes=")
+  echo "rebalance > $response"
 }
 
 echo "creating nodes"
 for (( i=1; i<=TOTAL_NODE; i++ ))
 do
   NAME="$NAME_PREFIX$i"
-  docker run -d --pull missing --name $NAME --net couchbase "couchbase:$VERSION"
+  $DOCKER run -d --pull missing --name "$NAME" --net couchbase "$COUCHBASE_IMAGE:$VERSION"
 done
 
 echo "waiting nodes"
 for (( i=1; i<=TOTAL_NODE; i++ ))
 do
   NAME="$NAME_PREFIX$i"
-  IP=$(docker inspect "$NAME" -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+  IP=$($DOCKER inspect "$NAME" -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
   KNOWN_NODES="${KNOWN_NODES}ns_1%40${IP}"
   if [ "$i" != "$TOTAL_NODE" ]; then
     KNOWN_NODES="${KNOWN_NODES}%2C"
@@ -155,7 +201,13 @@ do
 
   echo "$NAME IP=$IP"
 
-  until [[ $(check_db "$IP") = 0 ]]; do
+  READY_ATTEMPTS=0
+  until check_db "$IP"; do
+    READY_ATTEMPTS=$((READY_ATTEMPTS + 1))
+    if [ "$READY_ATTEMPTS" -ge 60 ]; then
+      >&2 echo "ERROR: $NAME ($IP) did not become available in time"
+      exit 1
+    fi
     >&2 echo "waiting $NAME to be available"
     sleep 5
   done
@@ -177,8 +229,22 @@ echo "rebalancing"
 
 rebalance "$MASTER" "$KNOWN_NODES"
 
-until [[ $(get_rebalance_logs "$MASTER") == *"Rebalance completed"* ]]; do
-  >&2 echo "waiting rebalance to be done"
+sleep 2
+REBALANCE_ATTEMPTS=0
+while true; do
+  PROG=$(get_rebalance_progress "$MASTER")
+  if [[ "$PROG" == *"\"status\":\"none\""* ]]; then
+    ACTIVE_NODES=$({ get_pools_default "$MASTER" | grep -o '"clusterMembership":"active"' || true; } | wc -l | tr -d ' ')
+    if [ "${ACTIVE_NODES:-0}" -ge "$TOTAL_NODE" ]; then
+      break
+    fi
+  fi
+  REBALANCE_ATTEMPTS=$((REBALANCE_ATTEMPTS + 1))
+  if [ "$REBALANCE_ATTEMPTS" -ge 60 ]; then
+    >&2 echo "ERROR: rebalance did not complete in time; progress=$PROG"
+    exit 1
+  fi
+  >&2 echo "waiting rebalance to be done ($PROG)"
   sleep 5
 done
 
@@ -188,9 +254,47 @@ echo "installing travel-sample"
 
 install_travel_sample "$MASTER"
 
-until [[ $(get_buckets "$MASTER") == *"\"itemCount\":63288"* ]]; do
-  >&2 echo "waiting travel-sample to be installed"
-  sleep 15
+MAJOR_VERSION="${VERSION%%.*}"
+if [ "$MAJOR_VERSION" -ge 7 ]; then
+  EXPECTED_TRAVEL_SAMPLE_ITEMS=63288
+else
+  EXPECTED_TRAVEL_SAMPLE_ITEMS=31591
+fi
+
+SAMPLE_ATTEMPTS=0
+STABLE_COUNT=0
+LAST_ITEM_COUNT=0
+while true; do
+  BUCKETS_JSON=$(get_buckets "$MASTER")
+  if [[ "$BUCKETS_JSON" == *"\"itemCount\":${EXPECTED_TRAVEL_SAMPLE_ITEMS}"* ]]; then
+    break
+  fi
+
+  ITEM_COUNT=$({ echo "$BUCKETS_JSON" | grep -o '"itemCount":[0-9]*' || true; } | head -n 1 | cut -d: -f2)
+  ITEM_COUNT="${ITEM_COUNT:-0}"
+  TASKS_JSON=$(get_tasks "$MASTER")
+  if [ "$ITEM_COUNT" -ge 31591 ] && [[ "$TASKS_JSON" != *"loadingSampleBucket"* ]]; then
+    if [ "$ITEM_COUNT" -eq "$LAST_ITEM_COUNT" ]; then
+      STABLE_COUNT=$((STABLE_COUNT + 1))
+      if [ "$STABLE_COUNT" -ge 3 ]; then
+        echo "travel-sample stabilized at itemCount=$ITEM_COUNT"
+        break
+      fi
+    else
+      STABLE_COUNT=0
+    fi
+  else
+    STABLE_COUNT=0
+  fi
+  LAST_ITEM_COUNT="$ITEM_COUNT"
+
+  SAMPLE_ATTEMPTS=$((SAMPLE_ATTEMPTS + 1))
+  if [ "$SAMPLE_ATTEMPTS" -ge 60 ]; then
+    >&2 echo "ERROR: travel-sample did not finish loading in time (itemCount=$ITEM_COUNT, expected=$EXPECTED_TRAVEL_SAMPLE_ITEMS)"
+    exit 1
+  fi
+  >&2 echo "waiting travel-sample to be installed (itemCount=$ITEM_COUNT, expected=$EXPECTED_TRAVEL_SAMPLE_ITEMS)"
+  sleep 5
 done
 
 echo "travel-sample installed"
@@ -209,7 +313,7 @@ HOSTS_AS_GO_ARR="[]string{"
 for (( i=1; i<=TOTAL_NODE; i++ ))
 do
   NAME="$NAME_PREFIX$i"
-  IP=$(docker inspect "$NAME" -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+  IP=$($DOCKER inspect "$NAME" -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
   RAW="$RAW$IP:$REST_PORT"
   HOSTS="$HOSTS\n  - $IP:$REST_PORT"
   HOSTS_AS_GO_ARR="${HOSTS_AS_GO_ARR}\"$IP:$REST_PORT\""
@@ -219,7 +323,7 @@ do
   fi
 done
 HOSTS_AS_GO_ARR="${HOSTS_AS_GO_ARR}}"
-echo "$HOSTS"
+echo -e "$HOSTS"
 echo "---------------------------"
 echo "$HOSTS_AS_GO_ARR"
 echo "---------------------------"

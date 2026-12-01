@@ -49,12 +49,20 @@ func TestIntegration_CollectionsDeletionsExpirations_NoDataLoss(t *testing.T) {
 	env.createBucket(t, srcBucket, "couchbase", 100, 0)
 	env.createBucket(t, metaBucket, "couchbase", 100, 0)
 
-	const scopeName = "it-scope"
-	const colA = "col-a"
+	supportsCollections := env.versionAtLeast(t, 7, 0)
+	supportsExpiryOpcode := env.versionAtLeast(t, 6, 5)
+
+	scopeName := config.DefaultScopeName
+	colA := config.DefaultCollectionName
 	const colB = "col-b"
-	env.createScope(t, srcBucket, scopeName)
-	env.createCollection(t, srcBucket, scopeName, colA)
-	env.createCollection(t, srcBucket, scopeName, colB)
+
+	if supportsCollections {
+		scopeName = "it-scope"
+		colA = "col-a"
+		env.createScope(t, srcBucket, scopeName)
+		env.createCollection(t, srcBucket, scopeName, colA)
+		env.createCollection(t, srcBucket, scopeName, colB)
+	}
 
 	writer := env.connectKVClient(t, srcBucket)
 
@@ -71,12 +79,14 @@ func TestIntegration_CollectionsDeletionsExpirations_NoDataLoss(t *testing.T) {
 	connector, done := startDcpAsync(t, cfg, tr.listener)
 	waitDcpReady(t, connector, 30*time.Second)
 
-	// Phase 1: write 200 docs to subscribed col-a and 100 docs to unsubscribed col-b.
+	// Phase 1: write 200 docs to subscribed col-a (and 100 docs to unsubscribed col-b on >= 7.0).
 	// Wait for all col-a mutations to arrive BEFORE deleting any keys, because Couchbase's
 	// in-memory checkpoint manager deduplicates SET+DELETE on the same key if DELETE occurs
 	// before DCP streams the mutation.
 	colAKeys := writeDocsWithOptions(t, writer, scopeName, colA, "cola", 0, 200, `{"col":"a"}`, 0)
-	writeDocsWithOptions(t, writer, scopeName, colB, "colb", 0, 100, `{"col":"b"}`, 0)
+	if supportsCollections {
+		writeDocsWithOptions(t, writer, scopeName, colB, "colb", 0, 100, `{"col":"b"}`, 0)
+	}
 
 	waitForCondition(t, 45*time.Second, "all 200 col-a mutations received", func() bool {
 		return tr.hasAllMutationsWithPrefix("cola", 0, 200)
@@ -99,13 +109,20 @@ func TestIntegration_CollectionsDeletionsExpirations_NoDataLoss(t *testing.T) {
 	})
 
 	// Trigger lazy expiration via Get once Couchbase's server clock passes the 6s TTL.
+	// Couchbase >= 6.5 emits DcpExpiration via UseExpiryOpcode + IncludeDeleteTimes;
+	// Couchbase < 6.5 does not have a DCP expiration opcode and emits DcpDeletion instead.
 	var lastGetErr error
 	expDeadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(expDeadline) {
 		allExpired := true
 		for _, k := range ttlKeys {
 			tr.mu.Lock()
-			expired := tr.expirations[k] > 0
+			var expired bool
+			if supportsExpiryOpcode {
+				expired = tr.expirations[k] > 0
+			} else {
+				expired = tr.deletions[k] > 0
+			}
 			tr.mu.Unlock()
 			if !expired {
 				allExpired = false
@@ -132,19 +149,28 @@ func TestIntegration_CollectionsDeletionsExpirations_NoDataLoss(t *testing.T) {
 	}
 	gotDel := len(tr.deletions)
 	tr.mu.Unlock()
-	if gotExp != len(ttlKeys) || ttlAsDel != 0 {
-		t.Fatalf("expected %d TTL expirations (0 as deletions), got expirations=%d deletions=%d ttlAsDeletion=%d lastGetErr=%v",
-			len(ttlKeys), gotExp, gotDel, ttlAsDel, lastGetErr)
+	if supportsExpiryOpcode {
+		if gotExp != len(ttlKeys) || ttlAsDel != 0 {
+			t.Fatalf("expected %d TTL expirations (0 as deletions), got expirations=%d deletions=%d ttlAsDeletion=%d lastGetErr=%v",
+				len(ttlKeys), gotExp, gotDel, ttlAsDel, lastGetErr)
+		}
+	} else {
+		if ttlAsDel != len(ttlKeys) || gotExp != 0 {
+			t.Fatalf("Couchbase %s (< 6.5): expected %d TTL expirations as deletions (0 as expirations), got expirations=%d ttlAsDeletion=%d lastGetErr=%v",
+				env.serverVersionString(t), len(ttlKeys), gotExp, ttlAsDel, lastGetErr)
+		}
 	}
 
 	connector.Close()
 	<-done
 
-	// Verify zero unsubscribed col-b documents leaked into consumer.
-	snap := tr.snapshotMutationKeys()
-	for k := range snap {
-		if len(k) >= 5 && k[:5] == "colb-" {
-			t.Fatalf("unsubscribed collection document %q leaked to consumer", k)
+	if supportsCollections {
+		// Verify zero unsubscribed col-b documents leaked into consumer.
+		snap := tr.snapshotMutationKeys()
+		for k := range snap {
+			if len(k) >= 5 && k[:5] == "colb-" {
+				t.Fatalf("unsubscribed collection document %q leaked to consumer", k)
+			}
 		}
 	}
 }

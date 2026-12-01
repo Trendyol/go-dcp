@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [ "7.1.6", "7.2.5", "7.6.5" ]
+        version: [ "5.0.1", "5.1.3", "5.5.6", "6.0.5", "6.5.2", "6.6.6", "7.0.5", "7.1.6", "7.2.5", "7.6.5" ]
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -49,6 +49,7 @@ jobs:
         run: |
           CB_HOSTS="$(paste -sd, /tmp/cb_hosts.txt)"
           export CB_HOSTS
+          export CB_VERSION="${{ matrix.version }}"
           export CB_REQUIRE_CLUSTER=true
           cd test/integration && go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
 

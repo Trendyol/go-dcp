@@ -368,9 +368,13 @@ func (e *clusterEnv) waitBucketHealthy(t *testing.T, name string) {
 		return true
 	})
 
-	// Also confirm a KV Set succeeds against the newly created bucket before starting DCP.
-	waitForCondition(t, 30*time.Second, fmt.Sprintf("bucket %s kv ready", name), func() bool {
+	// Also confirm KV connectivity succeeds against the bucket before starting DCP.
+	// Use short per-probe timeouts so a transient post-create/post-flush stall
+	// retries instead of exhausting the outer waitForCondition budget in one call.
+	waitForCondition(t, 60*time.Second, fmt.Sprintf("bucket %s kv ready", name), func() bool {
 		cfg := e.baseConfig(name, "kv-probe")
+		cfg.ConnectionTimeout = 5 * time.Second
+		cfg.HealthCheck.Timeout = 5 * time.Second
 		cl := couchbase.NewClient(cfg)
 		if err := cl.Connect(); err != nil {
 			return false

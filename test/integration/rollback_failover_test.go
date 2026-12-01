@@ -1,15 +1,18 @@
 package integration
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	godcp "github.com/Trendyol/go-dcp"
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/couchbase/gocbcore/v10"
@@ -284,7 +287,49 @@ func recoverAndRebalanceCluster(t *testing.T, env *clusterEnv, targetOTPNode str
 	env.waitClusterActiveAndHealthy(t, 3*time.Minute)
 }
 
-func formatMissingDiag(writer couchbase.Client, tr *eventTracker, prefix string, start, count int) func() string {
+func countActiveKVNodes(pd cbPoolsDefault) int {
+	count := 0
+	for _, n := range pd.Nodes {
+		if n.ClusterMembership == "active" && (len(n.Services) == 0 || slices.Contains(n.Services, "kv")) {
+			count++
+		}
+	}
+	return count
+}
+
+func waitClientKVServerCount(t *testing.T, client couchbase.Client, wantServers int, timeout time.Duration) {
+	t.Helper()
+	waitForCondition(t, timeout, fmt.Sprintf("KV client cluster map converged to %d servers", wantServers), func() bool {
+		if client == nil {
+			return false
+		}
+		snap, err := client.GetAgentConfigSnapshot()
+		if err != nil || snap == nil {
+			return false
+		}
+		numServers, err := snap.NumServers()
+		return err == nil && numServers == wantServers
+	})
+}
+
+func formatSnapshotSummary(snap *gocbcore.ConfigSnapshot) string {
+	if snap == nil {
+		return "nil"
+	}
+	servers, err := snap.NumServers()
+	if err != nil {
+		return fmt.Sprintf("rev=%d,err=%v", snap.RevID(), err)
+	}
+	return fmt.Sprintf("servers=%d,rev=%d", servers, snap.RevID())
+}
+
+func formatMissingDiag(
+	writer couchbase.Client,
+	connector godcp.Dcp,
+	tr *eventTracker,
+	prefix string,
+	start, count int,
+) func() string {
 	return func() string {
 		missing := tr.missingMutations(prefix, start, count)
 		sample := missing
@@ -295,17 +340,38 @@ func formatMissingDiag(writer couchbase.Client, tr *eventTracker, prefix string,
 		if writer != nil && writer.GetAgent() != nil {
 			snap, _ = writer.GetAgent().ConfigSnapshot()
 		}
+		var dcpSnap *gocbcore.ConfigSnapshot
+		if connector != nil && connector.GetClient() != nil {
+			dcpSnap, _ = connector.GetClient().GetDcpAgentConfigSnapshot()
+		}
 		formatted := make([]string, 0, len(sample))
-		for _, k := range sample {
+		for idx, k := range sample {
+			entry := k
 			if snap != nil {
 				if vb, err := snap.KeyToVbucket([]byte(k)); err == nil {
-					formatted = append(formatted, fmt.Sprintf("%s(vb=%d)", k, vb))
-					continue
+					entry = fmt.Sprintf("%s(vb=%d)", k, vb)
 				}
 			}
-			formatted = append(formatted, k)
+			if idx == 0 && writer != nil && writer.GetAgent() != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, getErr := couchbase.Get(ctx, writer.GetAgent(), "_default", "_default", []byte(k))
+				cancel()
+				if getErr == nil {
+					entry += "[kv=ok]"
+				} else {
+					entry += fmt.Sprintf("[kv=%v]", getErr)
+				}
+			}
+			formatted = append(formatted, entry)
 		}
-		return fmt.Sprintf("missing %d/%d docs, sample=%v", len(missing), count, formatted)
+		return fmt.Sprintf(
+			"missing %d/%d docs, writer=(%s), dcp=(%s), sample=%v",
+			len(missing),
+			count,
+			formatSnapshotSummary(snap),
+			formatSnapshotSummary(dcpSnap),
+			formatted,
+		)
 	}
 }
 
@@ -384,26 +450,35 @@ func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 0, 250, `{"wave":1}`, 0)
 		waitForConditionWithDiag(t, 90*time.Second, "wave 1 consumed before failover", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 250)
-		}, formatMissingDiag(writer, tr, "fo-"+mode, 0, 250))
+		}, formatMissingDiag(writer, connector, tr, "fo-"+mode, 0, 250))
 
 		// Trigger real Couchbase failover of targetNode and wait until failover completes.
 		env.mustREST(t, http.MethodPost, endpoint, url.Values{"otpNode": {targetNode.OTPNode}})
 		env.waitNodeFailedOver(t, targetNode.OTPNode, 150*time.Second)
 
+		// Wait until the KV writer's cluster map drops targetNode before writing wave 2.
+		// On Couchbase 5.x, a hard-failed-over node can still accept KV sets for its old
+		// active vBuckets for ~1s before tearing down the bucket; writing via a stale
+		// 3-node config silently loses those writes on the ejected node.
+		degradedKVNodes := countActiveKVNodes(env.getPoolsDefault(t))
+		waitClientKVServerCount(t, writer, degradedKVNodes, 30*time.Second)
+
 		// Wave 2: writes immediately after failover while cluster is degraded.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 250, 250, `{"wave":2}`, 0)
 		waitForConditionWithDiag(t, 120*time.Second, "wave 2 consumed during degraded failover state", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 500)
-		}, formatMissingDiag(writer, tr, "fo-"+mode, 0, 500))
+		}, formatMissingDiag(writer, connector, tr, "fo-"+mode, 0, 500))
 
 		// Recover failed-over node and rebalance cluster back to full 3-node topology.
 		recoverAndRebalanceCluster(t, env, targetNode.OTPNode)
+		recoveredKVNodes := countActiveKVNodes(env.getPoolsDefault(t))
+		waitClientKVServerCount(t, writer, recoveredKVNodes, 30*time.Second)
 
 		// Wave 3: writes after node recovery and rebalance.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 500, 250, `{"wave":3}`, 0)
 		waitForConditionWithDiag(t, 120*time.Second, "all 750 docs consumed across failover and recovery", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 750)
-		}, formatMissingDiag(writer, tr, "fo-"+mode, 0, 750))
+		}, formatMissingDiag(writer, connector, tr, "fo-"+mode, 0, 750))
 
 		closeConnector()
 

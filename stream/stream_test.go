@@ -844,3 +844,132 @@ func TestStream_ActiveStreamStatus_NeverTornAcrossRebalance(t *testing.T) {
 		t.Fatalf("after Close: got (%v, %d, %d), want (false, 0, 0)", open, active, expected)
 	}
 }
+
+type recordingSystemEventHandler struct {
+	mu          sync.Mutex
+	order       []string
+	createdCols []models.DcpCollectionCreation
+	deletedCols []models.DcpCollectionDeletion
+	flushedCols []models.DcpCollectionFlush
+	modCols     []models.DcpCollectionModification
+	createdSc   []models.DcpScopeCreation
+	deletedSc   []models.DcpScopeDeletion
+}
+
+func (h *recordingSystemEventHandler) OnCollectionCreated(ev models.DcpCollectionCreation) {
+	h.mu.Lock()
+	h.order = append(h.order, "cc:"+ev.ScopeName+"."+ev.CollectionName)
+	h.createdCols = append(h.createdCols, ev)
+	h.mu.Unlock()
+}
+
+func (h *recordingSystemEventHandler) OnCollectionDeleted(ev models.DcpCollectionDeletion) {
+	h.mu.Lock()
+	h.order = append(h.order, "cd:"+ev.ScopeName+"."+ev.CollectionName)
+	h.deletedCols = append(h.deletedCols, ev)
+	h.mu.Unlock()
+}
+
+func (h *recordingSystemEventHandler) OnCollectionFlushed(ev models.DcpCollectionFlush) {
+	h.mu.Lock()
+	h.order = append(h.order, "cf:"+ev.ScopeName+"."+ev.CollectionName)
+	h.flushedCols = append(h.flushedCols, ev)
+	h.mu.Unlock()
+}
+
+func (h *recordingSystemEventHandler) OnCollectionModified(ev models.DcpCollectionModification) {
+	h.mu.Lock()
+	h.order = append(h.order, "cm:"+ev.ScopeName+"."+ev.CollectionName)
+	h.modCols = append(h.modCols, ev)
+	h.mu.Unlock()
+}
+
+func (h *recordingSystemEventHandler) OnScopeCreated(ev models.DcpScopeCreation) {
+	h.mu.Lock()
+	h.order = append(h.order, "sc:"+ev.ScopeName)
+	h.createdSc = append(h.createdSc, ev)
+	h.mu.Unlock()
+}
+
+func (h *recordingSystemEventHandler) OnScopeDeleted(ev models.DcpScopeDeletion) {
+	h.mu.Lock()
+	h.order = append(h.order, "sd:"+ev.ScopeName)
+	h.deletedSc = append(h.deletedSc, ev)
+	h.mu.Unlock()
+}
+
+func TestStream_SystemEventHandler_DeduplicatedOrderedAndFilterEmpty(t *testing.T) {
+	st, mc, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.config.ScopeName = config.WildcardScopeName
+	reg, err := couchbase.NewCollectionRegistry(st.config, &gocbcore.Manifest{UID: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &recordingSystemEventHandler{}
+	st.SetCollectionRegistry(reg)
+	st.SetSystemEventHandler(handler)
+	st.Open()
+
+	mkOff := func(seq uint64) *models.Offset {
+		return &models.Offset{SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 20}, SeqNo: seq}
+	}
+
+	// Emit each system event across BOTH vBuckets (vb 0 and vb 1) with identical ManifestUIDs.
+	for _, vb := range []uint16{0, 1} {
+		st.listen(models.ListenerArgs{Event: models.DcpScopeCreation{
+			DcpScopeCreation: &gocbcore.DcpScopeCreation{VbID: vb, ManifestUID: 2, ScopeID: 8, Key: []byte("shop")},
+			Offset:           mkOff(1),
+		}})
+		st.listen(models.ListenerArgs{Event: models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+				VbID: vb, ManifestUID: 3, ScopeID: 8, CollectionID: 12, Ttl: 60, Key: []byte("orders"),
+			},
+			Offset: mkOff(2),
+		}})
+		st.listen(models.ListenerArgs{Event: models.DcpCollectionModification{
+			DcpCollectionModification: &gocbcore.DcpCollectionModification{VbID: vb, ManifestUID: 4, CollectionID: 12, Ttl: 120},
+			Offset:                    mkOff(3),
+		}})
+		st.listen(models.ListenerArgs{Event: models.DcpCollectionFlush{
+			DcpCollectionFlush: &gocbcore.DcpCollectionFlush{VbID: vb, ManifestUID: 5, CollectionID: 12},
+			Offset:             mkOff(4),
+		}})
+		st.listen(models.ListenerArgs{Event: models.DcpCollectionDeletion{
+			DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{VbID: vb, ManifestUID: 6, ScopeID: 8, CollectionID: 12},
+			Offset:                mkOff(5),
+		}})
+		st.listen(models.ListenerArgs{Event: models.DcpScopeDeletion{
+			DcpScopeDeletion: &gocbcore.DcpScopeDeletion{VbID: vb, ManifestUID: 7, ScopeID: 8},
+			Offset:           mkOff(6),
+		}})
+	}
+
+	// ErrDCPStreamFilterEmpty must be handled cleanly without spawning reopenStream.
+	openBefore := mc.openCalls.Load()
+	st.listenEnd(models.DcpStreamEndContext{
+		Event: models.DcpStreamEnd{VbID: 0},
+		Err:   gocbcore.ErrDCPStreamFilterEmpty,
+	}, st.lifecycle)
+	if mc.openCalls.Load() != openBefore {
+		t.Fatal("ErrDCPStreamFilterEmpty unexpectedly triggered reopenStream")
+	}
+	if got := st.activeStreams.Load(); got != 1 {
+		t.Fatalf("activeStreams = %d after ErrDCPStreamFilterEmpty on 1 of 2 vbs, want 1", got)
+	}
+
+	// Close drains all queued system event callbacks deterministically.
+	st.Close(true)
+
+	want := []string{"sc:shop", "cc:shop.orders", "cm:shop.orders", "cf:shop.orders", "cd:shop.orders", "sd:shop"}
+	if len(handler.order) != len(want) {
+		t.Fatalf("got %d callbacks %v, want %v", len(handler.order), handler.order, want)
+	}
+	for i := range want {
+		if handler.order[i] != want[i] {
+			t.Fatalf("callback[%d] = %q, want %q (all: %v)", i, handler.order[i], want[i], handler.order)
+		}
+	}
+	if m := st.GetCollectionMetric(); m == nil || m.ManifestUID != 7 || m.CollectionCreated != 1 || m.ScopeDeleted != 1 {
+		t.Fatalf("unexpected collection metric: %+v", m)
+	}
+}

@@ -124,6 +124,9 @@ type stream struct {
 	rollbackMitigation         couchbase.RollbackMitigation
 	vBucketDiscovery           VBucketDiscovery
 	eventHandler               models.EventHandler
+	systemEventHandler         models.SystemEventHandler
+	systemEventDispatcher      *systemEventDispatcher
+	collectionRegistry         *couchbase.CollectionRegistry
 	config                     *config.Dcp
 	metric                     *Metric
 	rebalanceTimer             *time.Timer
@@ -341,18 +344,156 @@ func (s *stream) listen(args models.ListenerArgs) {
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
 	case models.DcpCollectionCreation:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.handleCollectionCreated(v)
 	case models.DcpCollectionDeletion:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.handleCollectionDeleted(v)
 	case models.DcpCollectionFlush:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.handleCollectionFlushed(v)
 	case models.DcpScopeCreation:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.handleScopeCreated(v)
 	case models.DcpScopeDeletion:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.handleScopeDeleted(v)
 	case models.DcpCollectionModification:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.handleCollectionModified(v)
 	default:
 	}
+}
+
+func (s *stream) getSystemEventHandler() models.SystemEventHandler {
+	s.stateMu.RLock()
+	h := s.systemEventHandler
+	s.stateMu.RUnlock()
+	if h == nil {
+		return models.DefaultSystemEventHandler
+	}
+	return h
+}
+
+func (s *stream) dispatchSystemEvent(fn func(handler models.SystemEventHandler)) {
+	handler := s.getSystemEventHandler()
+	s.stateMu.RLock()
+	dispatcher := s.systemEventDispatcher
+	s.stateMu.RUnlock()
+	if dispatcher != nil {
+		dispatcher.enqueue(func() { fn(handler) })
+		return
+	}
+	fn(handler)
+}
+
+func (s *stream) handleCollectionCreated(ev models.DcpCollectionCreation) {
+	if s.collectionRegistry == nil {
+		return
+	}
+	enriched, first := s.collectionRegistry.ApplyCollectionCreated(ev)
+	if !first {
+		return
+	}
+	logger.Log.Info(
+		"collection created",
+		"scope", enriched.ScopeName,
+		"collection", enriched.CollectionName,
+		"collectionID", enriched.CollectionID,
+		"scopeID", enriched.ScopeID,
+		"manifestUID", enriched.ManifestUID,
+		"ttl", enriched.Ttl,
+	)
+	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnCollectionCreated(enriched) })
+}
+
+func (s *stream) handleCollectionDeleted(ev models.DcpCollectionDeletion) {
+	if s.collectionRegistry == nil {
+		return
+	}
+	enriched, first := s.collectionRegistry.ApplyCollectionDeleted(ev)
+	if !first {
+		return
+	}
+	logger.Log.Warn(
+		"collection deleted",
+		"scope", enriched.ScopeName,
+		"collection", enriched.CollectionName,
+		"collectionID", enriched.CollectionID,
+		"scopeID", enriched.ScopeID,
+		"manifestUID", enriched.ManifestUID,
+	)
+	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnCollectionDeleted(enriched) })
+}
+
+func (s *stream) handleCollectionFlushed(ev models.DcpCollectionFlush) {
+	if s.collectionRegistry == nil {
+		return
+	}
+	enriched, first := s.collectionRegistry.ApplyCollectionFlushed(ev)
+	if !first {
+		return
+	}
+	logger.Log.Warn(
+		"collection flushed",
+		"scope", enriched.ScopeName,
+		"collection", enriched.CollectionName,
+		"collectionID", enriched.CollectionID,
+		"manifestUID", enriched.ManifestUID,
+	)
+	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnCollectionFlushed(enriched) })
+}
+
+func (s *stream) handleCollectionModified(ev models.DcpCollectionModification) {
+	if s.collectionRegistry == nil {
+		return
+	}
+	enriched, first := s.collectionRegistry.ApplyCollectionModified(ev)
+	if !first {
+		return
+	}
+	logger.Log.Info(
+		"collection modified",
+		"scope", enriched.ScopeName,
+		"collection", enriched.CollectionName,
+		"collectionID", enriched.CollectionID,
+		"manifestUID", enriched.ManifestUID,
+		"ttl", enriched.Ttl,
+	)
+	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnCollectionModified(enriched) })
+}
+
+func (s *stream) handleScopeCreated(ev models.DcpScopeCreation) {
+	if s.collectionRegistry == nil {
+		return
+	}
+	enriched, first := s.collectionRegistry.ApplyScopeCreated(ev)
+	if !first {
+		return
+	}
+	logger.Log.Info(
+		"scope created",
+		"scope", enriched.ScopeName,
+		"scopeID", enriched.ScopeID,
+		"manifestUID", enriched.ManifestUID,
+	)
+	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnScopeCreated(enriched) })
+}
+
+func (s *stream) handleScopeDeleted(ev models.DcpScopeDeletion) {
+	if s.collectionRegistry == nil {
+		return
+	}
+	enriched, first := s.collectionRegistry.ApplyScopeDeleted(ev)
+	if !first {
+		return
+	}
+	logger.Log.Warn(
+		"scope deleted",
+		"scope", enriched.ScopeName,
+		"scopeID", enriched.ScopeID,
+		"manifestUID", enriched.ManifestUID,
+	)
+	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnScopeDeleted(enriched) })
 }
 
 func (s *stream) reopenStream(vbID uint16, lifecycle *streamLifecycle) {
@@ -416,10 +557,16 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 	closeWithCancel := s.closeWithCancel
 	s.stateMu.RUnlock()
 
+	isTerminalErr := errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) ||
+		errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty)
+
 	if !closeWithCancel && endContext.Err != nil {
-		if !errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) {
+		switch {
+		case errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty):
+			logger.Log.Warn("stream ended because subscribed collection/scope filter is empty", "vbID", endContext.Event.VbID)
+		case !errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed):
 			logger.Log.Warn("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
-		} else {
+		default:
 			logger.Log.Debug("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
 		}
 	}
@@ -428,8 +575,7 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 		logger.Log.Debug("end stream", "vbID", endContext.Event.VbID)
 	}
 
-	if endContext.Err != nil &&
-		!errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) {
+	if endContext.Err != nil && !isTerminalErr {
 		lifecycle.wg.Add(1)
 		lifecycle.mu.Unlock()
 		go func(vbID uint16) {
@@ -501,14 +647,15 @@ func (s *stream) openLocked() {
 
 	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
 	offsets.Range(func(vbID uint16, off *models.Offset) bool {
-		observers.Store(
-			vbID,
-			couchbase.NewObserver(&observerCfg,
-				vbID, off.LatestSeqNo, s.listen,
-				func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) },
-				s.collectionIDs, s.tracerComponent,
-			),
+		obs := couchbase.NewObserver(&observerCfg,
+			vbID, off.LatestSeqNo, s.listen,
+			func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) },
+			s.collectionIDs, s.tracerComponent,
 		)
+		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
+			setter.SetCollectionRegistry(s.collectionRegistry)
+		}
+		observers.Store(vbID, obs)
 
 		return true
 	})
@@ -517,6 +664,8 @@ func (s *stream) openLocked() {
 		s.pendingAcks.reset()
 	}
 
+	dispatcher := newSystemEventDispatcher()
+
 	s.stateMu.Lock()
 	s.vbIDRange = vbIDRange
 	s.checkpoint = cp
@@ -524,6 +673,7 @@ func (s *stream) openLocked() {
 	s.dirtyOffsets = dirtyOffsets
 	s.anyDirtyOffset = anyDirtyOffset
 	s.observers = observers
+	s.systemEventDispatcher = dispatcher
 	s.stateMu.Unlock()
 
 	if !rollbackDisabled && len(vbIDs) > 0 {
@@ -535,7 +685,13 @@ func (s *stream) openLocked() {
 	}
 
 	if len(vbIDs) > 0 {
-		s.openAllStreams(vbIDs)
+		if s.collectionRegistry != nil && !s.collectionRegistry.HasActiveTargets() {
+			logger.Log.Warn("no active subscribed collections or scope remaining; skipping stream open")
+			lifecycle.activeStreams.Store(0)
+			s.activeStreams.Store(0)
+		} else {
+			s.openAllStreams(vbIDs)
+		}
 	}
 
 	logger.Log.Info("stream started")
@@ -698,6 +854,11 @@ func (s *stream) rebalance() {
 		}
 
 		logger.Log.Info("reassigning vbuckets and opening stream is starting")
+		if mc, ok := s.client.(couchbase.ManifestClient); ok && s.collectionRegistry != nil {
+			if manifest, err := mc.GetCollectionManifest(); err == nil && manifest != nil {
+				s.collectionRegistry.SyncManifest(manifest)
+			}
+		}
 		s.eventHandler.BeforeRebalanceEnd()
 		s.Open()
 
@@ -779,6 +940,11 @@ func (s *stream) openStream(vbID uint16) error {
 	observer, ok := observers.Load(vbID)
 	if !ok || observer == nil {
 		return fmt.Errorf("observer not found for vbID %d", vbID)
+	}
+	if s.collectionRegistry != nil {
+		if fc, ok := s.client.(couchbase.FilteredStreamClient); ok {
+			return fc.OpenStreamWithFilter(vbID, s.collectionRegistry.ActiveFilter(), offset, observer)
+		}
 	}
 	return s.client.OpenStream(vbID, s.collectionIDs, offset, observer)
 }
@@ -936,6 +1102,8 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 	cp := s.checkpoint
 	rm := s.rollbackMitigation
 	s.rollbackMitigation = nil
+	dispatcher := s.systemEventDispatcher
+	s.systemEventDispatcher = nil
 	s.stateMu.Unlock()
 
 	if lifecycle != nil {
@@ -975,6 +1143,10 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 
 	if s.pendingAcks != nil {
 		s.pendingAcks.reset()
+	}
+
+	if dispatcher != nil {
+		dispatcher.stop()
 	}
 
 	s.stateMu.Lock()
@@ -1075,6 +1247,32 @@ func (s *stream) UnmarkDirtyOffsets() {
 	s.stateMu.Unlock()
 }
 
+func (s *stream) SetCollectionRegistry(registry *couchbase.CollectionRegistry) {
+	s.stateMu.Lock()
+	s.collectionRegistry = registry
+	s.stateMu.Unlock()
+}
+
+func (s *stream) SetSystemEventHandler(handler models.SystemEventHandler) {
+	if handler == nil {
+		handler = models.DefaultSystemEventHandler
+	}
+	s.stateMu.Lock()
+	s.systemEventHandler = handler
+	s.stateMu.Unlock()
+}
+
+func (s *stream) GetCollectionMetric() *couchbase.CollectionRegistryMetric {
+	s.stateMu.RLock()
+	reg := s.collectionRegistry
+	s.stateMu.RUnlock()
+	if reg == nil {
+		return nil
+	}
+	m := reg.GetMetric()
+	return &m
+}
+
 func NewStream(client couchbase.Client,
 	metadata metadata.Metadata,
 	config *config.Dcp,
@@ -1087,21 +1285,24 @@ func NewStream(client couchbase.Client,
 	eventHandler models.EventHandler,
 	tc *tracing.TracerComponent,
 ) Stream {
+	reg, _ := couchbase.NewCollectionRegistry(config, nil, collectionIDs)
 	st := &stream{
-		client:           client,
-		metadata:         metadata,
-		consumer:         consumer,
-		config:           config,
-		bucketInfo:       bucketInfo,
-		vBucketDiscovery: vBucketDiscovery,
-		collectionIDs:    collectionIDs,
-		lifecycle:        newStreamLifecycle(),
-		stopCh:           stopCh,
-		closedCh:         make(chan struct{}),
-		eventHandler:     eventHandler,
-		metric:           &Metric{},
-		tracerComponent:  tc,
-		pendingAcks:      newPendingAckState(),
+		client:             client,
+		metadata:           metadata,
+		consumer:           consumer,
+		config:             config,
+		bucketInfo:         bucketInfo,
+		vBucketDiscovery:   vBucketDiscovery,
+		collectionIDs:      collectionIDs,
+		collectionRegistry: reg,
+		lifecycle:          newStreamLifecycle(),
+		stopCh:             stopCh,
+		closedCh:           make(chan struct{}),
+		eventHandler:       eventHandler,
+		systemEventHandler: models.DefaultSystemEventHandler,
+		metric:             &Metric{},
+		tracerComponent:    tc,
+		pendingAcks:        newPendingAckState(),
 	}
 
 	if version != nil && version.Lower(couchbase.SrvVer550) {

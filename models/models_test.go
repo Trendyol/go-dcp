@@ -16,6 +16,14 @@ func TestEmptyEventHandler(t *testing.T) {
 	h.AfterStreamStart()
 	h.BeforeStreamStop()
 	h.AfterStreamStop()
+
+	sh := DefaultSystemEventHandler
+	sh.OnCollectionCreated(DcpCollectionCreation{})
+	sh.OnCollectionDeleted(DcpCollectionDeletion{})
+	sh.OnCollectionFlushed(DcpCollectionFlush{})
+	sh.OnCollectionModified(DcpCollectionModification{})
+	sh.OnScopeCreated(DcpScopeCreation{})
+	sh.OnScopeDeleted(DcpScopeDeletion{})
 }
 
 func TestIdentity(t *testing.T) {

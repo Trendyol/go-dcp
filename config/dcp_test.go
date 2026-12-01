@@ -673,3 +673,29 @@ func TestConfig_ValidateAndHardening(t *testing.T) {
 		}}}).GetKubernetesLeaderElector()
 	})
 }
+
+func TestConfig_WildcardScopeAndCollections(t *testing.T) {
+	bucketWide := &Dcp{ScopeName: WildcardScopeName}
+	bucketWide.ApplyDefaults()
+	if !bucketWide.IsAllScopes() || !bucketWide.IsAllCollections() {
+		t.Fatalf("expected wildcard scope to imply all scopes/collections: %+v", bucketWide)
+	}
+	if err := bucketWide.Validate(); err != nil {
+		t.Fatalf("valid bucket-wide config failed validation: %v", err)
+	}
+
+	scopeWide := &Dcp{ScopeName: "shop", CollectionNames: []string{WildcardCollectionName}}
+	scopeWide.ApplyDefaults()
+	if scopeWide.IsAllScopes() || !scopeWide.IsAllCollections() {
+		t.Fatalf("unexpected scope-wide flags: allScopes=%v allCols=%v", scopeWide.IsAllScopes(), scopeWide.IsAllCollections())
+	}
+	if err := scopeWide.Validate(); err != nil {
+		t.Fatalf("valid scope-wide config failed validation: %v", err)
+	}
+
+	badWildcard := &Dcp{ScopeName: WildcardScopeName, CollectionNames: []string{"orders"}}
+	badWildcard.ApplyDefaults()
+	if err := badWildcard.Validate(); err == nil {
+		t.Fatal("expected validation error when scopeName=* with explicit collectionNames")
+	}
+}

@@ -272,3 +272,61 @@ func TestMetricCollector_SeqNosErrorOmitsLagCleanlyAndNilSafe(t *testing.T) {
 		t.Fatalf("expected 0 invalid metrics on seqNos error (so /metrics never returns 500), got %d", invalidCount)
 	}
 }
+
+type fakeCollectionMetricStream struct {
+	fakeMetricStream
+	colMetric *couchbase.CollectionRegistryMetric
+}
+
+func (f *fakeCollectionMetricStream) GetCollectionMetric() *couchbase.CollectionRegistryMetric {
+	return f.colMetric
+}
+
+func TestMetricCollector_EmitsCollectionLifecycleMetrics(t *testing.T) {
+	mc := NewMetricCollector(
+		&fakeMetricClient{},
+		&fakeCollectionMetricStream{
+			colMetric: &couchbase.CollectionRegistryMetric{
+				ManifestUID:        42,
+				ActiveCollections:  3,
+				CollectionCreated:  2,
+				CollectionDeleted:  1,
+				CollectionFlushed:  1,
+				CollectionModified: 1,
+				ScopeCreated:       1,
+				ScopeDeleted:       0,
+			},
+		},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{}},
+	)
+
+	promReg := prometheus.NewRegistry()
+	if err := promReg.Register(mc); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	fams, err := promReg.Gather()
+	if err != nil {
+		t.Fatalf("Gather failed: %v", err)
+	}
+
+	got := make(map[string]float64)
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			key := f.GetName()
+			if len(m.GetLabel()) > 0 {
+				key += ":" + m.GetLabel()[0].GetValue()
+			}
+			if m.GetCounter() != nil {
+				got[key] = m.GetCounter().GetValue()
+			} else if m.GetGauge() != nil {
+				got[key] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	if got["cbgo_collection_manifest_uid_current"] != 42 ||
+		got["cbgo_active_collection_count_current"] != 3 ||
+		got["cbgo_collection_event_total:collection_created"] != 2 ||
+		got["cbgo_collection_event_total:scope_created"] != 1 {
+		t.Fatalf("unexpected collection metrics: %v", got)
+	}
+}

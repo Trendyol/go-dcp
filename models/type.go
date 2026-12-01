@@ -38,6 +38,7 @@ type InternalDcpMutation struct {
 	*gocbcore.DcpMutation
 	Offset         *Offset
 	Xattrs         map[string][]byte
+	ScopeName      string
 	CollectionName string
 }
 
@@ -54,6 +55,7 @@ type InternalDcpDeletion struct {
 	*gocbcore.DcpDeletion
 	Offset         *Offset
 	Xattrs         map[string][]byte
+	ScopeName      string
 	CollectionName string
 }
 
@@ -65,6 +67,7 @@ type InternalDcpExpiration struct {
 	EventTime time.Time
 	*gocbcore.DcpExpiration
 	Offset         *Offset
+	ScopeName      string
 	CollectionName string
 }
 
@@ -76,34 +79,40 @@ type InternalDcpSeqNoAdvance struct {
 type InternalDcpCollectionCreation struct {
 	*gocbcore.DcpCollectionCreation
 	Offset         *Offset
+	ScopeName      string
 	CollectionName string
 }
 
 type InternalDcpCollectionDeletion struct {
 	*gocbcore.DcpCollectionDeletion
 	Offset         *Offset
+	ScopeName      string
 	CollectionName string
 }
 
 type InternalDcpCollectionFlush struct {
 	*gocbcore.DcpCollectionFlush
 	Offset         *Offset
+	ScopeName      string
 	CollectionName string
 }
 
 type InternalDcpScopeCreation struct {
 	*gocbcore.DcpScopeCreation
-	Offset *Offset
+	Offset    *Offset
+	ScopeName string
 }
 
 type InternalDcpScopeDeletion struct {
 	*gocbcore.DcpScopeDeletion
-	Offset *Offset
+	Offset    *Offset
+	ScopeName string
 }
 
 type InternalDcpCollectionModification struct {
 	*gocbcore.DcpCollectionModification
 	Offset         *Offset
+	ScopeName      string
 	CollectionName string
 }
 

@@ -90,7 +90,7 @@ Useful fields available on `DcpMutation`, `DcpDeletion`, and `DcpExpiration`:
 *   `Value ([]byte)` — clean decompressed document body (on mutations; nil/empty on deletions or xattr-only documents). Even when `dcp.config.includeXattrs: true`, XATTR binary framing is stripped so `Value` always contains only the body.
 *   `Xattrs (map[string][]byte)` & `HasXattrs() bool` (on `models.DcpMutation` and `models.DcpDeletion`) — parsed Couchbase Extended Attributes (user and system XATTRs) when `dcp.config.includeXattrs: true`; `nil` otherwise.
 *   `VbID (uint16)`, `SeqNo (uint64)`, `Cas (uint64)`, `RevNo (uint64)`.
-*   `CollectionName (string)` — resolved collection name (defaults to `_default`).
+*   `ScopeName (string)` and `CollectionName (string)` — live-resolved Couchbase scope and collection names (dynamically updated as collections/scopes are created or dropped, even when streaming with `collectionNames: ["*"]` or `scopeName: "*"`).
 *   `EventTime (time.Time)` — timestamp derived from the document CAS.
 *   `Offset (*models.Offset)` — snapshot marker, `VbUUID`, `SeqNo`, and `LatestSeqNo`.
 *   `event.IsCreated() bool` (on `models.DcpMutation`) — returns `true` when `RevNo == 1`.
@@ -132,7 +132,7 @@ defer connector.Close()
 connector.Start()
 ```
 
-## Lifecycle Hooks with `models.EventHandler`
+## Lifecycle Hooks with `models.EventHandler` and `models.SystemEventHandler`
 
 If your application needs to react to stream or rebalance transitions (for example, flushing buffers before a rebalance stops streams), implement `models.EventHandler` and register it with `connector.SetEventHandler(handler)` before `connector.Start()`:
 
@@ -140,6 +140,17 @@ If your application needs to react to stream or rebalance transitions (for examp
 *   `BeforeRebalanceEnd()` / `AfterRebalanceEnd()`
 *   `BeforeStreamStart()` / `AfterStreamStart()`
 *   `BeforeStreamStop()` / `AfterStreamStop()`
+
+If your application needs to react to Couchbase scope or collection schema changes (for example, truncating or dropping a downstream index/table on collection drop/flush, or observing collection TTL changes), embed `models.EmptySystemEventHandler` and register it with `connector.SetSystemEventHandler(handler)` before `connector.Start()`:
+
+*   `OnCollectionCreated(models.DcpCollectionCreation)`
+*   `OnCollectionDeleted(models.DcpCollectionDeletion)`
+*   `OnCollectionFlushed(models.DcpCollectionFlush)`
+*   `OnCollectionModified(models.DcpCollectionModification)`
+*   `OnScopeCreated(models.DcpScopeCreation)`
+*   `OnScopeDeleted(models.DcpScopeDeletion)`
+
+Each callback is deduplicated once per `ManifestUID` across all vBuckets and invoked serially on a dedicated dispatcher goroutine (no `ctx.Ack()` needed; checkpoint offsets advance automatically).
 
 ## How Event Delivery Flows Internally
 

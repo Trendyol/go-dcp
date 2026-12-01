@@ -19,6 +19,7 @@ import (
 // Compile-time checks that go-dcp-redis types remain compatible with latest go-dcp.
 var (
 	_ models.EventHandler                        = (*dcpredis.DcpEventHandler)(nil)
+	_ models.SystemEventHandler                  = (*models.EmptySystemEventHandler)(nil)
 	_ func(redisCouchbase.Context) []redis.Model = dcpredis.DefaultMapper
 )
 

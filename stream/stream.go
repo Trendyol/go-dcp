@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -18,6 +19,15 @@ import (
 	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/couchbase/gocbcore/v10"
+)
+
+const (
+	defaultReopenMaxRetries = 30
+	defaultReopenBaseDelay  = 500 * time.Millisecond
+	defaultReopenMaxDelay   = 5 * time.Second
+	stateChangedReopenDelay = 50 * time.Millisecond
+	resyncCloseTimeout      = 10 * time.Second
+	resyncPendingEndTimeout = 5 * time.Second
 )
 
 type Stream interface {
@@ -166,6 +176,7 @@ type stream struct {
 	tracerComponent              *tracing.TracerComponent
 	pendingAcks                  *pendingAckState
 	reopenRetryDelay             time.Duration
+	reopenMaxRetries             int
 	checkpointSaveSuccessBase    int64
 	checkpointSaveErrorBase      int64
 	checkpointCorruptedResetBase int64
@@ -201,21 +212,41 @@ type stream struct {
 // Each opening owns its completion. Neither a late callback nor a delayed
 // waiter from an earlier opening may terminate a stream opened by rebalance.
 type streamLifecycle struct {
-	done          chan bool
-	cancelCh      chan struct{}
-	mu            sync.Mutex
-	wg            sync.WaitGroup
-	finishOnce    sync.Once
-	cancelOnce    sync.Once
-	closing       bool
-	activeStreams atomic.Int32
+	done           chan bool
+	cancelCh       chan struct{}
+	mu             sync.Mutex
+	wg             sync.WaitGroup
+	finishOnce     sync.Once
+	cancelOnce     sync.Once
+	closing        bool
+	activeStreams  atomic.Int32
+	vbLocks        map[uint16]*sync.Mutex
+	resyncInFlight map[uint16]bool
+	resyncClosing  map[uint16]time.Time
 }
 
 func newStreamLifecycle() *streamLifecycle {
 	return &streamLifecycle{
-		done:     make(chan bool, 1),
-		cancelCh: make(chan struct{}),
+		done:           make(chan bool, 1),
+		cancelCh:       make(chan struct{}),
+		vbLocks:        make(map[uint16]*sync.Mutex),
+		resyncInFlight: make(map[uint16]bool),
+		resyncClosing:  make(map[uint16]time.Time),
 	}
+}
+
+func (l *streamLifecycle) vbLock(vbID uint16) *sync.Mutex {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.vbLocks == nil {
+		l.vbLocks = make(map[uint16]*sync.Mutex)
+	}
+	mu := l.vbLocks[vbID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		l.vbLocks[vbID] = mu
+	}
+	return mu
 }
 
 func (l *streamLifecycle) finish(terminal bool) {
@@ -654,46 +685,222 @@ func (s *stream) handleScopeDeleted(ev models.DcpScopeDeletion) {
 	s.dispatchSystemEvent(func(h models.SystemEventHandler) { h.OnScopeDeleted(enriched) })
 }
 
-func (s *stream) reopenStream(vbID uint16, lifecycle *streamLifecycle) {
-	retry := 5
-	delay := s.reopenRetryDelay
-	if delay == 0 {
-		delay = time.Second
+func (s *stream) newOpenContext(lifecycle *streamLifecycle) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var lifecycleCancelCh <-chan struct{}
+	if lifecycle != nil {
+		lifecycleCancelCh = lifecycle.cancelCh
+	}
+	closedCh := s.closedCh
+
+	if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) {
+		cancel()
+		return ctx, cancel
 	}
 
-	for {
-		if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) {
+	if lifecycleCancelCh == nil && closedCh == nil {
+		return ctx, cancel
+	}
+
+	go func() {
+		select {
+		case <-lifecycleCancelCh:
+			cancel()
+		case <-closedCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	return ctx, cancel
+}
+
+func (s *stream) closeStreamWithContext(ctx context.Context, vbID uint16) error {
+	if cc, ok := s.client.(couchbase.ContextCloseStreamClient); ok {
+		return cc.CloseStreamWithContext(ctx, vbID)
+	}
+	return s.client.CloseStream(vbID)
+}
+
+func (s *stream) isObserverBranchInvalidatedAt(vbID uint16, streamGen uint64) bool {
+	s.stateMu.RLock()
+	observers := s.observers
+	s.stateMu.RUnlock()
+	if observers == nil {
+		return false
+	}
+	obs, ok := observers.Load(vbID)
+	if !ok || obs == nil {
+		return false
+	}
+	checker, ok := obs.(couchbase.BranchInvalidationChecker)
+	if !ok {
+		return false
+	}
+	return checker.IsBranchInvalidatedAt(streamGen)
+}
+
+func (s *stream) onBranchInvalidated(vbID uint16, streamGen uint64, lifecycle *streamLifecycle) {
+	if lifecycle == nil || s.closed.Load() {
+		return
+	}
+
+	lifecycle.mu.Lock()
+	if lifecycle.closing || s.closed.Load() {
+		lifecycle.mu.Unlock()
+		return
+	}
+	if lifecycle.resyncInFlight == nil {
+		lifecycle.resyncInFlight = make(map[uint16]bool)
+	}
+	if lifecycle.resyncInFlight[vbID] {
+		lifecycle.mu.Unlock()
+		return
+	}
+	if startedAt, waiting := lifecycle.resyncClosing[vbID]; waiting && time.Since(startedAt) < resyncPendingEndTimeout {
+		lifecycle.mu.Unlock()
+		return
+	}
+	lifecycle.resyncInFlight[vbID] = true
+	lifecycle.wg.Add(1)
+	lifecycle.mu.Unlock()
+
+	go func() {
+		defer lifecycle.wg.Done()
+		defer func() {
+			lifecycle.mu.Lock()
+			delete(lifecycle.resyncInFlight, vbID)
+			lifecycle.mu.Unlock()
+		}()
+		s.resyncBranchInvalidated(vbID, streamGen, lifecycle)
+	}()
+}
+
+func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycle *streamLifecycle) {
+	vbMu := lifecycle.vbLock(vbID)
+	vbMu.Lock()
+	defer vbMu.Unlock()
+
+	if s.closed.Load() || lifecycle.isClosing() {
+		return
+	}
+	if !s.isObserverBranchInvalidatedAt(vbID, streamGen) {
+		return
+	}
+
+	lifecycle.mu.Lock()
+	if lifecycle.closing || s.closed.Load() {
+		lifecycle.mu.Unlock()
+		return
+	}
+	if lifecycle.resyncClosing == nil {
+		lifecycle.resyncClosing = make(map[uint16]time.Time)
+	}
+	lifecycle.resyncClosing[vbID] = time.Now()
+	lifecycle.mu.Unlock()
+
+	ctx, cancel := s.newOpenContext(lifecycle)
+	closeCtx, closeCancel := context.WithTimeout(ctx, resyncCloseTimeout)
+	err := s.closeStreamWithContext(closeCtx, vbID)
+	closeCancel()
+	cancel()
+
+	if err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, gocbcore.ErrAmbiguousTimeout) {
+			lifecycle.mu.Lock()
+			delete(lifecycle.resyncClosing, vbID)
+			lifecycle.mu.Unlock()
+		}
+		logCloseStreamError("cannot close stream for failover branch resync", vbID, err)
+		return
+	}
+
+	logger.Log.Info("closed stream for failover branch resync", "vbID", vbID)
+}
+
+func (s *stream) waitBeforeStateChangedReopen(ctx context.Context, endErr error, fixedDelay time.Duration) bool {
+	// Couchbase ep-engine closes existing streams on vBucket state transitions
+	// (e.g. replica -> active during failover) slightly before appending the new
+	// failover-table entry. Wait briefly so the reopened stream receives the
+	// updated failover log instead of a stale pre-promotion VbUUID.
+	if !errors.Is(endErr, gocbcore.ErrDCPStreamStateChanged) || fixedDelay > 0 {
+		return true
+	}
+	timer := time.NewTimer(stateChangedReopenDelay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *stream) reopenStream(vbID uint16, endErr error, lifecycle *streamLifecycle) {
+	if lifecycle != nil {
+		vbMu := lifecycle.vbLock(vbID)
+		vbMu.Lock()
+		defer vbMu.Unlock()
+	}
+
+	maxRetries := s.reopenMaxRetries
+	if maxRetries <= 0 {
+		maxRetries = defaultReopenMaxRetries
+	}
+
+	fixedDelay := s.reopenRetryDelay
+	delay := fixedDelay
+	if delay <= 0 {
+		delay = defaultReopenBaseDelay
+	}
+
+	ctx, cancel := s.newOpenContext(lifecycle)
+	defer cancel()
+
+	if !s.waitBeforeStateChangedReopen(ctx, endErr, fixedDelay) {
+		return
+	}
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) || ctx.Err() != nil {
 			logger.Log.Debug("re-open stream aborted because stream is closing", "vbID", vbID)
 			return
 		}
 
-		err := s.openStream(vbID)
+		err := s.openStreamWithContext(ctx, vbID)
 		if err == nil {
+			if lifecycle != nil {
+				lifecycle.mu.Lock()
+				delete(lifecycle.resyncClosing, vbID)
+				lifecycle.mu.Unlock()
+			}
 			logger.Log.Info("re-open stream", "vbID", vbID)
 			return
 		}
 
-		logger.Log.Warn("cannot re-open stream", "vbID", vbID, "error", err)
+		if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) || ctx.Err() != nil {
+			logger.Log.Debug("re-open stream aborted because stream is closing", "vbID", vbID, "error", err)
+			return
+		}
 
-		retry--
-		if retry == 0 {
-			if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) {
-				return
-			}
+		logger.Log.Warn("cannot re-open stream", "vbID", vbID, "attempt", attempt, "maxRetries", maxRetries, "error", err)
+
+		if attempt == maxRetries {
 			logger.Log.Error("error while re-open stream", "vbID", vbID, "error", err)
 			panic(err)
 		}
 
-		if lifecycle != nil && lifecycle.cancelCh != nil {
-			timer := time.NewTimer(delay)
-			select {
-			case <-lifecycle.cancelCh:
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		} else {
-			time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		if fixedDelay <= 0 {
+			delay = min(delay*2, defaultReopenMaxDelay)
 		}
 	}
 }
@@ -724,17 +931,25 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 		return
 	}
 
-	s.recordStreamEnd(endContext.Err)
+	_, wasResyncClosing := lifecycle.resyncClosing[endContext.Event.VbID]
+	delete(lifecycle.resyncClosing, endContext.Event.VbID)
+	isResyncClose := wasResyncClosing && errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed)
+
+	if !isResyncClose {
+		s.recordStreamEnd(endContext.Err)
+	}
 
 	s.stateMu.RLock()
 	closeWithCancel := s.closeWithCancel
 	s.stateMu.RUnlock()
 
-	isTerminalErr := errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) ||
-		errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty)
+	isTerminalErr := !isResyncClose && (errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) ||
+		errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty))
 
 	if !closeWithCancel && endContext.Err != nil {
 		switch {
+		case isResyncClose:
+			logger.Log.Info("re-opening stream after failover branch change", "vbID", endContext.Event.VbID)
 		case errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty):
 			logger.Log.Warn("stream ended because subscribed collection/scope filter is empty", "vbID", endContext.Event.VbID)
 		case !errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed):
@@ -751,10 +966,10 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 	if endContext.Err != nil && !isTerminalErr {
 		lifecycle.wg.Add(1)
 		lifecycle.mu.Unlock()
-		go func(vbID uint16) {
+		go func(vbID uint16, endErr error) {
 			defer lifecycle.wg.Done()
-			s.reopenStream(vbID, lifecycle)
-		}(endContext.Event.VbID)
+			s.reopenStream(vbID, endErr, lifecycle)
+		}(endContext.Event.VbID, endContext.Err)
 	} else {
 		activeStreams := lifecycle.activeStreams.Add(-1)
 		s.activeStreams.Store(activeStreams)
@@ -831,6 +1046,11 @@ func (s *stream) openLocked() {
 		if openSetter, ok := obs.(couchbase.StreamOpenHandlerSetter); ok {
 			openSetter.SetStreamOpenHandler(s.onStreamOpen)
 		}
+		if invalidSetter, ok := obs.(couchbase.BranchInvalidationHandlerSetter); ok {
+			invalidSetter.SetBranchInvalidatedHandler(func(vb uint16, streamGen uint64) {
+				s.onBranchInvalidated(vb, streamGen, lifecycle)
+			})
+		}
 		if baseSetter, ok := obs.(couchbase.ObserverMetricBaseSetter); ok {
 			s.stateMu.RLock()
 			base := s.observerMetricTotals[vbID]
@@ -874,8 +1094,13 @@ func (s *stream) openLocked() {
 			lifecycle.activeStreams.Store(0)
 			s.activeStreams.Store(0)
 		} else {
-			s.openAllStreams(vbIDs)
+			s.openAllStreams(vbIDs, lifecycle)
 		}
+	}
+
+	if s.closed.Load() || lifecycle.isClosing() {
+		go s.wait(lifecycle)
+		return
 	}
 
 	logger.Log.Info("stream started")
@@ -1112,6 +1337,10 @@ func (s *stream) dispatchPersistSeqNo(persistSeqNo *models.PersistSeqNo) {
 }
 
 func (s *stream) openStream(vbID uint16) error {
+	return s.openStreamWithContext(context.Background(), vbID)
+}
+
+func (s *stream) openStreamWithContext(ctx context.Context, vbID uint16) error {
 	s.stateMu.RLock()
 	offsets := s.offsets
 	observers := s.observers
@@ -1135,14 +1364,23 @@ func (s *stream) openStream(vbID uint16) error {
 		return fmt.Errorf("observer not found for vbID %d", vbID)
 	}
 	if s.collectionRegistry != nil {
+		if fc, ok := s.client.(couchbase.ContextFilteredStreamClient); ok {
+			return fc.OpenStreamWithFilterContext(ctx, vbID, s.collectionRegistry.ActiveFilter(), offset, observer)
+		}
 		if fc, ok := s.client.(couchbase.FilteredStreamClient); ok {
 			return fc.OpenStreamWithFilter(vbID, s.collectionRegistry.ActiveFilter(), offset, observer)
 		}
 	}
+	if cc, ok := s.client.(couchbase.ContextStreamClient); ok {
+		return cc.OpenStreamWithContext(ctx, vbID, s.collectionIDs, offset, observer)
+	}
 	return s.client.OpenStream(vbID, s.collectionIDs, offset, observer)
 }
 
-func (s *stream) openAllStreams(vbIDs []uint16) {
+func (s *stream) openAllStreams(vbIDs []uint16, lifecycle *streamLifecycle) {
+	ctx, cancel := s.newOpenContext(lifecycle)
+	defer cancel()
+
 	openWg := &sync.WaitGroup{}
 	openWg.Add(len(vbIDs))
 
@@ -1152,8 +1390,17 @@ func (s *stream) openAllStreams(vbIDs []uint16) {
 	for _, vbID := range vbIDs {
 		go func(innerVbId uint16) {
 			defer openWg.Done()
-			err := s.openStream(innerVbId)
+			if lifecycle != nil {
+				vbMu := lifecycle.vbLock(innerVbId)
+				vbMu.Lock()
+				defer vbMu.Unlock()
+			}
+			err := s.openStreamWithContext(ctx, innerVbId)
 			if err != nil {
+				if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) || ctx.Err() != nil {
+					logger.Log.Debug("open stream aborted because stream is closing", "vbID", innerVbId, "error", err)
+					return
+				}
 				logger.Log.Error("error while open stream", "vbID", innerVbId, "error", err)
 				openErrMu.Lock()
 				if openErr == nil {
@@ -1166,6 +1413,9 @@ func (s *stream) openAllStreams(vbIDs []uint16) {
 
 	openWg.Wait()
 	if openErr != nil {
+		if s.closed.Load() || (lifecycle != nil && lifecycle.isClosing()) {
+			return
+		}
 		panic(openErr)
 	}
 }

@@ -570,3 +570,76 @@ func TestCheckpoint_AutoResetLatestPersistsZeroSeqNoVbUUIDAcrossRestart(t *testi
 		t.Fatalf("restart skipped offline writes on previously empty vBucket: got %+v, want SeqNo=0 VbUUID=88", o0)
 	}
 }
+
+func TestCheckpoint_MultiEntryFailoverLogUsesHeadIndexZero(t *testing.T) {
+	// Couchbase server returns failover logs newest-first (index 0 = current active VbUUID).
+	// Both AutoReset=latest initialization and rollbackAllToZero must pick index 0 (200),
+	// not an older ancestor entry (100), even when seqNo < entries[0].SeqNo.
+	multiLogs := map[uint16][]gocbcore.FailoverEntry{
+		0: {{VbUUID: 200, SeqNo: 50}, {VbUUID: 100, SeqNo: 0}},
+	}
+
+	t.Run("autoReset latest picks failOverLogs[0]", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Checkpoint: config.Checkpoint{AutoReset: CheckpointAutoResetTypeLatest},
+		}
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 40) // e.g. failover happened between GetVBucketSeqNos and GetFailOverLogs
+		dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		dump.Store(0, models.NewEmptyCheckpointDocument("b1"))
+
+		cp := NewCheckpoint(
+			nil,
+			[]uint16{0},
+			&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos, failoverLogs: multiLogs},
+			&fakeCheckpointMetadata{loadState: dump, loadExist: false},
+			cfg,
+			offset.NewOffsetLatestSeqNoInit(cfg),
+		).(*checkpoint)
+		cp.bucketUUID = "b1"
+
+		offsets, _, _ := cp.Load()
+		if o0, _ := offsets.Load(0); o0.VbUUID != 200 || o0.SeqNo != 40 {
+			t.Fatalf("expected head failover UUID 200 with SeqNo=40, got %+v", o0)
+		}
+	})
+
+	t.Run("rollbackAllToZero picks failOverLogs[0]", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Checkpoint: config.Checkpoint{
+				AutoReset:                   CheckpointAutoResetTypeLatest,
+				RollbackToZeroWhenCorrupted: true,
+			},
+		}
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 80)
+		dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		dump.Store(0, &models.CheckpointDocument{
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   0, // corrupted: non-zero seqNo with zero vbUUID
+				SeqNo:    10,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+			},
+			BucketUUID: "b1",
+		})
+		meta := &fakeCheckpointMetadata{loadState: dump, loadExist: true}
+
+		cp := NewCheckpoint(
+			nil,
+			[]uint16{0},
+			&fakeCheckpointClient{numVBuckets: 1, seqNos: seqNos, failoverLogs: multiLogs},
+			meta,
+			cfg,
+			offset.NewOffsetLatestSeqNoInit(cfg),
+		).(*checkpoint)
+		cp.bucketUUID = "b1"
+
+		offsets, _, _ := cp.Load()
+		if o0, _ := offsets.Load(0); o0.VbUUID != 200 || o0.SeqNo != 0 {
+			t.Fatalf("expected head failover UUID 200 with SeqNo=0 after rollbackAllToZero, got %+v", o0)
+		}
+		if saved := meta.savedDump[0]; saved == nil || saved.Checkpoint.VbUUID != 200 || saved.Checkpoint.SeqNo != 0 {
+			t.Fatalf("expected persisted head failover UUID 200 with SeqNo=0, got %+v", saved)
+		}
+	})
+}

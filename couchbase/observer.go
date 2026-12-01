@@ -48,6 +48,14 @@ type StreamOpenHandlerSetter interface {
 	SetStreamOpenHandler(handler func(StreamOpenResult))
 }
 
+type BranchInvalidationHandlerSetter interface {
+	SetBranchInvalidatedHandler(handler func(vbID uint16, streamGen uint64))
+}
+
+type BranchInvalidationChecker interface {
+	IsBranchInvalidatedAt(streamGen uint64) bool
+}
+
 type OffsetOrderChecker interface {
 	IsStaleOffset(currentVbUUID gocbcore.VbUUID, currentSeqNo uint64, candidateVbUUID gocbcore.VbUUID, candidateSeqNo uint64) bool
 }
@@ -71,36 +79,38 @@ func (om *ObserverMetric) AddExpiration() {
 }
 
 type observer struct {
-	config             *dcp.Dcp
-	currentSnapshot    *models.SnapshotMarker
-	collectionIDs      map[uint32]string
-	collectionRegistry *CollectionRegistry
-	retiredVbUUIDs     map[gocbcore.VbUUID]struct{}
-	tracer             *tracing.TracerComponent
-	listener           func(args models.ListenerArgs)
-	endListener        func(context models.DcpStreamEndContext)
-	streamOpenHandler  func(StreamOpenResult)
-	closeCh            chan struct{}
-	persistNotifyCh    chan struct{}
-	failoverLog        atomic.Pointer[[]gocbcore.FailoverEntry]
-	vbUUID             atomic.Uint64
-	totalMutations     atomic.Uint64
-	totalDeletions     atomic.Uint64
-	totalExpirations   atomic.Uint64
-	persistSeqNo       gocbcore.SeqNo
-	persistVbUUID      gocbcore.VbUUID
-	catchupSeqNo       uint64
-	latestSeqNo        uint64
-	osoMaxSeqNo        uint64
-	persistMu          sync.RWMutex
-	catchupMu          sync.Mutex
-	closeOnce          sync.Once
-	vbID               uint16
-	isCatchupNeed      bool
-	branchInvalidated  bool
-	inOSOSnapshot      bool
-	closed             atomic.Bool
-	endClosed          atomic.Bool
+	config                   *dcp.Dcp
+	currentSnapshot          *models.SnapshotMarker
+	collectionIDs            map[uint32]string
+	collectionRegistry       *CollectionRegistry
+	retiredVbUUIDs           map[gocbcore.VbUUID]struct{}
+	tracer                   *tracing.TracerComponent
+	listener                 func(args models.ListenerArgs)
+	endListener              func(context models.DcpStreamEndContext)
+	streamOpenHandler        func(StreamOpenResult)
+	branchInvalidatedHandler func(vbID uint16, streamGen uint64)
+	closeCh                  chan struct{}
+	persistNotifyCh          chan struct{}
+	failoverLog              atomic.Pointer[[]gocbcore.FailoverEntry]
+	vbUUID                   atomic.Uint64
+	totalMutations           atomic.Uint64
+	totalDeletions           atomic.Uint64
+	totalExpirations         atomic.Uint64
+	persistSeqNo             gocbcore.SeqNo
+	persistVbUUID            gocbcore.VbUUID
+	streamGen                uint64
+	catchupSeqNo             uint64
+	latestSeqNo              uint64
+	osoMaxSeqNo              uint64
+	persistMu                sync.RWMutex
+	catchupMu                sync.Mutex
+	closeOnce                sync.Once
+	vbID                     uint16
+	isCatchupNeed            bool
+	branchInvalidated        bool
+	inOSOSnapshot            bool
+	closed                   atomic.Bool
+	endClosed                atomic.Bool
 }
 
 func (so *observer) SetCollectionRegistry(registry *CollectionRegistry) {
@@ -109,6 +119,19 @@ func (so *observer) SetCollectionRegistry(registry *CollectionRegistry) {
 
 func (so *observer) SetStreamOpenHandler(handler func(StreamOpenResult)) {
 	so.streamOpenHandler = handler
+}
+
+func (so *observer) SetBranchInvalidatedHandler(handler func(vbID uint16, streamGen uint64)) {
+	so.persistMu.Lock()
+	so.branchInvalidatedHandler = handler
+	so.persistMu.Unlock()
+}
+
+func (so *observer) IsBranchInvalidatedAt(streamGen uint64) bool {
+	so.persistMu.RLock()
+	invalidated := so.branchInvalidated && so.streamGen == streamGen
+	so.persistMu.RUnlock()
+	return invalidated
 }
 
 func (so *observer) OnStreamOpen(result StreamOpenResult) {
@@ -127,19 +150,10 @@ func (so *observer) SetFailoverLog(entries []gocbcore.FailoverEntry) {
 	so.failoverLog.Store(&copied)
 }
 
-func (so *observer) vbUUIDForSeqNo(seqNo uint64) gocbcore.VbUUID {
-	if logPtr := so.failoverLog.Load(); logPtr != nil && len(*logPtr) > 0 {
-		if uuid := SelectVbUUIDForSeqNo(*logPtr, gocbcore.SeqNo(seqNo)); uuid != 0 {
-			return uuid
-		}
-	}
-	return gocbcore.VbUUID(so.vbUUID.Load())
-}
-
 func (so *observer) buildOffset(seqNo uint64) *models.Offset {
 	return &models.Offset{
 		SnapshotMarker: so.cloneCurrentSnapshot(),
-		VbUUID:         so.vbUUIDForSeqNo(seqNo),
+		VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 		SeqNo:          seqNo,
 		LatestSeqNo:    so.latestSeqNo,
 	}
@@ -791,15 +805,26 @@ func (so *observer) SetPersistSeqNoWithUUID(vbUUID gocbcore.VbUUID, persistSeqNo
 
 	if vbUUID != 0 && streamVbUUID != 0 && vbUUID != streamVbUUID {
 		so.branchInvalidated = true
-		so.persistVbUUID = vbUUID
-		so.persistSeqNo = persistSeqNo
+		if vbUUID != so.persistVbUUID || persistSeqNo > so.persistSeqNo {
+			so.persistVbUUID = vbUUID
+			so.persistSeqNo = persistSeqNo
+		}
+		gen := so.streamGen
+		handler := so.branchInvalidatedHandler
 		so.persistMu.Unlock()
 		so.notifyPersist()
+		if handler != nil {
+			handler(so.vbID, gen)
+		}
 		return
 	}
 
-	if vbUUID != 0 && streamVbUUID != 0 && vbUUID == streamVbUUID {
-		so.branchInvalidated = false
+	// Once the active stream branch has been invalidated by a newer failover branch,
+	// never un-invalidate it or clobber the newer branch's watermark with a late report
+	// for the old stream branch; SetVbUUID will clear invalidation when the stream reopens.
+	if so.branchInvalidated {
+		so.persistMu.Unlock()
+		return
 	}
 
 	if vbUUID != 0 && vbUUID != so.persistVbUUID {
@@ -844,6 +869,7 @@ func (so *observer) Close() {
 
 func (so *observer) SetVbUUID(vbUUID gocbcore.VbUUID) {
 	so.persistMu.Lock()
+	so.streamGen++
 	prev := gocbcore.VbUUID(so.vbUUID.Swap(uint64(vbUUID)))
 	if prev != vbUUID {
 		so.failoverLog.Store(nil)
@@ -854,7 +880,7 @@ func (so *observer) SetVbUUID(vbUUID gocbcore.VbUUID) {
 	if prev != 0 && prev != vbUUID {
 		so.retiredVbUUIDs[prev] = struct{}{}
 	}
-	if so.persistVbUUID != 0 && so.persistVbUUID != vbUUID {
+	if prev == 0 && so.persistVbUUID != 0 && so.persistVbUUID != vbUUID {
 		so.retiredVbUUIDs[so.persistVbUUID] = struct{}{}
 	}
 	delete(so.retiredVbUUIDs, vbUUID)

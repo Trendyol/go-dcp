@@ -1,8 +1,10 @@
 package couchbase
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -286,5 +288,128 @@ func TestIsRevisionNewer(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+type contextFailoverLogMockClient struct {
+	*mockClient
+	getFailoverLogCtxFn func(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error)
+}
+
+func (c *contextFailoverLogMockClient) GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
+	return c.getFailoverLogCtxFn(ctx, vbID)
+}
+
+func TestRollbackMitigation_ObserveRedistpatchesUnchangedWatermark(t *testing.T) {
+	var dispatchCount atomic.Int32
+	rm := newTestObserveRM(func(p *models.PersistSeqNo) {
+		if p.VbUUID == 20 && p.SeqNo == 50 {
+			dispatchCount.Add(1)
+		}
+	})
+
+	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(&gocbcore.ObserveVbResult{VbUUID: 20, PersistSeqNo: 50}, nil)
+	}
+
+	var wg sync.WaitGroup
+	// First sweep caches (20, 50) on both replicas.
+	wg.Add(2)
+	rm.observe(0, 0, 1, 20, &wg)
+	rm.observe(0, 1, 1, 20, &wg)
+	wg.Wait()
+	firstCount := dispatchCount.Load()
+	if firstCount == 0 {
+		t.Fatal("expected initial dispatch")
+	}
+
+	// Second sweep with identical (20, 50) must still re-dispatch so reopened observers heal.
+	wg.Add(1)
+	rm.observe(0, 0, 1, 20, &wg)
+	wg.Wait()
+	if dispatchCount.Load() <= firstCount {
+		t.Fatalf("expected re-dispatch for unchanged watermark, count stayed at %d", dispatchCount.Load())
+	}
+}
+
+func TestRollbackMitigation_PartialFailoverLogLoadHealsMissingVBuckets(t *testing.T) {
+	var vb0Calls, vb1Calls atomic.Int32
+	mc := &contextFailoverLogMockClient{
+		mockClient: &mockClient{GetNumVBucketsFunc: func() int { return 2 }},
+		getFailoverLogCtxFn: func(_ context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
+			if vbID == 0 {
+				vb0Calls.Add(1)
+				return []gocbcore.FailoverEntry{{VbUUID: 101}}, nil
+			}
+			if vb1Calls.Add(1) == 1 {
+				return nil, gocbcore.ErrTemporaryFailure
+			}
+			return []gocbcore.FailoverEntry{{VbUUID: 202}}, nil
+		},
+	}
+
+	rm := NewRollbackMitigation(mc, &config.Dcp{}, []uint16{0, 1}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	persisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](2)
+	persisted.Store(0, []*vbUUIDAndSeqNo{{}})
+	persisted.Store(1, []*vbUUIDAndSeqNo{{}})
+	rm.persistedSeqNos.Store(persisted)
+
+	if err := rm.loadVbUUIDsWithContext(context.Background(), false); err == nil {
+		t.Fatal("expected partial load error on first attempt")
+	}
+	if u0, ok := rm.vbUUIDMap.Load().Load(0); !ok || u0 != 101 {
+		t.Fatalf("healthy vb 0 should be cached despite vb 1 failure, got (%d, %v)", u0, ok)
+	}
+	if _, ok := rm.vbUUIDMap.Load().Load(1); ok {
+		t.Fatal("failed vb 1 should not be cached yet")
+	}
+
+	// Missing-only retry fetches vb 1 without re-fetching vb 0.
+	if err := rm.loadVbUUIDsWithContext(context.Background(), true); err != nil {
+		t.Fatalf("expected missing retry to succeed, got %v", err)
+	}
+	if vb0Calls.Load() != 1 || vb1Calls.Load() != 2 {
+		t.Fatalf("unexpected call counts: vb0=%d vb1=%d, want 1 and 2", vb0Calls.Load(), vb1Calls.Load())
+	}
+	if u1, ok := rm.vbUUIDMap.Load().Load(1); !ok || u1 != 202 {
+		t.Fatalf("healed vb 1 = (%d, %v), want (202, true)", u1, ok)
+	}
+}
+
+func TestRollbackMitigation_StopCancelsSlowFailoverLog(t *testing.T) {
+	started := make(chan struct{}, 1)
+	mc := &contextFailoverLogMockClient{
+		mockClient: &mockClient{GetNumVBucketsFunc: func() int { return 1 }},
+		getFailoverLogCtxFn: func(ctx context.Context, _ uint16) ([]gocbcore.FailoverEntry, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	rm := NewRollbackMitigation(mc, &config.Dcp{}, []uint16{0}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	persisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](1)
+	persisted.Store(0, []*vbUUIDAndSeqNo{{}})
+	rm.persistedSeqNos.Store(persisted)
+
+	stopCh := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- rm.loadVbUUIDMap(stopCh)
+	}()
+
+	<-started
+	close(stopCh)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("loadVbUUIDMap did not cancel promptly when stopCh closed")
 	}
 }

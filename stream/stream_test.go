@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -529,7 +530,7 @@ func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
 		}
 		return nil
 	}
-	st.reopenStream(0, st.lifecycle)
+	st.reopenStream(0, nil, st.lifecycle)
 	if attempts.Load() != 2 {
 		t.Fatalf("expected 2 reopen attempts, got %d", attempts.Load())
 	}
@@ -540,7 +541,7 @@ func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
 	mc.onOpen = func(uint16, couchbase.Observer) error {
 		return errors.New("permanent")
 	}
-	st.reopenStream(0, closingLC)
+	st.reopenStream(0, nil, closingLC)
 
 	// Exhausting all 5 retries while active panics.
 	defer func() {
@@ -548,7 +549,7 @@ func TestStream_ReopenStreamRetriesAndPanics(t *testing.T) {
 			t.Fatal("expected panic after 5 failed reopen attempts")
 		}
 	}()
-	st.reopenStream(0, st.lifecycle)
+	st.reopenStream(0, nil, st.lifecycle)
 }
 
 type slowCheckpointMetadata struct {
@@ -1306,14 +1307,23 @@ func TestStream_AsyncOutOfOrderAckAcrossFailoverEpochDoesNotRegress(t *testing.T
 	defer st.Close(true)
 
 	obs0, _ := st.observers.Load(0)
+	nowCas := uint64(time.Now().UnixNano())
+
+	// Event from pre-failover epoch U1=100 is dispatched asynchronously before failover.
+	obs0.SetVbUUID(100)
+	obs0.(couchbase.FailoverLogAware).SetFailoverLog([]gocbcore.FailoverEntry{
+		{VbUUID: 100, SeqNo: 0},
+	})
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 500})
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 499, Cas: nowCas, Key: []byte("old-epoch")})
+
+	// Failover reopens the stream on U2=200 with newest-first failover log [{200, 500}, {100, 0}].
 	obs0.SetVbUUID(200)
 	obs0.(couchbase.FailoverLogAware).SetFailoverLog([]gocbcore.FailoverEntry{
 		{VbUUID: 200, SeqNo: 500},
 		{VbUUID: 100, SeqNo: 0},
 	})
-	obs0.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 600})
-	nowCas := uint64(time.Now().UnixNano())
-	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 499, Cas: nowCas, Key: []byte("old-epoch")})
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 500, EndSeqNo: 600})
 	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 500, Cas: nowCas, Key: []byte("new-epoch")})
 
 	if len(held) != 2 {
@@ -1326,5 +1336,338 @@ func TestStream_AsyncOutOfOrderAckAcrossFailoverEpochDoesNotRegress(t *testing.T
 	off, _ := st.offsets.Load(0)
 	if off.VbUUID != 200 || off.SeqNo != 500 {
 		t.Fatalf("out-of-order Ack across failover epochs regressed offset: got %+v, want (200, 500)", off)
+	}
+}
+
+type contextStreamMockClient struct {
+	*fullStreamMockClient
+	onOpenCtx func(ctx context.Context, vbID uint16) error
+}
+
+func (c *contextStreamMockClient) OpenStreamWithContext(
+	ctx context.Context,
+	vbID uint16,
+	_ map[uint32]string,
+	_ *models.Offset,
+	_ couchbase.Observer,
+) error {
+	if c.onOpenCtx != nil {
+		return c.onOpenCtx(ctx, vbID)
+	}
+	return nil
+}
+
+func (c *contextStreamMockClient) OpenStreamWithFilterContext(
+	ctx context.Context,
+	vbID uint16,
+	_ couchbase.StreamFilter,
+	_ *models.Offset,
+	_ couchbase.Observer,
+) error {
+	if c.onOpenCtx != nil {
+		return c.onOpenCtx(ctx, vbID)
+	}
+	return nil
+}
+
+func TestStream_ReopenStreamSurvivesFailoverWindow(t *testing.T) {
+	st, baseClient, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	ctxClient := &contextStreamMockClient{fullStreamMockClient: baseClient}
+	st.client = ctxClient
+	st.reopenRetryDelay = time.Millisecond
+	st.Open()
+	defer st.Close(true)
+
+	// Default retry budget survives more than the old 5-retry cap during failover windows.
+	var attempts atomic.Int32
+	ctxClient.onOpenCtx = func(_ context.Context, _ uint16) error {
+		if attempts.Add(1) <= 8 {
+			return gocbcore.ErrSocketClosed
+		}
+		return nil
+	}
+	st.reopenStream(0, nil, st.lifecycle)
+	if attempts.Load() != 9 {
+		t.Fatalf("expected reopenStream to succeed on attempt 9, got %d", attempts.Load())
+	}
+}
+
+func TestStream_OpenAndReopenCancelOnLifecycleClose(t *testing.T) {
+	st, baseClient, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	ctxClient := &contextStreamMockClient{fullStreamMockClient: baseClient}
+	st.client = ctxClient
+	st.reopenRetryDelay = time.Millisecond
+	st.Open()
+	defer st.Close(true)
+
+	// 1. Marking lifecycle closing cancels an in-flight OpenStreamWithContext immediately.
+	started := make(chan struct{}, 1)
+	ctxClient.onOpenCtx = func(ctx context.Context, _ uint16) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	lc := newStreamLifecycle()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		st.reopenStream(0, nil, lc)
+	}()
+
+	<-started
+	lc.markClosing()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("reopenStream did not cancel in-flight OpenStreamWithContext promptly")
+	}
+
+	// 2. openAllStreams cancelled while closing does not panic.
+	lc2 := newStreamLifecycle()
+	started2 := make(chan struct{}, 2)
+	ctxClient.onOpenCtx = func(ctx context.Context, _ uint16) error {
+		started2 <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	allDone := make(chan struct{})
+	go func() {
+		defer close(allDone)
+		st.openAllStreams([]uint16{0, 1}, lc2)
+	}()
+	<-started2
+	<-started2
+	lc2.markClosing()
+
+	select {
+	case <-allDone:
+	case <-time.After(time.Second):
+		t.Fatal("openAllStreams did not abort promptly when lifecycle closed")
+	}
+}
+
+type resyncStreamMockClient struct {
+	*fullStreamMockClient
+	mu         sync.Mutex
+	openCount  int
+	closeCount int
+	onOpen     func(ctx context.Context, vbID uint16, off *models.Offset, obs couchbase.Observer) error
+	onClose    func(ctx context.Context, vbID uint16) error
+}
+
+func (c *resyncStreamMockClient) OpenStreamWithContext(
+	ctx context.Context,
+	vbID uint16,
+	_ map[uint32]string,
+	off *models.Offset,
+	obs couchbase.Observer,
+) error {
+	return c.handleOpen(ctx, vbID, off, obs)
+}
+
+func (c *resyncStreamMockClient) OpenStreamWithFilterContext(
+	ctx context.Context,
+	vbID uint16,
+	_ couchbase.StreamFilter,
+	off *models.Offset,
+	obs couchbase.Observer,
+) error {
+	return c.handleOpen(ctx, vbID, off, obs)
+}
+
+func (c *resyncStreamMockClient) handleOpen(ctx context.Context, vbID uint16, off *models.Offset, obs couchbase.Observer) error {
+	c.mu.Lock()
+	c.openCount++
+	fn := c.onOpen
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, vbID, off, obs)
+	}
+	return nil
+}
+
+func (c *resyncStreamMockClient) CloseStreamWithContext(ctx context.Context, vbID uint16) error {
+	c.mu.Lock()
+	c.closeCount++
+	fn := c.onClose
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, vbID)
+	}
+	return nil
+}
+
+func setupBranchResyncStream() (*stream, *[]string, *sync.Mutex, *models.Offset, chan uint16) {
+	st, baseClient, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.reopenRetryDelay = time.Millisecond
+
+	var (
+		mu         sync.Mutex
+		delivered  []string
+		reopenOff  models.Offset
+		reopenedCh = make(chan uint16, 4)
+		obsByVb    = make(map[uint16]couchbase.Observer)
+		openSeq    = make(map[uint16]int)
+	)
+	st.consumer = &asyncTestConsumer{
+		onEvent: func(ctx *models.ListenerContext) {
+			if m, ok := ctx.Event.(models.DcpMutation); ok {
+				mu.Lock()
+				delivered = append(delivered, string(m.Key))
+				mu.Unlock()
+			}
+			ctx.Ack()
+		},
+	}
+
+	mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+	mockClient.onOpen = func(_ context.Context, vbID uint16, off *models.Offset, obs couchbase.Observer) error {
+		mu.Lock()
+		obsByVb[vbID] = obs
+		openSeq[vbID]++
+		n := openSeq[vbID]
+		if vbID == 0 && n > 1 && off != nil {
+			reopenOff = *off
+		}
+		mu.Unlock()
+		if vbID == 0 && n > 1 {
+			obs.SetVbUUID(200)
+			reopenedCh <- vbID
+		} else {
+			obs.SetVbUUID(100)
+		}
+		return nil
+	}
+	mockClient.onClose = func(_ context.Context, vbID uint16) error {
+		mu.Lock()
+		obs := obsByVb[vbID]
+		mu.Unlock()
+		if obs != nil {
+			go obs.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+		}
+		return nil
+	}
+	st.client = mockClient
+	return st, &delivered, &mu, &reopenOff, reopenedCh
+}
+
+func TestStream_BranchInvalidationResyncsStaleUUIDStreamWithoutDataLoss(t *testing.T) {
+	st, delivered, mu, reopenOff, reopenedCh := setupBranchResyncStream()
+	st.Open()
+	defer st.Close(true)
+
+	obs0, _ := st.observers.Load(0)
+	obs0.SetPersistSeqNo(1)
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 0, EndSeqNo: 1})
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("doc-w1"), Cas: uint64(time.Now().UnixNano())})
+
+	// RollbackMitigation observes new failover branch U2=200 while vb 0 still has stale U1=100.
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 200, SeqNo: 2})
+
+	select {
+	case <-reopenedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for branch-invalidated stream to resync and reopen on U2=200")
+	}
+
+	if got := st.activeStreams.Load(); got != 2 {
+		t.Fatalf("activeStreams = %d, want 2 after resync reopen", got)
+	}
+	select {
+	case <-st.stopCh:
+		t.Fatal("resync CloseStream unexpectedly triggered terminal stream stop")
+	default:
+	}
+
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 2, EndSeqNo: 2})
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 2, Key: []byte("doc-w2"), Cas: uint64(time.Now().UnixNano())})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if reopenOff.VbUUID != 100 || reopenOff.SeqNo != 1 {
+		t.Fatalf("expected resync reopen to resume from (VbUUID=100, SeqNo=1), got %+v", reopenOff)
+	}
+	if len(*delivered) != 2 || (*delivered)[0] != "doc-w1" || (*delivered)[1] != "doc-w2" {
+		t.Fatalf("unexpected delivered docs: %v", *delivered)
+	}
+	off0, _ := st.offsets.Load(0)
+	if off0 == nil || off0.VbUUID != 200 || off0.SeqNo != 2 {
+		t.Fatalf("expected vb 0 offset (VbUUID=200, SeqNo=2), got %+v", off0)
+	}
+}
+
+func TestStream_BranchInvalidationResyncSkipsAlreadyReopenedAndRetriesOnCloseError(t *testing.T) {
+	st, baseClient, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.reopenRetryDelay = time.Millisecond
+
+	var (
+		mu            sync.Mutex
+		obsByVb       = make(map[uint16]couchbase.Observer)
+		closeAttempts atomic.Int32
+		reopenedCh    = make(chan struct{}, 2)
+	)
+	mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+	mockClient.onOpen = func(_ context.Context, vbID uint16, _ *models.Offset, obs couchbase.Observer) error {
+		mu.Lock()
+		obsByVb[vbID] = obs
+		mu.Unlock()
+		if closeAttempts.Load() == 0 {
+			obs.SetVbUUID(100)
+		} else {
+			obs.SetVbUUID(200)
+			select {
+			case reopenedCh <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}
+	mockClient.onClose = func(_ context.Context, vbID uint16) error {
+		if closeAttempts.Add(1) == 1 {
+			return gocbcore.ErrSocketClosed
+		}
+		mu.Lock()
+		obs := obsByVb[vbID]
+		mu.Unlock()
+		if obs != nil {
+			go obs.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+		}
+		return nil
+	}
+	st.client = mockClient
+	st.Open()
+	defer st.Close(true)
+
+	// 1. Stale generation notification (stream already advanced past gen 1) must NOT call CloseStream.
+	obs1, _ := st.observers.Load(1)
+	obs1.SetVbUUID(200) // advances streamGen to 2 and clears branchInvalidated
+	st.resyncBranchInvalidated(1, 1, st.lifecycle)
+	if closeAttempts.Load() != 0 {
+		t.Fatalf("expected 0 CloseStream calls for already-reopened stream, got %d", closeAttempts.Load())
+	}
+
+	// 2. First ObserveVb tick hits transient CloseStream error; second tick retries and heals.
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 200, SeqNo: 5})
+	deadline := time.Now().Add(time.Second)
+	for closeAttempts.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Wait until first resync goroutine clears resyncInFlight.
+	st.lifecycle.wg.Wait()
+
+	// Next ObserveVb tick retries resync and succeeds.
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 200, SeqNo: 5})
+	select {
+	case <-reopenedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected second ObserveVb tick to retry resync and reopen stream")
+	}
+	if closeAttempts.Load() != 2 {
+		t.Fatalf("expected 2 CloseStream attempts, got %d", closeAttempts.Load())
 	}
 }

@@ -228,12 +228,8 @@ func (s *checkpoint) resolveZeroVbUUIDs() map[uint16]gocbcore.VbUUID {
 			if err != nil || len(logs) == 0 {
 				return
 			}
-			vbUUID := couchbase.SelectVbUUIDForSeqNo(logs, 0)
-			if vbUUID == 0 {
-				vbUUID = logs[0].VbUUID
-			}
 			mu.Lock()
-			result[vb] = vbUUID
+			result[vb] = logs[0].VbUUID
 			mu.Unlock()
 		}(vbID)
 	}
@@ -382,10 +378,7 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 				return false
 			}
 
-			vbUUID := couchbase.SelectVbUUIDForSeqNo(failOverLogs, gocbcore.SeqNo(currentSeqNo))
-			if vbUUID == 0 {
-				vbUUID = failOverLogs[0].VbUUID
-			}
+			vbUUID := failOverLogs[0].VbUUID
 
 			if currentSeqNo != 0 || vbUUID != 0 {
 				dirtyOffsets.Store(vbID, true)

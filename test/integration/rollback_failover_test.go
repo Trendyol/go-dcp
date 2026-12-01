@@ -1,13 +1,18 @@
 package integration
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/couchbase"
+	"github.com/couchbase/gocbcore/v10"
 )
 
 func TestIntegration_Rollback_NoDataLoss(t *testing.T) {
@@ -195,40 +200,113 @@ func TestIntegration_Rollback_NoDataLoss(t *testing.T) {
 	})
 }
 
-func recoverAndRebalanceCluster(t *testing.T, env *clusterEnv, targetOTPNode string) {
-	t.Helper()
-	// Attempt delta recovery first; fall back to full recovery if required.
+func setNodeRecoveryType(env *clusterEnv, targetOTPNode, recoveryType string) (int, string, error) {
 	resp, err := env.doREST(
 		http.MethodPost,
 		"/controller/setRecoveryType",
 		"application/x-www-form-urlencoded",
-		url.Values{"otpNode": {targetOTPNode}, "recoveryType": {"delta"}}.Encode(),
+		url.Values{"otpNode": {targetOTPNode}, "recoveryType": {recoveryType}}.Encode(),
 	)
-	if err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			resp2, err2 := env.doREST(
-				http.MethodPost,
-				"/controller/setRecoveryType",
-				"application/x-www-form-urlencoded",
-				url.Values{"otpNode": {targetOTPNode}, "recoveryType": {"full"}}.Encode(),
-			)
-			if err2 == nil {
-				_ = resp2.Body.Close()
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), nil
+}
+
+func recoverAndRebalanceCluster(t *testing.T, env *clusterEnv, targetOTPNode string) {
+	t.Helper()
+
+	env.waitRebalanceIdle(t, 2*time.Minute)
+
+	// Set recovery type when target node is failed over; try delta first, then fall back to full.
+	pd := env.getPoolsDefault(t)
+	needsRecovery := false
+	for _, n := range pd.Nodes {
+		if n.OTPNode == targetOTPNode && n.ClusterMembership == "inactiveFailed" {
+			needsRecovery = true
+			break
+		}
+	}
+	if needsRecovery {
+		status, body, err := setNodeRecoveryType(env, targetOTPNode, "delta")
+		if err != nil || status < 200 || status >= 300 {
+			status2, body2, err2 := setNodeRecoveryType(env, targetOTPNode, "full")
+			if err2 != nil || status2 < 200 || status2 >= 300 {
+				t.Fatalf(
+					"setRecoveryType failed for %s: delta=(status=%d err=%v body=%s), full=(status=%d err=%v body=%s)",
+					targetOTPNode, status, err, body, status2, err2, body2,
+				)
 			}
 		}
 	}
 
-	pd := env.getPoolsDefault(t)
-	known := make([]string, 0, len(pd.Nodes))
-	for _, n := range pd.Nodes {
-		known = append(known, n.OTPNode)
+	var lastErr string
+	rebalanceDeadline := time.Now().Add(30 * time.Second)
+	for {
+		pdNow, err := env.tryGetPoolsDefault()
+		if err != nil {
+			lastErr = err.Error()
+		} else {
+			known := make([]string, 0, len(pdNow.Nodes))
+			for _, n := range pdNow.Nodes {
+				known = append(known, n.OTPNode)
+			}
+			form := url.Values{
+				"knownNodes":   {strings.Join(known, ",")},
+				"ejectedNodes": {""},
+			}
+			resp, postErr := env.doREST(
+				http.MethodPost,
+				"/controller/rebalance",
+				"application/x-www-form-urlencoded",
+				form.Encode(),
+			)
+			if postErr != nil {
+				lastErr = postErr.Error()
+			} else {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					break
+				}
+				lastErr = fmt.Sprintf("status=%d body=%s", resp.StatusCode, string(b))
+			}
+		}
+
+		if time.Now().After(rebalanceDeadline) {
+			t.Fatalf("POST /controller/rebalance failed after retries: %s", lastErr)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	env.mustREST(t, http.MethodPost, "/controller/rebalance", url.Values{
-		"knownNodes":   {strings.Join(known, ",")},
-		"ejectedNodes": {""},
-	})
-	env.waitRebalanceIdle(t, 3*time.Minute)
+
+	env.waitClusterActiveAndHealthy(t, 3*time.Minute)
+}
+
+func formatMissingDiag(writer couchbase.Client, tr *eventTracker, prefix string, start, count int) func() string {
+	return func() string {
+		missing := tr.missingMutations(prefix, start, count)
+		sample := missing
+		if len(sample) > 5 {
+			sample = sample[:5]
+		}
+		var snap *gocbcore.ConfigSnapshot
+		if writer != nil && writer.GetAgent() != nil {
+			snap, _ = writer.GetAgent().ConfigSnapshot()
+		}
+		formatted := make([]string, 0, len(sample))
+		for _, k := range sample {
+			if snap != nil {
+				if vb, err := snap.KeyToVbucket([]byte(k)); err == nil {
+					formatted = append(formatted, fmt.Sprintf("%s(vb=%d)", k, vb))
+					continue
+				}
+			}
+			formatted = append(formatted, k)
+		}
+		return fmt.Sprintf("missing %d/%d docs, sample=%v", len(missing), count, formatted)
+	}
 }
 
 func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
@@ -252,22 +330,28 @@ func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
 		targetNode = pd.Nodes[len(pd.Nodes)-1]
 	}
 
-	// Ensure cluster is restored to full health even if the test fails midway.
-	t.Cleanup(func() {
-		pdNow := env.getPoolsDefault(t)
-		for _, n := range pdNow.Nodes {
-			if n.Status != "healthy" {
-				recoverAndRebalanceCluster(t, env, targetNode.OTPNode)
-				return
-			}
-		}
-	})
-
 	runFailoverMode := func(t *testing.T, mode, endpoint string) {
+		env.waitClusterActiveAndHealthy(t, 30*time.Second)
+
 		srcBucket := "dcp-it-fo-" + mode
 		metaBucket := "dcp-it-fo-meta-" + mode
 		env.createBucket(t, srcBucket, "couchbase", 100, 1)
 		env.createBucket(t, metaBucket, "couchbase", 100, 1)
+
+		// Registered after createBucket so LIFO cleanup recovers the cluster
+		// before bucket deletion and before the next subtest starts.
+		t.Cleanup(func() {
+			pdNow, err := env.tryGetPoolsDefault()
+			if err != nil {
+				return
+			}
+			for _, n := range pdNow.Nodes {
+				if n.Status != "healthy" || n.ClusterMembership != "active" {
+					recoverAndRebalanceCluster(t, env, targetNode.OTPNode)
+					return
+				}
+			}
+		})
 
 		writer := env.connectKVClient(t, srcBucket)
 		cfg := env.baseConfig(srcBucket, "it-failover-"+mode)
@@ -285,35 +369,42 @@ func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
 
 		tr := newEventTracker()
 		connector, done := startDcpAsync(t, cfg, tr.listener)
+		var closeOnce sync.Once
+		closeConnector := func() {
+			closeOnce.Do(func() {
+				connector.Close()
+				<-done
+			})
+		}
+		t.Cleanup(closeConnector)
 		waitDcpReady(t, connector, 30*time.Second)
 
 		// Wave 1: pre-failover writes.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 0, 250, `{"wave":1}`, 0)
-		waitForCondition(t, 90*time.Second, "wave 1 consumed before failover", func() bool {
+		waitForConditionWithDiag(t, 90*time.Second, "wave 1 consumed before failover", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 250)
-		})
+		}, formatMissingDiag(writer, tr, "fo-"+mode, 0, 250))
 
-		// Trigger real Couchbase failover of targetNode.
+		// Trigger real Couchbase failover of targetNode and wait until failover completes.
 		env.mustREST(t, http.MethodPost, endpoint, url.Values{"otpNode": {targetNode.OTPNode}})
-		env.waitRebalanceIdle(t, 150*time.Second)
+		env.waitNodeFailedOver(t, targetNode.OTPNode, 150*time.Second)
 
 		// Wave 2: writes immediately after failover while cluster is degraded.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 250, 250, `{"wave":2}`, 0)
-		waitForCondition(t, 120*time.Second, "wave 2 consumed during degraded failover state", func() bool {
+		waitForConditionWithDiag(t, 120*time.Second, "wave 2 consumed during degraded failover state", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 500)
-		})
+		}, formatMissingDiag(writer, tr, "fo-"+mode, 0, 500))
 
 		// Recover failed-over node and rebalance cluster back to full 3-node topology.
 		recoverAndRebalanceCluster(t, env, targetNode.OTPNode)
 
 		// Wave 3: writes after node recovery and rebalance.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 500, 250, `{"wave":3}`, 0)
-		waitForCondition(t, 120*time.Second, "all 750 docs consumed across failover and recovery", func() bool {
+		waitForConditionWithDiag(t, 120*time.Second, "all 750 docs consumed across failover and recovery", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 750)
-		})
+		}, formatMissingDiag(writer, tr, "fo-"+mode, 0, 750))
 
-		connector.Close()
-		<-done
+		closeConnector()
 
 		if missing := tr.missingMutations("fo-"+mode, 0, 750); len(missing) > 0 {
 			t.Fatalf("%s failover lost %d docs (first: %s)", mode, len(missing), missing[0])

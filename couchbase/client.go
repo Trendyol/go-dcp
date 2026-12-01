@@ -31,6 +31,8 @@ import (
 const (
 	dcpFlagIgnorePurgedTombstones = 0x80
 	maxRollbackAttempts           = 5
+	failoverLogRetryBaseDelay     = 50 * time.Millisecond
+	failoverLogRetryMaxDelay      = 500 * time.Millisecond
 )
 
 type Client interface {
@@ -58,6 +60,34 @@ type ManifestClient interface {
 
 type FilteredStreamClient interface {
 	OpenStreamWithFilter(vbID uint16, filter StreamFilter, offset *models.Offset, observer Observer) error
+}
+
+type FailoverLogContextClient interface {
+	GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error)
+}
+
+type ContextStreamClient interface {
+	OpenStreamWithContext(
+		ctx context.Context,
+		vbID uint16,
+		collectionIDs map[uint32]string,
+		offset *models.Offset,
+		observer Observer,
+	) error
+}
+
+type ContextFilteredStreamClient interface {
+	OpenStreamWithFilterContext(
+		ctx context.Context,
+		vbID uint16,
+		filter StreamFilter,
+		offset *models.Offset,
+		observer Observer,
+	) error
+}
+
+type ContextCloseStreamClient interface {
+	CloseStreamWithContext(ctx context.Context, vbID uint16) error
 }
 
 type CollectionRegistryAware interface {
@@ -792,13 +822,18 @@ func (s *client) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
 	return s.dcpAgent.ConfigSnapshot()
 }
 
-func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) {
+func isNonRetryableFailoverLogErr(err error) bool {
+	return errors.Is(err, errNilAgent) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, gocbcore.ErrShutdown) ||
+		errors.Is(err, gocbcore.ErrInvalidArgument)
+}
+
+func (s *client) getFailOverLogsOnce(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
 	if s.dcpAgent == nil {
 		return nil, errNilAgent
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-	defer cancel()
 
 	type failoverOutcome struct {
 		entries []gocbcore.FailoverEntry
@@ -824,9 +859,57 @@ func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) 
 	return outcome.entries, outcome.err
 }
 
-// SelectVbUUIDForSeqNo selects the VbUUID from a Couchbase failover log (newest-first)
-// that owns seqNo, i.e., the newest entry with entry.SeqNo <= seqNo.
+func (s *client) GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
+	if s.dcpAgent == nil {
+		return nil, errNilAgent
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// gocbcore.DCPAgent.GetFailoverLog uses failFastRetryStrategy internally, so
+	// transient socket/topology errors during failover or rebalance fail immediately.
+	// Retry with bounded exponential backoff until ctx expires or is canceled.
+	delay := failoverLogRetryBaseDelay
+	for {
+		entries, err := s.getFailOverLogsOnce(ctx, vbID)
+		if err == nil || isNonRetryableFailoverLogErr(err) || ctx.Err() != nil {
+			return entries, err
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if delay < failoverLogRetryMaxDelay {
+			delay *= 2
+			if delay > failoverLogRetryMaxDelay {
+				delay = failoverLogRetryMaxDelay
+			}
+		}
+	}
+}
+
+func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) {
+	if s.dcpAgent == nil {
+		return nil, errNilAgent
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+	defer cancel()
+
+	return s.GetFailOverLogsWithContext(ctx, vbID)
+}
+
+// SelectVbUUIDForSeqNo selects the VbUUID from a Couchbase failover log (newest-first,
+// index 0 is most recent) that owns seqNo, i.e., the newest entry with entry.SeqNo <= seqNo.
 // Returns 0 if failOverLogs is empty, or the oldest entry's VbUUID if the log is truncated.
+// Note: active DCP stream and checkpoint offsets use failOverLogs[0].VbUUID (the latest
+// entry) per Couchbase Server FailoverTable::needsRollback semantics so partial snapshots
+// crossing a failover boundary do not trigger spurious rollbacks.
 func SelectVbUUIDForSeqNo(failOverLogs []gocbcore.FailoverEntry, seqNo gocbcore.SeqNo) gocbcore.VbUUID {
 	if len(failOverLogs) == 0 {
 		return 0
@@ -839,23 +922,17 @@ func SelectVbUUIDForSeqNo(failOverLogs []gocbcore.FailoverEntry, seqNo gocbcore.
 	return failOverLogs[len(failOverLogs)-1].VbUUID
 }
 
+// selectRollbackVbUUID selects the newest entry in a Couchbase failover log (newest-first,
+// index 0 is most recent) with entry.SeqNo <= rollbackSeqNo, matching Couchbase DCP rollback
+// semantics (pruning entries above rollbackSeqNo and picking index 0).
+// Returns (0, 0) if failOverLogs is empty or truncated past rollbackSeqNo.
 func selectRollbackVbUUID(failOverLogs []gocbcore.FailoverEntry, rollbackSeqNo gocbcore.SeqNo) (gocbcore.VbUUID, gocbcore.SeqNo) {
-	var targetUUID gocbcore.VbUUID
-	found := false
-
-	for i := len(failOverLogs) - 1; i >= 0; i-- {
-		entry := failOverLogs[i]
+	for _, entry := range failOverLogs {
 		if rollbackSeqNo >= entry.SeqNo {
-			targetUUID = entry.VbUUID
-			found = true
+			return entry.VbUUID, rollbackSeqNo
 		}
 	}
-
-	if !found && rollbackSeqNo > 0 {
-		return 0, 0
-	}
-
-	return targetUUID, rollbackSeqNo
+	return 0, 0
 }
 
 type StreamOpenResult struct {
@@ -879,6 +956,7 @@ type failoverAncestorRetirer interface {
 }
 
 func (s *client) openStreamAttempt(
+	parentCtx context.Context,
 	vbID uint16,
 	vbUUID gocbcore.VbUUID,
 	seqNo gocbcore.SeqNo,
@@ -889,8 +967,18 @@ func (s *client) openStreamAttempt(
 	openStreamOptions gocbcore.OpenStreamOptions,
 	rolledBack bool,
 ) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, time.Minute)
 	defer cancel()
+
+	if openStreamOptions.RetryStrategy == nil {
+		// Retry transient topology/socket/tmpfail errors while opening a stream.
+		// CmdDcpStreamReq is non-idempotent in gocbcore, so socket close on an
+		// already-open stream still fires End() cleanly instead of replaying stale seqNos.
+		openStreamOptions.RetryStrategy = gocbcore.NewBestEffortRetryStrategy(nil)
+	}
 
 	opm := NewAsyncOp(ctx)
 	ch := make(chan error, 1)
@@ -918,13 +1006,9 @@ func (s *client) openStreamAttempt(
 						flAware.SetFailoverLog(entries)
 					}
 					if openAware, ok := observer.(StreamOpenAware); ok {
-						resolvedUUID := SelectVbUUIDForSeqNo(entries, seqNo)
-						if resolvedUUID == 0 {
-							resolvedUUID = entries[0].VbUUID
-						}
 						openAware.OnStreamOpen(StreamOpenResult{
 							VbID:        vbID,
-							VbUUID:      resolvedUUID,
+							VbUUID:      entries[0].VbUUID,
 							SeqNo:       seqNo,
 							RolledBack:  rolledBack,
 							FailoverLog: entries,
@@ -978,13 +1062,18 @@ func (s *client) buildOpenStreamOptionsFromFilter(filter StreamFilter) gocbcore.
 	return openStreamOptions
 }
 
-func (s *client) openStreamWithRollback(vbID uint16,
+func (s *client) openStreamWithRollback(
+	ctx context.Context,
+	vbID uint16,
 	failedSeqNo gocbcore.SeqNo,
 	rollbackSeqNo gocbcore.SeqNo,
 	latestSeqNo gocbcore.SeqNo,
 	observer Observer,
 	openStreamOptions gocbcore.OpenStreamOptions,
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	currentRollbackSeqNo := rollbackSeqNo
 
 	for attempt := 0; attempt < maxRollbackAttempts; attempt++ {
@@ -996,7 +1085,9 @@ func (s *client) openStreamWithRollback(vbID uint16,
 			"attempt", attempt+1,
 		)
 
-		failOverLogs, err := s.GetFailOverLogs(vbID)
+		failOverCtx, failOverCancel := context.WithTimeout(ctx, time.Minute)
+		failOverLogs, err := s.GetFailOverLogsWithContext(failOverCtx, vbID)
+		failOverCancel()
 		if err != nil {
 			logger.Log.Error("error while get failOver logs when rollback", "error", err)
 			return err
@@ -1004,7 +1095,7 @@ func (s *client) openStreamWithRollback(vbID uint16,
 
 		targetUUID, effectiveSeqNo := selectRollbackVbUUID(failOverLogs, currentRollbackSeqNo)
 		err = s.openStreamAttempt(
-			vbID, targetUUID, effectiveSeqNo, latestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions, true,
+			ctx, vbID, targetUUID, effectiveSeqNo, latestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions, true,
 		)
 		if err == nil {
 			return nil
@@ -1024,6 +1115,7 @@ func (s *client) openStreamWithRollback(vbID uint16,
 }
 
 func (s *client) openStreamWithOptions(
+	ctx context.Context,
 	vbID uint16,
 	openStreamOptions gocbcore.OpenStreamOptions,
 	offset *models.Offset,
@@ -1035,6 +1127,9 @@ func (s *client) openStreamWithOptions(
 	if observer == nil {
 		return fmt.Errorf("nil observer for vbID %d", vbID)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	var startSeqNo, endSeqNo uint64
 	if offset.SnapshotMarker != nil {
@@ -1043,6 +1138,7 @@ func (s *client) openStreamWithOptions(
 	}
 
 	err := s.openStreamAttempt(
+		ctx,
 		vbID,
 		offset.VbUUID,
 		gocbcore.SeqNo(offset.SeqNo),
@@ -1058,7 +1154,7 @@ func (s *client) openStreamWithOptions(
 		if errors.As(err, &rollbackErr) {
 			s.streamRollbacks.Add(1)
 			logger.Log.Info("need to rollback", "vbID", vbID, "vbUUID", offset.VbUUID)
-			return s.openStreamWithRollback(vbID, gocbcore.SeqNo(offset.SeqNo), rollbackErr.SeqNo,
+			return s.openStreamWithRollback(ctx, vbID, gocbcore.SeqNo(offset.SeqNo), rollbackErr.SeqNo,
 				gocbcore.SeqNo(offset.LatestSeqNo), observer, openStreamOptions)
 		}
 	}
@@ -1071,10 +1167,20 @@ func (s *client) OpenStream(
 	offset *models.Offset,
 	observer Observer,
 ) error {
+	return s.OpenStreamWithContext(context.Background(), vbID, collectionIDs, offset, observer)
+}
+
+func (s *client) OpenStreamWithContext(
+	ctx context.Context,
+	vbID uint16,
+	collectionIDs map[uint32]string,
+	offset *models.Offset,
+	observer Observer,
+) error {
 	if s.dcpAgent == nil {
 		return errNilAgent
 	}
-	return s.openStreamWithOptions(vbID, s.buildOpenStreamOptions(collectionIDs), offset, observer)
+	return s.openStreamWithOptions(ctx, vbID, s.buildOpenStreamOptions(collectionIDs), offset, observer)
 }
 
 func (s *client) OpenStreamWithFilter(
@@ -1083,10 +1189,20 @@ func (s *client) OpenStreamWithFilter(
 	offset *models.Offset,
 	observer Observer,
 ) error {
+	return s.OpenStreamWithFilterContext(context.Background(), vbID, filter, offset, observer)
+}
+
+func (s *client) OpenStreamWithFilterContext(
+	ctx context.Context,
+	vbID uint16,
+	filter StreamFilter,
+	offset *models.Offset,
+	observer Observer,
+) error {
 	if s.dcpAgent == nil {
 		return errNilAgent
 	}
-	return s.openStreamWithOptions(vbID, s.buildOpenStreamOptionsFromFilter(filter), offset, observer)
+	return s.openStreamWithOptions(ctx, vbID, s.buildOpenStreamOptionsFromFilter(filter), offset, observer)
 }
 
 func (s *client) CloseStream(vbID uint16) error {
@@ -1097,7 +1213,21 @@ func (s *client) CloseStream(vbID uint16) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
 	defer cancel()
 
-	opm := NewAsyncOp(ctx)
+	return s.CloseStreamWithContext(ctx, vbID)
+}
+
+func (s *client) CloseStreamWithContext(ctx context.Context, vbID uint16) error {
+	if s.dcpAgent == nil {
+		return errNilAgent
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, time.Second*60)
+	defer cancel()
+
+	opm := NewAsyncOp(callCtx)
 	ch := make(chan error, 1)
 
 	op, err := s.dcpAgent.CloseStream(

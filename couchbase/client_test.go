@@ -1,6 +1,7 @@
 package couchbase
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -234,16 +235,39 @@ func TestClient_HardeningHelpers(t *testing.T) {
 	if queues := extractPipelineQueues(nil, false); queues != nil {
 		t.Fatalf("expected nil queues for nil snapshot")
 	}
+}
 
-	// selectRollbackVbUUID handles normal lookup and truncated failover logs.
-	logs := []gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 50}, {VbUUID: 10, SeqNo: 0}}
-	uuid, seq := selectRollbackVbUUID(logs, 60)
-	if uuid != 20 || seq != 60 {
-		t.Fatalf("selectRollbackVbUUID(60) = (%d, %d), want (20, 60)", uuid, seq)
+func TestSelectRollbackVbUUID(t *testing.T) {
+	// selectRollbackVbUUID handles newest-first multi-entry logs, duplicate head seqNos,
+	// empty logs, and truncated failover logs.
+	multiLogs := []gocbcore.FailoverEntry{
+		{VbUUID: 30, SeqNo: 80},
+		{VbUUID: 20, SeqNo: 50},
+		{VbUUID: 10, SeqNo: 0},
 	}
-	uuid, seq = selectRollbackVbUUID([]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 100}}, 50)
-	if uuid != 0 || seq != 0 {
-		t.Fatalf("truncated failover table should fall back to (0, 0), got (%d, %d)", uuid, seq)
+	for _, tc := range []struct {
+		logs    []gocbcore.FailoverEntry
+		seq     gocbcore.SeqNo
+		wantID  gocbcore.VbUUID
+		wantSeq gocbcore.SeqNo
+	}{
+		{multiLogs, 100, 30, 100},
+		{multiLogs, 80, 30, 80},
+		{multiLogs, 60, 20, 60},
+		{multiLogs, 50, 20, 50},
+		{multiLogs, 49, 10, 49},
+		{multiLogs, 0, 10, 0},
+		{[]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 0}, {VbUUID: 10, SeqNo: 0}}, 0, 20, 0},
+		{[]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 100}}, 50, 0, 0},
+		{[]gocbcore.FailoverEntry{{VbUUID: 20, SeqNo: 100}}, 0, 0, 0},
+		{nil, 50, 0, 0},
+		{nil, 0, 0, 0},
+	} {
+		uuid, seq := selectRollbackVbUUID(tc.logs, tc.seq)
+		if uuid != tc.wantID || seq != tc.wantSeq {
+			t.Fatalf("selectRollbackVbUUID(%v, %d) = (%d, %d), want (%d, %d)",
+				tc.logs, tc.seq, uuid, seq, tc.wantID, tc.wantSeq)
+		}
 	}
 }
 
@@ -311,5 +335,53 @@ func TestClient_ResolveDcpOpenFlags(t *testing.T) {
 	wantBoth := memd.DcpOpenFlagProducer | memd.DcpOpenFlagIncludeDeleteTimes | memd.DcpOpenFlagIncludeXattrs
 	if got := resolveDcpOpenFlags(true, true); got != wantBoth {
 		t.Fatalf("resolveDcpOpenFlags(true, true) = %v, want %v", got, wantBoth)
+	}
+}
+
+func TestClient_ContextStreamAndFailoverLogHelpers(t *testing.T) {
+	c := NewClient(&config.Dcp{
+		Hosts:      []string{"h1:8091"},
+		BucketName: "b",
+	}).(*client)
+
+	if _, err := c.GetFailOverLogsWithContext(context.Background(), 0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("GetFailOverLogsWithContext err = %v, want errNilAgent", err)
+	}
+	if err := c.OpenStreamWithContext(context.Background(), 0, nil, nil, nil); !errors.Is(err, errNilAgent) {
+		t.Fatalf("OpenStreamWithContext err = %v, want errNilAgent", err)
+	}
+	if err := c.OpenStreamWithFilterContext(context.Background(), 0, StreamFilter{}, nil, nil); !errors.Is(err, errNilAgent) {
+		t.Fatalf("OpenStreamWithFilterContext err = %v, want errNilAgent", err)
+	}
+	if err := c.CloseStreamWithContext(context.Background(), 0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("CloseStreamWithContext err = %v, want errNilAgent", err)
+	}
+
+	retryable := []error{
+		gocbcore.ErrTemporaryFailure,
+		gocbcore.ErrBusy,
+		gocbcore.ErrSocketClosed,
+		gocbcore.ErrRequestCanceled,
+		gocbcore.ErrTimeout,
+		gocbcore.ErrUnambiguousTimeout,
+		gocbcore.ErrAmbiguousTimeout,
+	}
+	for _, err := range retryable {
+		if isNonRetryableFailoverLogErr(err) {
+			t.Fatalf("expected %v to be retryable", err)
+		}
+	}
+
+	nonRetryable := []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		gocbcore.ErrShutdown,
+		gocbcore.ErrInvalidArgument,
+		errNilAgent,
+	}
+	for _, err := range nonRetryable {
+		if !isNonRetryableFailoverLogErr(err) {
+			t.Fatalf("expected %v to be non-retryable", err)
+		}
 	}
 }

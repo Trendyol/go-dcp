@@ -14,7 +14,13 @@ import (
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/couchbase/gocbcore/v10"
-	"golang.org/x/sync/errgroup"
+)
+
+const (
+	rollbackMitigationObserveTimeout     = 5 * time.Second
+	rollbackMitigationFailoverLogTimeout = 5 * time.Second
+	rollbackMitigationMaxFailoverLogConc = 64
+	rollbackMitigationMaxObserveConc     = 128
 )
 
 type RollbackMitigation interface {
@@ -133,15 +139,23 @@ func (r *rollbackMitigation) getRevEpochAndID(snapshot *gocbcore.ConfigSnapshot)
 	return revEpochField.Int(), revIDField.Int()
 }
 
+func (r *rollbackMitigation) isObserving() bool {
+	r.lifecycleMu.Lock()
+	active := r.observeStopCh != nil
+	r.lifecycleMu.Unlock()
+	return active
+}
+
 func (r *rollbackMitigation) configWatch() {
 	snapshot, err := r.client.GetAgentConfigSnapshot()
 	if err != nil || snapshot == nil {
 		snapshot, err = r.client.GetDcpAgentConfigSnapshot()
 	}
 
-	if err == nil && snapshot != nil && (r.configSnapshot == nil || r.isConfigSnapshotNewerThan(snapshot)) {
-		r.configSnapshot = snapshot
-		r.reconfigure()
+	if err == nil && snapshot != nil && (r.configSnapshot == nil || !r.isObserving() || r.isConfigSnapshotNewerThan(snapshot)) {
+		if r.reconfigureWithSnapshot(snapshot) {
+			r.configSnapshot = snapshot
+		}
 	}
 }
 
@@ -164,29 +178,62 @@ func (r *rollbackMitigation) isConfigSnapshotNewerThan(newConfigSnapshot *gocbco
 	return isRevisionNewer(oldEpoch, oldRevID, newEpoch, newRevID)
 }
 
-func (r *rollbackMitigation) observeVbID(
+func (r *rollbackMitigation) observeVbIDContext(
+	ctx context.Context,
 	vbID uint16,
 	replica int,
 	vbUUID gocbcore.VbUUID,
 	callback func(*gocbcore.ObserveVbResult, error),
-) { //nolint:unused
+) {
 	agent := r.client.GetAgent()
 	if agent == nil {
 		callback(nil, errNilAgent)
 		return
 	}
 
-	_, err := agent.ObserveVb(gocbcore.ObserveVbOptions{
+	if ctx.Err() != nil {
+		callback(nil, ctx.Err())
+		return
+	}
+
+	deadline := time.Now().Add(rollbackMitigationObserveTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+
+	var (
+		mu         sync.Mutex
+		stopCancel func() bool
+		completed  bool
+	)
+
+	op, err := agent.ObserveVb(gocbcore.ObserveVbOptions{
 		VbID:          vbID,
 		ReplicaIdx:    replica,
 		VbUUID:        vbUUID,
-		Deadline:      time.Now().Add(time.Second * 5),
+		Deadline:      deadline,
 		RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
-	}, callback)
+	}, func(res *gocbcore.ObserveVbResult, cbErr error) {
+		mu.Lock()
+		completed = true
+		stop := stopCancel
+		mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		callback(res, cbErr)
+	})
 	if err != nil {
 		logger.Log.Error("observe vbID failed", "vbID", vbID, "replica", replica, "vbUUID", vbUUID, "error", err)
 		callback(nil, err)
+		return
 	}
+
+	mu.Lock()
+	if !completed && op != nil {
+		stopCancel = context.AfterFunc(ctx, op.Cancel)
+	}
+	mu.Unlock()
 }
 
 func (r *rollbackMitigation) getMinSeqNoAndVbUUID(vbID uint16) (gocbcore.SeqNo, gocbcore.VbUUID) {
@@ -246,11 +293,15 @@ func (r *rollbackMitigation) getMinSeqNo(vbID uint16) gocbcore.SeqNo { //nolint:
 }
 
 func (r *rollbackMitigation) markAbsentInstances() error { //nolint:unused
+	return r.markAbsentInstancesWithSnapshot(r.configSnapshot)
+}
+
+func (r *rollbackMitigation) markAbsentInstancesWithSnapshot(snapshot *gocbcore.ConfigSnapshot) error {
 	var outerError error
 
 	r.persistedSeqNos.Load().Range(func(vbID uint16, replicas []*vbUUIDAndSeqNo) bool {
 		for idx, replica := range replicas {
-			serverIndex, err := r.configSnapshot.VbucketToServer(vbID, uint32(idx))
+			serverIndex, err := snapshot.VbucketToServer(vbID, uint32(idx))
 			if err != nil {
 				if errors.Is(err, gocbcore.ErrInvalidReplica) {
 					logger.Log.Debug("invalid replica", "vbID", vbID, "replica", idx, "error", err)
@@ -271,13 +322,106 @@ func (r *rollbackMitigation) markAbsentInstances() error { //nolint:unused
 	return outerError
 }
 
+func newStopContext(stopCh <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if stopCh == nil {
+		return ctx, cancel
+	}
+	select {
+	case <-stopCh:
+		cancel()
+		return ctx, cancel
+	default:
+	}
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func (r *rollbackMitigation) runObserveSweep(ctx context.Context, groupID int, stopCh <-chan struct{}) {
+	persisted := r.persistedSeqNos.Load()
+	vbUUIDMap := r.vbUUIDMap.Load()
+	if persisted == nil || vbUUIDMap == nil {
+		return
+	}
+
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, rollbackMitigationObserveTimeout)
+	defer sweepCancel()
+
+	wg := &sync.WaitGroup{}
+	sem := make(chan struct{}, rollbackMitigationMaxObserveConc)
+
+	persisted.Range(func(vbID uint16, replicas []*vbUUIDAndSeqNo) bool {
+		vbUUID, loaded := vbUUIDMap.Load(vbID)
+		if !loaded {
+			return true
+		}
+
+		for idx, replica := range replicas {
+			if replica.IsAbsent() {
+				continue
+			}
+
+			if r.closed.Load() || int(r.activeGroupID.Load()) != groupID {
+				logger.Log.Debug(
+					"closed or groupID changed on startObserve",
+					"closed", r.closed.Load(),
+					"activeGroupID", r.activeGroupID.Load(),
+					"groupID", groupID,
+				)
+				return false
+			}
+
+			select {
+			case sem <- struct{}{}:
+			case <-sweepCtx.Done():
+				return false
+			case <-stopCh:
+				return false
+			}
+
+			wg.Add(1)
+			r.observeWithContext(sweepCtx, vbID, idx, groupID, vbUUID, func() {
+				<-sem
+				wg.Done()
+			})
+		}
+
+		return true
+	})
+
+	wg.Wait()
+}
+
 func (r *rollbackMitigation) startObserve(groupID int, stopCh <-chan struct{}, doneCh chan<- struct{}) {
 	defer close(doneCh)
 
-	vBuckets := r.client.GetNumVBuckets()
-	r.vbUUIDMap.Store(wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(vBuckets)))
+	ctx, cancel := newStopContext(stopCh)
+	defer cancel()
 
-	vbUUIDLoaded := r.loadVbUUIDMap(stopCh) == nil
+	// Preserve any previously known vbUUIDs across topology reconfigurations so
+	// ObserveVb can still observe and self-heal vBuckets even if a transient
+	// GetFailOverLogs call fails during failover or rebalance.
+	if r.vbUUIDMap.Load() == nil {
+		vBuckets := r.client.GetNumVBuckets()
+		r.vbUUIDMap.Store(wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(vBuckets)))
+	}
+
+	vbUUIDLoaded := r.loadVbUUIDsWithContext(ctx, false) == nil
+	lastVbUUIDRetry := time.Now()
+	select {
+	case <-stopCh:
+		logger.Log.Debug("observe close trigger received")
+		return
+	default:
+	}
+
+	r.runObserveSweep(ctx, groupID, stopCh)
 
 	interval := r.config.RollbackMitigation.Interval
 	if interval <= 0 {
@@ -290,45 +434,14 @@ func (r *rollbackMitigation) startObserve(groupID int, stopCh <-chan struct{}, d
 	for {
 		select {
 		case <-ticker.C:
-			if !vbUUIDLoaded {
-				if err := r.loadVbUUIDMap(stopCh); err != nil {
-					continue
+			if !vbUUIDLoaded && time.Since(lastVbUUIDRetry) >= rollbackMitigationFailoverLogTimeout {
+				lastVbUUIDRetry = time.Now()
+				if err := r.loadVbUUIDsWithContext(ctx, true); err == nil {
+					vbUUIDLoaded = true
 				}
-				vbUUIDLoaded = true
 			}
 
-			wg := &sync.WaitGroup{}
-			persisted := r.persistedSeqNos.Load()
-			vbUUIDMap := r.vbUUIDMap.Load()
-			if persisted == nil || vbUUIDMap == nil {
-				continue
-			}
-
-			persisted.Range(func(vbID uint16, replicas []*vbUUIDAndSeqNo) bool {
-				for idx, replica := range replicas {
-					if replica.IsAbsent() {
-						continue
-					}
-
-					if r.closed.Load() || int(r.activeGroupID.Load()) != groupID {
-						logger.Log.Debug(
-							"closed or groupID changed on startObserve",
-							"closed", r.closed.Load(),
-							"activeGroupID", r.activeGroupID.Load(),
-							"groupID", groupID,
-						)
-						return false
-					}
-
-					vbUUID, _ := vbUUIDMap.Load(vbID)
-					wg.Add(1)
-					r.observe(vbID, idx, groupID, vbUUID, wg)
-				}
-
-				return true
-			})
-
-			wg.Wait()
+			r.runObserveSweep(ctx, groupID, stopCh)
 		case <-stopCh:
 			logger.Log.Debug("observe close trigger received")
 			return
@@ -337,7 +450,21 @@ func (r *rollbackMitigation) startObserve(groupID int, stopCh <-chan struct{}, d
 }
 
 func (r *rollbackMitigation) loadVbUUID(vbID uint16) error {
-	failOverLogs, err := r.client.GetFailOverLogs(vbID)
+	return r.loadVbUUIDWithContext(context.Background(), vbID)
+}
+
+func (r *rollbackMitigation) loadVbUUIDWithContext(ctx context.Context, vbID uint16) error {
+	var (
+		failOverLogs []gocbcore.FailoverEntry
+		err          error
+	)
+	if ctxClient, ok := r.client.(FailoverLogContextClient); ok {
+		callCtx, cancel := context.WithTimeout(ctx, rollbackMitigationFailoverLogTimeout)
+		failOverLogs, err = ctxClient.GetFailOverLogsWithContext(callCtx, vbID)
+		cancel()
+	} else {
+		failOverLogs, err = r.client.GetFailOverLogs(vbID)
+	}
 	if err != nil {
 		return err
 	}
@@ -345,7 +472,9 @@ func (r *rollbackMitigation) loadVbUUID(vbID uint16) error {
 		return fmt.Errorf("empty failover logs for vbID %d", vbID)
 	}
 
-	r.vbUUIDMap.Load().Store(vbID, failOverLogs[0].VbUUID)
+	if vbUUIDMap := r.vbUUIDMap.Load(); vbUUIDMap != nil {
+		vbUUIDMap.Store(vbID, failOverLogs[0].VbUUID)
+	}
 
 	logger.Log.Trace(
 		"observing vb",
@@ -358,39 +487,84 @@ func (r *rollbackMitigation) loadVbUUID(vbID uint16) error {
 }
 
 func (r *rollbackMitigation) loadVbUUIDMap(stopCh <-chan struct{}) error {
-	eg, ctx := errgroup.WithContext(context.Background())
+	ctx, cancel := newStopContext(stopCh)
+	defer cancel()
+	return r.loadVbUUIDsWithContext(ctx, false)
+}
 
+func (r *rollbackMitigation) loadVbUUIDsWithContext(ctx context.Context, onlyMissing bool) error {
 	persisted := r.persistedSeqNos.Load()
 	if persisted == nil {
 		return nil
 	}
 
+	vbUUIDMap := r.vbUUIDMap.Load()
+	if vbUUIDMap == nil {
+		vBuckets := r.client.GetNumVBuckets()
+		vbUUIDMap = wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(vBuckets))
+		r.vbUUIDMap.Store(vbUUIDMap)
+	}
+
+	// Bound the entire failover-log load pass so a blackholed node cannot delay
+	// healthy vBucket observation across sequential per-vBucket timeout batches.
+	passCtx, passCancel := context.WithTimeout(ctx, rollbackMitigationFailoverLogTimeout)
+	defer passCancel()
+
+	var (
+		wg      sync.WaitGroup
+		errMu   sync.Mutex
+		loadErr error
+		sem     = make(chan struct{}, rollbackMitigationMaxFailoverLogConc)
+	)
+
 	persisted.Range(func(vbID uint16, _ []*vbUUIDAndSeqNo) bool {
-		select {
-		case <-stopCh:
-			return false
-		case <-ctx.Done():
-			return false
-		default:
+		if onlyMissing && vbUUIDMap != nil {
+			if _, ok := vbUUIDMap.Load(vbID); ok {
+				return true
+			}
 		}
 
-		eg.Go(func() error {
-			select {
-			case <-stopCh:
-				return context.Canceled
-			default:
+		select {
+		case sem <- struct{}{}:
+		case <-passCtx.Done():
+			errMu.Lock()
+			if loadErr == nil {
+				loadErr = passCtx.Err()
 			}
-			return r.loadVbUUID(vbID)
-		})
+			errMu.Unlock()
+			return false
+		}
+
+		wg.Add(1)
+		go func(vb uint16) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if passCtx.Err() != nil {
+				errMu.Lock()
+				if loadErr == nil {
+					loadErr = passCtx.Err()
+				}
+				errMu.Unlock()
+				return
+			}
+			if err := r.loadVbUUIDWithContext(passCtx, vb); err != nil {
+				errMu.Lock()
+				if loadErr == nil {
+					loadErr = err
+				}
+				errMu.Unlock()
+			}
+		}(vbID)
 
 		return true
 	})
 
-	err := eg.Wait()
-	if err != nil && !errors.Is(err, context.Canceled) {
-		logger.Log.Error("error while load vbuuid map", "error", err)
+	wg.Wait()
+	if loadErr != nil && !errors.Is(loadErr, context.Canceled) {
+		logger.Log.Error("error while load vbuuid map", "error", loadErr)
 	}
-	return err
+	return loadErr
 }
 
 func (r *rollbackMitigation) stopObserve() {
@@ -409,7 +583,7 @@ func (r *rollbackMitigation) stopObserve() {
 	}
 }
 
-func (r *rollbackMitigation) reconfigure() {
+func (r *rollbackMitigation) reconfigureWithSnapshot(snapshot *gocbcore.ConfigSnapshot) bool {
 	logger.Log.Debug("reconfigure triggerred")
 
 	r.stopObserve()
@@ -417,19 +591,19 @@ func (r *rollbackMitigation) reconfigure() {
 	groupID := int(r.activeGroupID.Add(1))
 	logger.Log.Info("new cluster config received", "groupID", groupID)
 
-	if err := r.reset(); err != nil {
+	if err := r.resetWithSnapshot(snapshot); err != nil {
 		logger.Log.Error("error while reset rollback mitigation", "error", err)
-		return
+		return false
 	}
-	if err := r.markAbsentInstances(); err != nil {
+	if err := r.markAbsentInstancesWithSnapshot(snapshot); err != nil {
 		logger.Log.Error("error while mark absent instances", "error", err)
-		return
+		return false
 	}
 
 	r.lifecycleMu.Lock()
 	if r.closed.Load() {
 		r.lifecycleMu.Unlock()
-		return
+		return false
 	}
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
@@ -438,16 +612,65 @@ func (r *rollbackMitigation) reconfigure() {
 	r.lifecycleMu.Unlock()
 
 	go r.startObserve(groupID, stopCh, doneCh)
+	return true
 }
 
 func (r *rollbackMitigation) observe(vbID uint16, replica int, groupID int, vbUUID gocbcore.VbUUID, wg *sync.WaitGroup) {
-	observeFn := r.observeVbFn
-	if observeFn == nil {
-		observeFn = r.observeVbID
+	r.observeWithContext(context.Background(), vbID, replica, groupID, vbUUID, wg.Done)
+}
+
+func (r *rollbackMitigation) handleObserveResult(
+	vbID uint16,
+	replica int,
+	vbUUID gocbcore.VbUUID,
+	result *gocbcore.ObserveVbResult,
+) {
+	persisted := r.persistedSeqNos.Load()
+	if persisted == nil {
+		return
+	}
+	replicas, ok := persisted.Load(vbID)
+	if !ok {
+		logger.Log.Error("replicas not found", "vbID", vbID)
+		return
 	}
 
-	observeFn(vbID, replica, vbUUID, func(result *gocbcore.ObserveVbResult, err error) {
-		defer wg.Done()
+	if len(replicas) <= replica {
+		logger.Log.Error("replica not found", "replica", replica)
+		return
+	}
+
+	// Atomically update (vbUUID, seqNo) under one lock so getMinSeqNo never observes torn state.
+	// Always re-dispatch a valid (minVbUUID, minSeqNo) even when the cached replica value did
+	// not change, so an observer that reset persistSeqNo on stream reopen heals on the next tick.
+	updated := replicas[replica].updateIfOutdated(result)
+	minSeqNo, minVbUUID := r.getMinSeqNoAndVbUUID(vbID)
+	if updated || minVbUUID != 0 {
+		r.persistSeqNoDispatcher(&models.PersistSeqNo{
+			VbID:   vbID,
+			VbUUID: minVbUUID,
+			SeqNo:  minSeqNo,
+		})
+	}
+
+	// Only update vbUUIDMap from the active vBucket (replica 0) to avoid lagging-replica ping-pong.
+	if replica == 0 && vbUUID != result.VbUUID {
+		if vbUUIDMap := r.vbUUIDMap.Load(); vbUUIDMap != nil {
+			vbUUIDMap.Store(vbID, result.VbUUID)
+		}
+	}
+}
+
+func (r *rollbackMitigation) observeWithContext(
+	ctx context.Context,
+	vbID uint16,
+	replica int,
+	groupID int,
+	vbUUID gocbcore.VbUUID,
+	onDone func(),
+) {
+	cb := func(result *gocbcore.ObserveVbResult, err error) {
+		defer onDone()
 
 		if r.closed.Load() || int(r.activeGroupID.Load()) != groupID {
 			logger.Log.Debug(
@@ -460,8 +683,10 @@ func (r *rollbackMitigation) observe(vbID uint16, replica int, groupID int, vbUU
 		}
 
 		if err != nil {
-			if errors.Is(err, gocbcore.ErrUnambiguousTimeout) {
-				logger.Log.Debug("timeout while observe", "error", err)
+			if errors.Is(err, gocbcore.ErrUnambiguousTimeout) ||
+				errors.Is(err, gocbcore.ErrRequestCanceled) ||
+				errors.Is(err, context.Canceled) {
+				logger.Log.Debug("timeout or canceled while observe", "error", err)
 				return
 			}
 
@@ -473,42 +698,23 @@ func (r *rollbackMitigation) observe(vbID uint16, replica int, groupID int, vbUU
 			return
 		}
 
-		persisted := r.persistedSeqNos.Load()
-		if persisted == nil {
-			return
-		}
-		replicas, ok := persisted.Load(vbID)
-		if !ok {
-			logger.Log.Error("replicas not found", "vbID", vbID)
-			return
-		}
+		r.handleObserveResult(vbID, replica, vbUUID, result)
+	}
 
-		if len(replicas) > replica {
-			// Atomically update (vbUUID, seqNo) under one lock so getMinSeqNo never observes torn state.
-			if replicas[replica].updateIfOutdated(result) {
-				minSeqNo, minVbUUID := r.getMinSeqNoAndVbUUID(vbID)
-				r.persistSeqNoDispatcher(&models.PersistSeqNo{
-					VbID:   vbID,
-					VbUUID: minVbUUID,
-					SeqNo:  minSeqNo,
-				})
-			}
-
-			// Only update vbUUIDMap from the active vBucket (replica 0) to avoid lagging-replica ping-pong.
-			if replica == 0 && vbUUID != result.VbUUID {
-				if vbUUIDMap := r.vbUUIDMap.Load(); vbUUIDMap != nil {
-					vbUUIDMap.Store(vbID, result.VbUUID)
-				}
-			}
-		} else {
-			logger.Log.Error("replica not found", "replica", replica)
-		}
-	})
+	if r.observeVbFn != nil {
+		r.observeVbFn(vbID, replica, vbUUID, cb)
+		return
+	}
+	r.observeVbIDContext(ctx, vbID, replica, vbUUID, cb)
 }
 
-func (r *rollbackMitigation) reset() error {
+func (r *rollbackMitigation) reset() error { //nolint:unused
+	return r.resetWithSnapshot(r.configSnapshot)
+}
+
+func (r *rollbackMitigation) resetWithSnapshot(snapshot *gocbcore.ConfigSnapshot) error {
 	vBuckets := r.client.GetNumVBuckets()
-	replicas, err := r.configSnapshot.NumReplicas()
+	replicas, err := snapshot.NumReplicas()
 	if err != nil {
 		return err
 	}
@@ -581,7 +787,9 @@ func (r *rollbackMitigation) Start() {
 		panic(err)
 	}
 
-	r.reconfigure()
+	if !r.reconfigureWithSnapshot(r.configSnapshot) {
+		r.configSnapshot = nil
+	}
 
 	r.lifecycleMu.Lock()
 	if r.closed.Load() {

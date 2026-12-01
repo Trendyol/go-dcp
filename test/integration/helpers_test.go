@@ -39,10 +39,11 @@ type clusterEnv struct {
 }
 
 type cbNodeInfo struct {
-	OTPNode  string   `json:"otpNode"`
-	Hostname string   `json:"hostname"`
-	Status   string   `json:"status"`
-	Services []string `json:"services"`
+	OTPNode           string   `json:"otpNode"`
+	Hostname          string   `json:"hostname"`
+	Status            string   `json:"status"`
+	ClusterMembership string   `json:"clusterMembership"`
+	Services          []string `json:"services"`
 }
 
 type cbPoolsDefault struct {
@@ -168,12 +169,31 @@ func (e *clusterEnv) mustREST(t *testing.T, method, path string, form url.Values
 	return b
 }
 
-func (e *clusterEnv) getPoolsDefault(t *testing.T) cbPoolsDefault {
-	t.Helper()
-	b := e.mustREST(t, http.MethodGet, "/pools/default", nil)
+func (e *clusterEnv) tryGetPoolsDefault() (cbPoolsDefault, error) {
+	resp, err := e.doREST(http.MethodGet, "/pools/default", "", "")
+	if err != nil {
+		return cbPoolsDefault{}, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return cbPoolsDefault{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return cbPoolsDefault{}, fmt.Errorf("GET /pools/default status=%d body=%s", resp.StatusCode, string(b))
+	}
 	var pd cbPoolsDefault
 	if err := json.Unmarshal(b, &pd); err != nil {
-		t.Fatalf("unmarshal /pools/default: %v", err)
+		return cbPoolsDefault{}, fmt.Errorf("unmarshal /pools/default: %w", err)
+	}
+	return pd, nil
+}
+
+func (e *clusterEnv) getPoolsDefault(t *testing.T) cbPoolsDefault {
+	t.Helper()
+	pd, err := e.tryGetPoolsDefault()
+	if err != nil {
+		t.Fatalf("get /pools/default: %v", err)
 	}
 	return pd
 }
@@ -426,19 +446,64 @@ func (e *clusterEnv) deleteCollection(t *testing.T, bucket, scope, collection st
 func (e *clusterEnv) waitRebalanceIdle(t *testing.T, timeout time.Duration) {
 	t.Helper()
 	waitForCondition(t, timeout, "cluster rebalance idle", func() bool {
-		pd := e.getPoolsDefault(t)
+		pd, err := e.tryGetPoolsDefault()
+		if err != nil {
+			return false
+		}
 		return pd.RebalanceStatus == "none"
 	})
 }
 
+func (e *clusterEnv) waitNodeFailedOver(t *testing.T, targetOTPNode string, timeout time.Duration) {
+	t.Helper()
+	waitForCondition(t, timeout, fmt.Sprintf("node %s failed over and rebalance idle", targetOTPNode), func() bool {
+		pd, err := e.tryGetPoolsDefault()
+		if err != nil || pd.RebalanceStatus != "none" {
+			return false
+		}
+		for _, n := range pd.Nodes {
+			if n.OTPNode == targetOTPNode {
+				return n.ClusterMembership == "inactiveFailed"
+			}
+		}
+		return false
+	})
+}
+
+func (e *clusterEnv) waitClusterActiveAndHealthy(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	// Require two consecutive healthy polls spaced out slightly so asynchronous
+	// rebalance/failover transitions cannot slip past a single stale poll.
+	stableChecks := 0
+	waitForCondition(t, timeout, "all cluster nodes active and healthy", func() bool {
+		pd, err := e.tryGetPoolsDefault()
+		if err != nil || pd.RebalanceStatus != "none" || len(pd.Nodes) == 0 {
+			stableChecks = 0
+			return false
+		}
+		for _, n := range pd.Nodes {
+			if n.Status != "healthy" || n.ClusterMembership != "active" {
+				stableChecks = 0
+				return false
+			}
+		}
+		stableChecks++
+		return stableChecks >= 2
+	})
+}
+
 func (e *clusterEnv) baseConfig(bucket, groupName string) *config.Dcp {
+	logLevel := strings.TrimSpace(os.Getenv("CB_LOG_LEVEL"))
+	if logLevel == "" {
+		logLevel = "error"
+	}
 	cfg := &config.Dcp{
 		Hosts:              append([]string(nil), e.hosts...),
 		Username:           e.username,
 		Password:           e.password,
 		BucketName:         bucket,
 		ConnectionTimeout:  30 * time.Second,
-		Logging:            config.Logging{Level: "error"},
+		Logging:            config.Logging{Level: logLevel},
 		API:                config.API{Disabled: true},
 		HealthCheck:        config.HealthCheck{Disabled: true},
 		RollbackMitigation: config.RollbackMitigation{Disabled: true},
@@ -501,7 +566,7 @@ func writeDocsWithOptions(
 			defer func() { <-sem }()
 
 			var err error
-			for attempt := range 3 {
+			for attempt := range 10 {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				err = couchbase.CreateDocument(
 					ctx,
@@ -517,8 +582,8 @@ func writeDocsWithOptions(
 				if err == nil {
 					return
 				}
-				if attempt < 2 {
-					time.Sleep(time.Second)
+				if attempt < 9 {
+					time.Sleep(500 * time.Millisecond)
 				}
 			}
 			errCh <- fmt.Errorf("set %s: %w", k, err)
@@ -664,12 +729,20 @@ func (tr *eventTracker) snapshotMutationKeys() map[string]string {
 
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
+	waitForConditionWithDiag(t, timeout, desc, cond, nil)
+}
+
+func waitForConditionWithDiag(t *testing.T, timeout time.Duration, desc string, cond func() bool, diag func() string) {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
 		}
 		time.Sleep(150 * time.Millisecond)
+	}
+	if diag != nil {
+		t.Fatalf("timed out after %s waiting for: %s (%s)", timeout, desc, diag())
 	}
 	t.Fatalf("timed out after %s waiting for: %s", timeout, desc)
 }

@@ -241,12 +241,13 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 
 ### Examples
 
-- [example with couchbase membership](example/main.go)
-- [couchbase membership config](example/config.yml) - thanks to [@onursak](https://github.com/onursak)
-- [kubernetesStatefulSet membership config](example/config_k8s_stateful_set.yml)
-- [kubernetesHa membership config](example/config_k8s_leader_election.yml)
-- [static membership config](example/config_static.yml)
-- [dynamic membership config](example/config_dynamic.yml)
+- [simple single-instance example](examples/simple/main.go)
+- [multiple go-dcp instances sharing `/metrics` example](examples/multi/main.go)
+- [couchbase membership config](examples/simple/config.yml) - thanks to [@onursak](https://github.com/onursak)
+- [kubernetesStatefulSet membership config](examples/simple/config_k8s_stateful_set.yml)
+- [kubernetesHa membership config](examples/simple/config_k8s_leader_election.yml)
+- [static membership config](examples/simple/config_static.yml)
+- [dynamic membership config](examples/simple/config_dynamic.yml)
 
 ### Testing
 
@@ -268,7 +269,7 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 
 ## Grafana Metric Dashboard
 
-[Grafana & Prometheus Example](example/grafana)
+[Grafana & Prometheus Example](examples/grafana)
 
 ## Distributed Tracing
 

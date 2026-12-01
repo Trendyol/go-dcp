@@ -108,8 +108,7 @@ linters:
     paths:
       - third_party$
       - builtin$
-      - ^example(/|$)
-      - examples$
+      - ^examples(/|$)
 
 formatters:
   enable:
@@ -120,5 +119,4 @@ formatters:
     paths:
       - third_party$
       - builtin$
-      - ^example(/|$)
-      - examples$
+      - ^examples(/|$)

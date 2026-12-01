@@ -1,10 +1,10 @@
-module example
+module simple
 
 go 1.24.0
 
 toolchain go1.24.5
 
-replace github.com/Trendyol/go-dcp => ../.
+replace github.com/Trendyol/go-dcp => ../..
 
 require github.com/Trendyol/go-dcp v0.0.0
 

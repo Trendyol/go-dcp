@@ -29,8 +29,9 @@ race:
 
 tidy:
 	go mod tidy
-	cd example && go mod tidy && cd ..
-	cd example/grafana && go mod tidy && cd ../..
+	cd examples/simple && go mod tidy && cd ../..
+	cd examples/multi && go mod tidy && cd ../..
+	cd examples/grafana && go mod tidy && cd ../..
 	cd test/integration && go mod tidy && cd ../..
 	cd test/compatibility/go-dcp-redis && go mod tidy && cd ../../..
 

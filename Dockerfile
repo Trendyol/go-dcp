@@ -4,7 +4,7 @@ WORKDIR /project
 
 COPY . .
 
-WORKDIR /project/example
+WORKDIR /project/examples/simple
 
 RUN go mod download
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dcp main.go
@@ -15,7 +15,7 @@ WORKDIR /app
 
 RUN apk --no-cache add ca-certificates
 
-COPY --from=builder --chmod=0555 /project/example/dcp ./dcp
+COPY --from=builder --chmod=0555 /project/examples/simple/dcp ./dcp
 
 USER 65532:65532
 

@@ -41,7 +41,7 @@ See the full configuration table and defaults in the [README](../README.md#confi
 Here is a minimal `config.yml`:
 
 ```yaml
-# example/config.yml
+# examples/simple/config.yml
 hosts:
   - localhost:8091
 maxIdemponentCallAttempts: 1

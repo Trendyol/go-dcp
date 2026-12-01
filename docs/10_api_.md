@@ -70,7 +70,7 @@ The `metric/collector.go` collector exposes per-vBucket and instance-level metri
 *   **Checkpointing:** `cbgo_offset_write_current`, `cbgo_offset_write_latency_ms_current`, `cbgo_checkpoint_save_total` (`status` label), `cbgo_checkpoint_corrupted_reset_total`
 *   **Collections & scopes:** `cbgo_collection_event_total` (`type` label), `cbgo_collection_manifest_uid_current`, `cbgo_active_collection_count_current`
 
-See the complete metric reference in the [README](../README.md#exposed-metrics) and a ready-to-run Prometheus + Grafana stack in [`example/grafana`](../example/grafana).
+See the complete metric reference in the [README](../README.md#exposed-metrics), a multi-instance shared `/metrics` example in [`examples/multi`](../examples/multi), and a ready-to-run Prometheus + Grafana stack in [`examples/grafana`](../examples/grafana).
 
 ## How the API Works Internally
 

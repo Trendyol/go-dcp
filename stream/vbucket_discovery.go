@@ -29,12 +29,13 @@ type vBucketDiscovery struct {
 }
 
 type VBucketDiscoveryMetric struct {
-	Type              string
-	TotalMembers      int
-	MemberNumber      int
-	VBucketCount      int
-	VBucketRangeStart uint16
-	VBucketRangeEnd   uint16
+	Type                 string
+	TotalMembers         int
+	MemberNumber         int
+	VBucketCount         int
+	AssignedVBucketCount int
+	VBucketRangeStart    uint16
+	VBucketRangeEnd      uint16
 }
 
 func (s *vBucketDiscovery) Get() []uint16 {
@@ -88,6 +89,7 @@ func (s *vBucketDiscovery) Get() []uint16 {
 	}
 	s.vBucketDiscoveryMetric.TotalMembers = receivedInfo.TotalMembers
 	s.vBucketDiscoveryMetric.MemberNumber = receivedInfo.MemberNumber
+	s.vBucketDiscoveryMetric.AssignedVBucketCount = len(readyToStreamVBuckets)
 	s.vBucketDiscoveryMetric.VBucketRangeStart = start
 	s.vBucketDiscoveryMetric.VBucketRangeEnd = end
 	s.mu.Unlock()
@@ -122,6 +124,13 @@ func (s *vBucketDiscovery) GetMetric() *VBucketDiscoveryMetric {
 	return &m
 }
 
+func (s *vBucketDiscovery) GetMembershipMetric() *couchbase.MembershipMetric {
+	if provider, ok := s.membership.(couchbase.MembershipMetricProvider); ok {
+		return provider.GetMetric()
+	}
+	return nil
+}
+
 func NewVBucketDiscovery(client couchbase.Client,
 	config *config.Dcp,
 	vBucketNumber int,
@@ -140,8 +149,6 @@ func NewVBucketDiscovery(client couchbase.Client,
 		ms = kubernetes.NewHaMembership(config, bus)
 	case membership.DynamicMembershipType:
 		ms = membership.NewDynamicMembership(bus)
-	case membership.LilCouchbaseMembershipType:
-		ms = couchbase.NewLilCBMembership(config, client, bus)
 	default:
 		err := errors.New("unknown membership")
 		logger.Log.Error("error while try to use membership", "type", config.Dcp.Group.Membership.Type, "error", err)

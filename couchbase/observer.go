@@ -40,6 +40,10 @@ type Observer interface {
 
 const DefaultCollectionName = "_default"
 
+type ObserverMetricBaseSetter interface {
+	SetMetricBase(mutations, deletions, expirations uint64)
+}
+
 type ObserverMetric struct {
 	TotalMutations   float64
 	TotalDeletions   float64
@@ -714,6 +718,18 @@ func (so *observer) SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced) {
 			},
 		},
 	})
+}
+
+func (so *observer) SetMetricBase(mutations, deletions, expirations uint64) {
+	if mutations > 0 {
+		so.totalMutations.Add(mutations)
+	}
+	if deletions > 0 {
+		so.totalDeletions.Add(deletions)
+	}
+	if expirations > 0 {
+		so.totalExpirations.Add(expirations)
+	}
 }
 
 func (so *observer) GetMetrics() *ObserverMetric {

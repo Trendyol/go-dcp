@@ -25,29 +25,42 @@ type metricCollector struct {
 
 	agentQueueCurrent *prometheus.Desc
 	agentQueueMax     *prometheus.Desc
+	streamRollback    *prometheus.Desc
 
 	currentSeqNo *prometheus.Desc
 	startSeqNo   *prometheus.Desc
 	endSeqNo     *prometheus.Desc
 	persistSeqNo *prometheus.Desc
 
-	processLatency *prometheus.Desc
-	dcpLatency     *prometheus.Desc
-	rebalance      *prometheus.Desc
+	processLatency    *prometheus.Desc
+	dcpLatency        *prometheus.Desc
+	rebalance         *prometheus.Desc
+	rebalancing       *prometheus.Desc
+	rebalanceDuration *prometheus.Desc
+	unackedEvent      *prometheus.Desc
+	streamEnd         *prometheus.Desc
+	osoSnapshot       *prometheus.Desc
 
 	lag      *prometheus.Desc
 	totalLag *prometheus.Desc
 
-	activeStream      *prometheus.Desc
-	totalMembers      *prometheus.Desc
-	memberNumber      *prometheus.Desc
-	membershipType    *prometheus.Desc
-	vBucketCount      *prometheus.Desc
-	vBucketRangeStart *prometheus.Desc
-	vBucketRangeEnd   *prometheus.Desc
+	activeStream         *prometheus.Desc
+	totalMembers         *prometheus.Desc
+	memberNumber         *prometheus.Desc
+	membershipType       *prometheus.Desc
+	vBucketCount         *prometheus.Desc
+	assignedVBucketCount *prometheus.Desc
+	vBucketRangeStart    *prometheus.Desc
+	vBucketRangeEnd      *prometheus.Desc
 
-	offsetWrite        *prometheus.Desc
-	offsetWriteLatency *prometheus.Desc
+	membershipDeadPruned     *prometheus.Desc
+	membershipSelfReregister *prometheus.Desc
+	membershipError          *prometheus.Desc
+
+	offsetWrite              *prometheus.Desc
+	offsetWriteLatency       *prometheus.Desc
+	checkpointSave           *prometheus.Desc
+	checkpointCorruptedReset *prometheus.Desc
 
 	collectionEvent       *prometheus.Desc
 	collectionManifestUID *prometheus.Desc
@@ -58,33 +71,54 @@ type collectionMetricProvider interface {
 	GetCollectionMetric() *couchbase.CollectionRegistryMetric
 }
 
+type membershipMetricProvider interface {
+	GetMembershipMetric() *couchbase.MembershipMetric
+}
+
 func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- s.mutation
-	ch <- s.deletion
-	ch <- s.expiration
-	ch <- s.agentQueueCurrent
-	ch <- s.agentQueueMax
-	ch <- s.currentSeqNo
-	ch <- s.startSeqNo
-	ch <- s.endSeqNo
-	ch <- s.persistSeqNo
-	ch <- s.processLatency
-	ch <- s.dcpLatency
-	ch <- s.rebalance
-	ch <- s.lag
-	ch <- s.totalLag
-	ch <- s.activeStream
-	ch <- s.totalMembers
-	ch <- s.memberNumber
-	ch <- s.membershipType
-	ch <- s.vBucketCount
-	ch <- s.vBucketRangeStart
-	ch <- s.vBucketRangeEnd
-	ch <- s.offsetWrite
-	ch <- s.offsetWriteLatency
-	ch <- s.collectionEvent
-	ch <- s.collectionManifestUID
-	ch <- s.activeCollectionCount
+	descs := []*prometheus.Desc{
+		s.mutation,
+		s.deletion,
+		s.expiration,
+		s.agentQueueCurrent,
+		s.agentQueueMax,
+		s.streamRollback,
+		s.currentSeqNo,
+		s.startSeqNo,
+		s.endSeqNo,
+		s.persistSeqNo,
+		s.processLatency,
+		s.dcpLatency,
+		s.rebalance,
+		s.rebalancing,
+		s.rebalanceDuration,
+		s.unackedEvent,
+		s.streamEnd,
+		s.osoSnapshot,
+		s.lag,
+		s.totalLag,
+		s.activeStream,
+		s.totalMembers,
+		s.memberNumber,
+		s.membershipType,
+		s.vBucketCount,
+		s.assignedVBucketCount,
+		s.vBucketRangeStart,
+		s.vBucketRangeEnd,
+		s.membershipDeadPruned,
+		s.membershipSelfReregister,
+		s.membershipError,
+		s.offsetWrite,
+		s.offsetWriteLatency,
+		s.checkpointSave,
+		s.checkpointCorruptedReset,
+		s.collectionEvent,
+		s.collectionManifestUID,
+		s.activeCollectionCount,
+	}
+	for _, d := range descs {
+		ch <- d
+	}
 }
 
 func emitConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, valueType prometheus.ValueType, val float64, labels ...string) {
@@ -96,13 +130,13 @@ func emitConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, valueTy
 	ch <- m
 }
 
-func (s *metricCollector) collectObservers(ch chan<- prometheus.Metric) bool {
+func (s *metricCollector) collectObservers(ch chan<- prometheus.Metric) {
 	if s.stream == nil {
-		return false
+		return
 	}
 	observers := s.stream.GetObservers()
 	if observers == nil {
-		return false
+		return
 	}
 
 	observers.Range(func(vbID uint16, observer couchbase.Observer) bool {
@@ -120,7 +154,25 @@ func (s *metricCollector) collectObservers(ch chan<- prometheus.Metric) bool {
 
 		return true
 	})
-	return true
+}
+
+func (s *metricCollector) collectClient(ch chan<- prometheus.Metric) {
+	if s.client == nil {
+		return
+	}
+	for _, queue := range s.client.GetAgentQueues() {
+		if queue == nil {
+			continue
+		}
+		isDcpLabel := strconv.FormatBool(queue.IsDcp)
+		emitConstMetric(ch, s.agentQueueCurrent, prometheus.GaugeValue, float64(queue.Current), queue.Address, isDcpLabel)
+		emitConstMetric(ch, s.agentQueueMax, prometheus.GaugeValue, float64(queue.Max), queue.Address, isDcpLabel)
+	}
+	if provider, ok := s.client.(couchbase.ClientMetricProvider); ok {
+		if clientMetric := provider.GetMetric(); clientMetric != nil {
+			emitConstMetric(ch, s.streamRollback, prometheus.CounterValue, float64(clientMetric.StreamRollbacks))
+		}
+	}
 }
 
 func (s *metricCollector) fetchSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
@@ -137,14 +189,23 @@ func (s *metricCollector) fetchSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uin
 }
 
 func (s *metricCollector) collectOffsets(ch chan<- prometheus.Metric) {
-	seqNoMap, err := s.fetchSeqNos()
-	if err != nil {
-		logger.Log.Warn("failed to fetch vbucket seqNos for lag metrics", "error", err)
+	if s.stream == nil {
+		return
+	}
+	offsets, _, _ := s.stream.GetOffsets()
+	if offsets == nil || offsets.Count() == 0 {
+		return
 	}
 
-	offsets, _, _ := s.stream.GetOffsets()
-	if offsets == nil {
-		return
+	var (
+		seqNoMap *wrapper.ConcurrentSwissMap[uint16, uint64]
+		err      error
+	)
+	if s.client != nil {
+		seqNoMap, err = s.fetchSeqNos()
+		if err != nil {
+			logger.Log.Warn("failed to fetch vbucket seqNos for lag metrics", "error", err)
+		}
 	}
 
 	var totalLag float64
@@ -183,61 +244,91 @@ func (s *metricCollector) collectOffsets(ch chan<- prometheus.Metric) {
 	}
 }
 
+func (s *metricCollector) collectStream(ch chan<- prometheus.Metric) {
+	if s.stream == nil {
+		return
+	}
+	streamMetric, activeStream := s.stream.GetMetric()
+	emitConstMetric(ch, s.activeStream, prometheus.GaugeValue, float64(activeStream))
+	if streamMetric == nil {
+		return
+	}
+
+	emitConstMetric(ch, s.processLatency, prometheus.GaugeValue, float64(streamMetric.ProcessLatency))
+	emitConstMetric(ch, s.dcpLatency, prometheus.GaugeValue, float64(streamMetric.DcpLatency))
+	emitConstMetric(ch, s.rebalance, prometheus.CounterValue, float64(streamMetric.Rebalance))
+
+	var rebalancing float64
+	if streamMetric.Rebalancing {
+		rebalancing = 1
+	}
+	emitConstMetric(ch, s.rebalancing, prometheus.GaugeValue, rebalancing)
+	emitConstMetric(ch, s.rebalanceDuration, prometheus.GaugeValue, float64(streamMetric.RebalanceDurationMs))
+	emitConstMetric(ch, s.unackedEvent, prometheus.GaugeValue, float64(streamMetric.UnackedEvents))
+	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndOk), "ok")
+	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndClosed), "closed")
+	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndFilterEmpty), "filter_empty")
+	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndError), "error")
+	emitConstMetric(ch, s.osoSnapshot, prometheus.CounterValue, float64(streamMetric.OSOSnapshots))
+}
+
+func (s *metricCollector) collectDiscovery(ch chan<- prometheus.Metric) {
+	if s.vBucketDiscovery == nil {
+		return
+	}
+	if vbdMetric := s.vBucketDiscovery.GetMetric(); vbdMetric != nil {
+		emitConstMetric(ch, s.totalMembers, prometheus.GaugeValue, float64(vbdMetric.TotalMembers))
+		emitConstMetric(ch, s.memberNumber, prometheus.GaugeValue, float64(vbdMetric.MemberNumber))
+		emitConstMetric(ch, s.membershipType, prometheus.GaugeValue, 1, vbdMetric.Type)
+		emitConstMetric(ch, s.vBucketCount, prometheus.GaugeValue, float64(vbdMetric.VBucketCount))
+		emitConstMetric(ch, s.assignedVBucketCount, prometheus.GaugeValue, float64(vbdMetric.AssignedVBucketCount))
+		emitConstMetric(ch, s.vBucketRangeStart, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeStart))
+		emitConstMetric(ch, s.vBucketRangeEnd, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeEnd))
+	}
+	if provider, ok := s.vBucketDiscovery.(membershipMetricProvider); ok {
+		if m := provider.GetMembershipMetric(); m != nil {
+			emitConstMetric(ch, s.membershipDeadPruned, prometheus.CounterValue, float64(m.DeadPruned))
+			emitConstMetric(ch, s.membershipSelfReregister, prometheus.CounterValue, float64(m.SelfReregister))
+			emitConstMetric(ch, s.membershipError, prometheus.CounterValue, float64(m.ErrorHeartbeat), "heartbeat")
+			emitConstMetric(ch, s.membershipError, prometheus.CounterValue, float64(m.ErrorMonitor), "monitor")
+			emitConstMetric(ch, s.membershipError, prometheus.CounterValue, float64(m.ErrorPrune), "prune")
+			emitConstMetric(ch, s.membershipError, prometheus.CounterValue, float64(m.ErrorRegister), "register")
+		}
+	}
+}
+
+func (s *metricCollector) collectCheckpointAndCollections(ch chan<- prometheus.Metric) {
+	if s.stream == nil {
+		return
+	}
+	if checkpointMetric := s.stream.GetCheckpointMetric(); checkpointMetric != nil {
+		emitConstMetric(ch, s.offsetWrite, prometheus.GaugeValue, float64(checkpointMetric.OffsetWrite))
+		emitConstMetric(ch, s.offsetWriteLatency, prometheus.GaugeValue, float64(checkpointMetric.OffsetWriteLatency))
+		emitConstMetric(ch, s.checkpointSave, prometheus.CounterValue, float64(checkpointMetric.SaveSuccess), "success")
+		emitConstMetric(ch, s.checkpointSave, prometheus.CounterValue, float64(checkpointMetric.SaveError), "error")
+		emitConstMetric(ch, s.checkpointCorruptedReset, prometheus.CounterValue, float64(checkpointMetric.CorruptedReset))
+	}
+	if provider, ok := s.stream.(collectionMetricProvider); ok {
+		if colMetric := provider.GetCollectionMetric(); colMetric != nil {
+			emitConstMetric(ch, s.collectionManifestUID, prometheus.GaugeValue, float64(colMetric.ManifestUID))
+			emitConstMetric(ch, s.activeCollectionCount, prometheus.GaugeValue, float64(colMetric.ActiveCollections))
+			emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionCreated), "collection_created")
+			emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionDeleted), "collection_deleted")
+			emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionFlushed), "collection_flushed")
+			emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionModified), "collection_modified")
+			emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.ScopeCreated), "scope_created")
+			emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.ScopeDeleted), "scope_deleted")
+		}
+	}
+}
+
 func (s *metricCollector) Collect(ch chan<- prometheus.Metric) {
-	hasObservers := s.collectObservers(ch)
-
-	if hasObservers {
-		for _, queue := range s.client.GetAgentQueues() {
-			if queue == nil {
-				continue
-			}
-			isDcpLabel := strconv.FormatBool(queue.IsDcp)
-			emitConstMetric(ch, s.agentQueueCurrent, prometheus.GaugeValue, float64(queue.Current), queue.Address, isDcpLabel)
-			emitConstMetric(ch, s.agentQueueMax, prometheus.GaugeValue, float64(queue.Max), queue.Address, isDcpLabel)
-		}
-
-		s.collectOffsets(ch)
-	}
-
-	if s.stream != nil {
-		streamMetric, activeStream := s.stream.GetMetric()
-		emitConstMetric(ch, s.activeStream, prometheus.GaugeValue, float64(activeStream))
-		if streamMetric != nil {
-			emitConstMetric(ch, s.processLatency, prometheus.GaugeValue, float64(streamMetric.ProcessLatency))
-			emitConstMetric(ch, s.dcpLatency, prometheus.GaugeValue, float64(streamMetric.DcpLatency))
-			emitConstMetric(ch, s.rebalance, prometheus.CounterValue, float64(streamMetric.Rebalance))
-		}
-	}
-
-	if s.vBucketDiscovery != nil {
-		if vbdMetric := s.vBucketDiscovery.GetMetric(); vbdMetric != nil {
-			emitConstMetric(ch, s.totalMembers, prometheus.GaugeValue, float64(vbdMetric.TotalMembers))
-			emitConstMetric(ch, s.memberNumber, prometheus.GaugeValue, float64(vbdMetric.MemberNumber))
-			emitConstMetric(ch, s.membershipType, prometheus.GaugeValue, 0, vbdMetric.Type)
-			emitConstMetric(ch, s.vBucketCount, prometheus.GaugeValue, float64(vbdMetric.VBucketCount))
-			emitConstMetric(ch, s.vBucketRangeStart, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeStart))
-			emitConstMetric(ch, s.vBucketRangeEnd, prometheus.GaugeValue, float64(vbdMetric.VBucketRangeEnd))
-		}
-	}
-
-	if s.stream != nil {
-		if checkpointMetric := s.stream.GetCheckpointMetric(); checkpointMetric != nil {
-			emitConstMetric(ch, s.offsetWrite, prometheus.GaugeValue, float64(checkpointMetric.OffsetWrite))
-			emitConstMetric(ch, s.offsetWriteLatency, prometheus.GaugeValue, float64(checkpointMetric.OffsetWriteLatency))
-		}
-		if provider, ok := s.stream.(collectionMetricProvider); ok {
-			if colMetric := provider.GetCollectionMetric(); colMetric != nil {
-				emitConstMetric(ch, s.collectionManifestUID, prometheus.GaugeValue, float64(colMetric.ManifestUID))
-				emitConstMetric(ch, s.activeCollectionCount, prometheus.GaugeValue, float64(colMetric.ActiveCollections))
-				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionCreated), "collection_created")
-				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionDeleted), "collection_deleted")
-				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionFlushed), "collection_flushed")
-				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.CollectionModified), "collection_modified")
-				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.ScopeCreated), "scope_created")
-				emitConstMetric(ch, s.collectionEvent, prometheus.CounterValue, float64(colMetric.ScopeDeleted), "scope_deleted")
-			}
-		}
-	}
+	s.collectObservers(ch)
+	s.collectClient(ch)
+	s.collectOffsets(ch)
+	s.collectStream(ch)
+	s.collectDiscovery(ch)
+	s.collectCheckpointAndCollections(ch)
 }
 
 //nolint:funlen
@@ -275,6 +366,12 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 			prometheus.BuildFQName(helpers.Name, "agent_queue", "max"),
 			"Client queue max",
 			[]string{"address", "is_dcp"},
+			nil,
+		),
+		streamRollback: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "stream_rollback", "total"),
+			"Total DCP stream rollbacks encountered while opening streams",
+			[]string{},
 			nil,
 		),
 		currentSeqNo: prometheus.NewDesc(
@@ -331,6 +428,36 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 			[]string{},
 			nil,
 		),
+		rebalancing: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "rebalancing", "current"),
+			"Whether a rebalance is currently in progress (1=yes, 0=no)",
+			[]string{},
+			nil,
+		),
+		rebalanceDuration: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "rebalance_duration_ms", "current"),
+			"Duration of the last completed rebalance in ms",
+			[]string{},
+			nil,
+		),
+		unackedEvent: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "unacked_event", "current"),
+			"Current number of delivered events awaiting consumer Ack",
+			[]string{},
+			nil,
+		),
+		streamEnd: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "stream_end", "total"),
+			"Total organic DCP stream end events by reason",
+			[]string{"reason"},
+			nil,
+		),
+		osoSnapshot: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "oso_snapshot", "total"),
+			"Total completed OSO backfill snapshots",
+			[]string{},
+			nil,
+		),
 		activeStream: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "active_stream", "current"),
 			"Active stream",
@@ -357,7 +484,13 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 		),
 		vBucketCount: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "vbucket_count", "current"),
-			"VBucket count",
+			"Total bucket vBucket count",
+			[]string{},
+			nil,
+		),
+		assignedVBucketCount: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "assigned_vbucket_count", "current"),
+			"Number of vBuckets assigned to this member",
 			[]string{},
 			nil,
 		),
@@ -373,6 +506,24 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 			[]string{},
 			nil,
 		),
+		membershipDeadPruned: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "membership_dead_pruned", "total"),
+			"Total dead member entries pruned from Couchbase membership",
+			[]string{},
+			nil,
+		),
+		membershipSelfReregister: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "membership_self_reregister", "total"),
+			"Total times this member re-registered itself in Couchbase membership",
+			[]string{},
+			nil,
+		),
+		membershipError: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "membership_error", "total"),
+			"Total Couchbase membership operation errors by operation",
+			[]string{"op"},
+			nil,
+		),
 		offsetWrite: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "offset_write", "current"),
 			"Latest checkpoint offset write count",
@@ -382,6 +533,18 @@ func NewMetricCollector(client couchbase.Client, stream stream.Stream, vBucketDi
 		offsetWriteLatency: prometheus.NewDesc(
 			prometheus.BuildFQName(helpers.Name, "offset_write_latency_ms", "current"),
 			"Latest checkpoint offset write latency ms",
+			[]string{},
+			nil,
+		),
+		checkpointSave: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "checkpoint_save", "total"),
+			"Total checkpoint save attempts by status",
+			[]string{"status"},
+			nil,
+		),
+		checkpointCorruptedReset: prometheus.NewDesc(
+			prometheus.BuildFQName(helpers.Name, "checkpoint_corrupted_reset", "total"),
+			"Total corrupted checkpoint resets to seqNo 0",
 			[]string{},
 			nil,
 		),

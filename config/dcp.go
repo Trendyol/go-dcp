@@ -23,7 +23,6 @@ const (
 	MetadataTypeFile                                = "file"
 	MetadataTypeNoop                                = "noop"
 	MembershipTypeCouchbase                         = "couchbase"
-	MembershipTypeLilCouchbase                      = "lilCouchbase"
 	CouchbaseMetadataHostsConfig                    = "hosts"
 	CouchbaseMetadataUsernameConfig                 = "username"
 	CouchbaseMetadataPasswordConfig                 = "password"
@@ -40,6 +39,7 @@ const (
 	CouchbaseMembershipHeartbeatIntervalConfig      = "heartbeatInterval"
 	CouchbaseMembershipHeartbeatToleranceConfig     = "heartbeatToleranceDuration"
 	CouchbaseMembershipMonitorIntervalConfig        = "monitorInterval"
+	CouchbaseMembershipWatchIntervalConfig          = "watchInterval"
 	CouchbaseMembershipTimeoutConfig                = "timeout"
 	KubernetesLeaderElectorLeaseLockNameConfig      = "leaseLockName"
 	KubernetesLeaderElectorLeaseLockNamespaceConfig = "leaseLockNamespace"
@@ -186,8 +186,7 @@ func (c *Dcp) IsNoopMetadata() bool {
 }
 
 func (c *Dcp) IsCouchbaseMembership() bool {
-	return c.Dcp.Group.Membership.Type == MembershipTypeCouchbase ||
-		c.Dcp.Group.Membership.Type == MembershipTypeLilCouchbase
+	return c.Dcp.Group.Membership.Type == MembershipTypeCouchbase
 }
 
 func (c *Dcp) IsAllScopes() bool {
@@ -275,6 +274,7 @@ type CouchbaseMembership struct {
 	HeartbeatInterval          time.Duration `yaml:"heartbeatInterval"`
 	HeartbeatToleranceDuration time.Duration `yaml:"heartbeatToleranceDuration"`
 	MonitorInterval            time.Duration `yaml:"monitorInterval"`
+	WatchInterval              time.Duration `yaml:"watchInterval"`
 	Timeout                    time.Duration `yaml:"timeout"`
 }
 
@@ -293,10 +293,11 @@ func parsePositiveDuration(raw, errMsg string) time.Duration {
 func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
 	couchbaseMembership := CouchbaseMembership{
 		ExpirySeconds:              120,
-		HeartbeatInterval:          10 * time.Second,
-		HeartbeatToleranceDuration: time.Minute,
-		MonitorInterval:            30 * time.Second,
-		Timeout:                    30 * time.Second,
+		HeartbeatInterval:          5 * time.Second,
+		HeartbeatToleranceDuration: 15 * time.Second,
+		MonitorInterval:            10 * time.Second,
+		WatchInterval:              time.Second,
+		Timeout:                    10 * time.Second,
 	}
 
 	if expirySeconds, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipExpirySecondsConfig]; ok {
@@ -322,6 +323,10 @@ func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
 
 	if monitorInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipMonitorIntervalConfig]; ok {
 		couchbaseMembership.MonitorInterval = parsePositiveDuration(monitorInterval, "error while parse membership monitor interval")
+	}
+
+	if watchInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipWatchIntervalConfig]; ok {
+		couchbaseMembership.WatchInterval = parsePositiveDuration(watchInterval, "error while parse membership watch interval")
 	}
 
 	if timeout, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipTimeoutConfig]; ok {
@@ -534,7 +539,7 @@ func (c *Dcp) applyDefaultHealthCheck() {
 
 func (c *Dcp) applyDefaultGroupMembership() {
 	if c.Dcp.Group.Membership.RebalanceDelay <= 0 {
-		c.Dcp.Group.Membership.RebalanceDelay = 30 * time.Second
+		c.Dcp.Group.Membership.RebalanceDelay = 5 * time.Second
 	}
 
 	if c.Dcp.Group.Membership.TotalMembers == 0 {

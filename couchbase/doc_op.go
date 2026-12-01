@@ -20,6 +20,7 @@ var (
 	getXattrsFn      = GetXattrs
 	getDocumentFn    = Get
 	createPathFn     = CreatePath
+	deletePathFn     = DeletePath
 )
 
 func resolveDocOpDeadline(ctx context.Context) time.Time {
@@ -314,6 +315,46 @@ func CreatePath(ctx context.Context,
 				Op:    memd.SubDocOpDictSet,
 				Value: value,
 				Path:  string(path),
+			},
+		},
+		Deadline:       deadline,
+		ScopeName:      scopeName,
+		CollectionName: collectionName,
+		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+	}, func(result *gocbcore.MutateInResult, err error) {
+		ch <- extractMutateInErr(result, err)
+		opm.Resolve()
+	})
+
+	err = opm.Wait(op, err)
+	if err != nil {
+		return err
+	}
+
+	return <-ch
+}
+
+func DeletePath(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	path []byte,
+) error {
+	if agent == nil {
+		return errNilAgent
+	}
+
+	opm := NewAsyncOp(ctx)
+	deadline := resolveDocOpDeadline(ctx)
+	ch := make(chan error, 1)
+
+	op, err := agent.MutateIn(gocbcore.MutateInOptions{
+		Key: id,
+		Ops: []gocbcore.SubDocOp{
+			{
+				Op:   memd.SubDocOpDelete,
+				Path: string(path),
 			},
 		},
 		Deadline:       deadline,

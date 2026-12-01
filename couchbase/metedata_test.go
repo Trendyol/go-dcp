@@ -23,6 +23,7 @@ func restoreDocOps(t *testing.T) {
 	origGetX := getXattrsFn
 	origGet := getDocumentFn
 	origCreatePath := createPathFn
+	origDeletePath := deletePathFn
 	t.Cleanup(func() {
 		createDocumentFn = origCreate
 		updateDocumentFn = origUpdate
@@ -31,6 +32,7 @@ func restoreDocOps(t *testing.T) {
 		getXattrsFn = origGetX
 		getDocumentFn = origGet
 		createPathFn = origCreatePath
+		deletePathFn = origDeletePath
 	})
 }
 

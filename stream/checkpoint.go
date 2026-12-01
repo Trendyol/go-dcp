@@ -34,6 +34,9 @@ type Checkpoint interface {
 type CheckpointMetric struct {
 	OffsetWrite        int
 	OffsetWriteLatency int64
+	SaveSuccess        int64
+	SaveError          int64
+	CorruptedReset     int64
 }
 
 type checkpoint struct {
@@ -51,6 +54,9 @@ type checkpoint struct {
 	scheduleMu            sync.Mutex
 	offsetWrite           atomic.Int64
 	offsetWriteLatency    atomic.Int64
+	saveSuccess           atomic.Int64
+	saveError             atomic.Int64
+	corruptedReset        atomic.Int64
 }
 
 func (s *checkpoint) buildCheckpointDump(
@@ -121,12 +127,13 @@ func (s *checkpoint) Save() {
 		return
 	}
 
-	s.offsetWrite.Store(int64(dirtyOffsetCount))
 	start := time.Now()
 	err := s.metadata.Save(checkpointDump, dirtyOffsetsDump, s.bucketUUID)
 	s.offsetWriteLatency.Store(time.Since(start).Milliseconds())
 
 	if err == nil {
+		s.offsetWrite.Store(int64(dirtyOffsetCount))
+		s.saveSuccess.Add(1)
 		logger.Log.Trace("saved checkpoint")
 		if unmarker, ok := s.stream.(savedOffsetUnmarker); ok {
 			unmarker.unmarkSavedOffsets(savedOffsets)
@@ -134,6 +141,7 @@ func (s *checkpoint) Save() {
 			s.stream.UnmarkDirtyOffsets()
 		}
 	} else {
+		s.saveError.Add(1)
 		logger.Log.Error("error while saving checkpoint document", "error", err)
 	}
 }
@@ -290,11 +298,13 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 	vBuckets := s.client.GetNumVBuckets()
 
 	if storageCorrupted {
+		s.corruptedReset.Add(1)
 		return s.rollbackAllToZero(seqNoMap, vBuckets)
 	}
 
 	if s.config.Checkpoint.RollbackToZeroWhenCorrupted {
 		if corrupted, vbID, reason := s.findCorruptedCheckpoint(dump, seqNoMap); corrupted {
+			s.corruptedReset.Add(1)
 			logger.Log.Warn(
 				"rolling back all assigned vBuckets to zero due to corrupted checkpoint",
 				"vbID", vbID,
@@ -481,6 +491,9 @@ func (s *checkpoint) GetMetric() *CheckpointMetric {
 	return &CheckpointMetric{
 		OffsetWrite:        int(s.offsetWrite.Load()),
 		OffsetWriteLatency: s.offsetWriteLatency.Load(),
+		SaveSuccess:        s.saveSuccess.Load(),
+		SaveError:          s.saveError.Load(),
+		CorruptedReset:     s.corruptedReset.Load(),
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -73,6 +74,14 @@ type DcpConnectOptionsClient interface {
 	DcpConnectWithOptions(opts DcpConnectOptions) error
 }
 
+type ClientMetric struct {
+	StreamRollbacks int64
+}
+
+type ClientMetricProvider interface {
+	GetMetric() *ClientMetric
+}
+
 type client struct {
 	agent              *gocbcore.Agent
 	metaAgent          *gocbcore.Agent
@@ -80,6 +89,13 @@ type client struct {
 	config             *config.Dcp
 	collectionRegistry *CollectionRegistry
 	registryMu         sync.RWMutex
+	streamRollbacks    atomic.Int64
+}
+
+func (s *client) GetMetric() *ClientMetric {
+	return &ClientMetric{
+		StreamRollbacks: s.streamRollbacks.Load(),
+	}
 }
 
 func (s *client) SetCollectionRegistry(registry *CollectionRegistry) {
@@ -946,6 +962,7 @@ func (s *client) openStreamWithRollback(vbID uint16,
 
 		var nestedRollback gocbcore.DCPRollbackError
 		if errors.As(err, &nestedRollback) {
+			s.streamRollbacks.Add(1)
 			currentRollbackSeqNo = nestedRollback.SeqNo
 			continue
 		}
@@ -988,6 +1005,7 @@ func (s *client) openStreamWithOptions(
 	if err != nil {
 		var rollbackErr gocbcore.DCPRollbackError
 		if errors.As(err, &rollbackErr) {
+			s.streamRollbacks.Add(1)
 			logger.Log.Info("need to rollback", "vbID", vbID, "vbUUID", offset.VbUUID)
 			return s.openStreamWithRollback(vbID, gocbcore.SeqNo(offset.SeqNo), rollbackErr.SeqNo,
 				gocbcore.SeqNo(offset.LatestSeqNo), observer, openStreamOptions)

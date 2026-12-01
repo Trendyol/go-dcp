@@ -24,6 +24,21 @@ func TestObserverMetric_DirectAdds(t *testing.T) {
 	}
 }
 
+func TestObserver_SetMetricBase(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	obs := newTestObserver(cfg, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {})
+	obs.SetMetricBase(10, 4, 2)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: 1, EndSeqNo: 10})
+	obs.Mutation(gocbcore.DcpMutation{SeqNo: 1, Cas: uint64(time.Now().UnixNano())})
+	obs.Deletion(gocbcore.DcpDeletion{SeqNo: 2, Cas: uint64(time.Now().UnixNano())})
+	obs.Expiration(gocbcore.DcpExpiration{SeqNo: 3, Cas: uint64(time.Now().UnixNano())})
+
+	m := obs.GetMetrics()
+	if m.TotalMutations != 11 || m.TotalDeletions != 5 || m.TotalExpirations != 3 {
+		t.Fatalf("expected base+1 metrics (11,5,3), got %+v", m)
+	}
+}
+
 func newTestObserver(cfg *config.Dcp, onEvent func(models.ListenerArgs), onEnd func(models.DcpStreamEndContext)) *observer {
 	return NewObserver(
 		cfg,

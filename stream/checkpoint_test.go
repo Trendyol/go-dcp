@@ -138,11 +138,17 @@ func TestCheckpoint_SaveAndClear(t *testing.T) {
 	if fm.saveCalls.Load() != 1 || fs.unmarkCalls.Load() != 0 {
 		t.Fatalf("unexpected save/unmark counts on error: %d/%d", fm.saveCalls.Load(), fs.unmarkCalls.Load())
 	}
+	if cm := cp.GetMetric(); cm.OffsetWrite != 0 || cm.SaveError != 1 || cm.SaveSuccess != 0 {
+		t.Fatalf("expected OffsetWrite=0 SaveError=1 SaveSuccess=0 after failed Save, got %+v", cm)
+	}
 
 	fm.saveErr = nil
 	cp.Save()
 	if fs.unmarkCalls.Load() != 1 || cp.GetMetric().OffsetWrite != 1 {
 		t.Fatalf("unexpected unmark=%d offsetWrite=%d", fs.unmarkCalls.Load(), cp.GetMetric().OffsetWrite)
+	}
+	if cm := cp.GetMetric(); cm.SaveSuccess != 1 || cm.SaveError != 1 {
+		t.Fatalf("expected SaveSuccess=1 SaveError=1 after retry Save, got %+v", cm)
 	}
 
 	cp.Clear()
@@ -481,6 +487,9 @@ func TestCheckpoint_RollbackToZeroWhenCorrupted_StorageErrorAndSaveRetry(t *test
 		offsets, dirty, anyDirty := cp.Load()
 		if !anyDirty {
 			t.Fatal("expected anyDirty=true when immediate repair save failed")
+		}
+		if got := cp.GetMetric().CorruptedReset; got != 1 {
+			t.Fatalf("CorruptedReset = %d, want 1", got)
 		}
 		for _, vb := range []uint16{0, 1} {
 			if off, ok := offsets.Load(vb); !ok || off.SeqNo != 0 {

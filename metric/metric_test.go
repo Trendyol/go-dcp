@@ -25,16 +25,21 @@ func (f *fakeObserver) GetPersistSeqNo() gocbcore.SeqNo       { return f.persist
 
 type fakeMetricClient struct {
 	couchbase.Client
-	seqNos    *wrapper.ConcurrentSwissMap[uint16, uint64]
-	seqNosErr error
-	queues    []*models.AgentQueue
+	seqNos       *wrapper.ConcurrentSwissMap[uint16, uint64]
+	seqNosErr    error
+	seqNosCalls  int
+	queues       []*models.AgentQueue
+	clientMetric *couchbase.ClientMetric
 }
 
 func (f *fakeMetricClient) GetVBucketSeqNos(bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	f.seqNosCalls++
 	return f.seqNos, f.seqNosErr
 }
 
 func (f *fakeMetricClient) GetAgentQueues() []*models.AgentQueue { return f.queues }
+
+func (f *fakeMetricClient) GetMetric() *couchbase.ClientMetric { return f.clientMetric }
 
 type fakeMetricStream struct {
 	stream.Stream
@@ -62,10 +67,14 @@ func (f *fakeMetricStream) GetCheckpointMetric() *stream.CheckpointMetric { retu
 
 type fakeVBucketDiscovery struct {
 	stream.VBucketDiscovery
-	metric *stream.VBucketDiscoveryMetric
+	metric           *stream.VBucketDiscoveryMetric
+	membershipMetric *couchbase.MembershipMetric
 }
 
 func (f *fakeVBucketDiscovery) GetMetric() *stream.VBucketDiscoveryMetric { return f.metric }
+func (f *fakeVBucketDiscovery) GetMembershipMetric() *couchbase.MembershipMetric {
+	return f.membershipMetric
+}
 
 func TestRegisterer(t *testing.T) {
 	nilReg := WrapWithRegisterer(nil)
@@ -328,5 +337,125 @@ func TestMetricCollector_EmitsCollectionLifecycleMetrics(t *testing.T) {
 		got["cbgo_collection_event_total:collection_created"] != 2 ||
 		got["cbgo_collection_event_total:scope_created"] != 1 {
 		t.Fatalf("unexpected collection metrics: %v", got)
+	}
+}
+
+func gatherMetricMap(t *testing.T, mc prometheus.Collector) (map[string]dto.MetricType, map[string]float64) {
+	t.Helper()
+	promReg := prometheus.NewRegistry()
+	if err := promReg.Register(mc); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	fams, err := promReg.Gather()
+	if err != nil {
+		t.Fatalf("Gather failed: %v", err)
+	}
+
+	types := make(map[string]dto.MetricType)
+	vals := make(map[string]float64)
+	for _, f := range fams {
+		types[f.GetName()] = f.GetType()
+		for _, m := range f.GetMetric() {
+			key := f.GetName()
+			for _, lp := range m.GetLabel() {
+				key += ":" + lp.GetName() + "=" + lp.GetValue()
+			}
+			if m.GetCounter() != nil {
+				vals[key] = m.GetCounter().GetValue()
+			} else if m.GetGauge() != nil {
+				vals[key] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	return types, vals
+}
+
+func newRichMetricCollectorFixture() (*metricCollector, *fakeMetricClient) {
+	client := &fakeMetricClient{
+		queues:       []*models.AgentQueue{{Address: "127.0.0.1:11210", IsDcp: true, Current: 4, Max: 1024}},
+		clientMetric: &couchbase.ClientMetric{StreamRollbacks: 3},
+	}
+	st := &fakeMetricStream{
+		observers: nil, // intentionally nil to verify agent queues are still emitted and seqNos RPC is skipped
+		offsets:   wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2),
+		metric: &stream.Metric{
+			ProcessLatency: 7, DcpLatency: 12, Rebalance: 5, Rebalancing: true, RebalanceDurationMs: 350,
+			UnackedEvents: 9, StreamEndOk: 1, StreamEndClosed: 2, StreamEndFilterEmpty: 3, StreamEndError: 4, OSOSnapshots: 6,
+		},
+		checkpointMetric: &stream.CheckpointMetric{
+			OffsetWrite: 8, OffsetWriteLatency: 15, SaveSuccess: 20, SaveError: 2, CorruptedReset: 1,
+		},
+		activeStreams: 16,
+	}
+	vbd := &fakeVBucketDiscovery{
+		metric: &stream.VBucketDiscoveryMetric{
+			Type: "couchbase", TotalMembers: 3, MemberNumber: 2,
+			VBucketCount: 1024, AssignedVBucketCount: 341, VBucketRangeStart: 341, VBucketRangeEnd: 681,
+		},
+		membershipMetric: &couchbase.MembershipMetric{
+			DeadPruned: 4, SelfReregister: 1, ErrorHeartbeat: 2, ErrorMonitor: 3, ErrorPrune: 1, ErrorRegister: 5,
+		},
+	}
+	return NewMetricCollector(client, st, vbd), client
+}
+
+func TestMetricCollector_CorrectValuesTypesAndNewMetrics(t *testing.T) {
+	mc, client := newRichMetricCollectorFixture()
+	types, vals := gatherMetricMap(t, mc)
+
+	if client.seqNosCalls != 0 {
+		t.Fatalf("expected 0 GetVBucketSeqNos calls when offsets map is empty, got %d", client.seqNosCalls)
+	}
+
+	wantValues := map[string]float64{
+		"cbgo_membership_type_current:type=couchbase":                  1,
+		"cbgo_agent_queue_current:address=127.0.0.1:11210:is_dcp=true": 4,
+		"cbgo_agent_queue_max:address=127.0.0.1:11210:is_dcp=true":     1024,
+		"cbgo_assigned_vbucket_count_current":                          341,
+		"cbgo_rebalancing_current":                                     1,
+		"cbgo_rebalance_duration_ms_current":                           350,
+		"cbgo_unacked_event_current":                                   9,
+		"cbgo_stream_end_total:reason=ok":                              1,
+		"cbgo_stream_end_total:reason=closed":                          2,
+		"cbgo_stream_end_total:reason=filter_empty":                    3,
+		"cbgo_stream_end_total:reason=error":                           4,
+		"cbgo_stream_rollback_total":                                   3,
+		"cbgo_oso_snapshot_total":                                      6,
+		"cbgo_checkpoint_save_total:status=success":                    20,
+		"cbgo_checkpoint_save_total:status=error":                      2,
+		"cbgo_checkpoint_corrupted_reset_total":                        1,
+		"cbgo_membership_dead_pruned_total":                            4,
+		"cbgo_membership_self_reregister_total":                        1,
+		"cbgo_membership_error_total:op=heartbeat":                     2,
+		"cbgo_membership_error_total:op=monitor":                       3,
+		"cbgo_membership_error_total:op=prune":                         1,
+		"cbgo_membership_error_total:op=register":                      5,
+	}
+	for k, want := range wantValues {
+		if got, ok := vals[k]; !ok || got != want {
+			t.Fatalf("metric %s = %v (present=%v), want %v", k, got, ok, want)
+		}
+	}
+
+	wantTypes := map[string]dto.MetricType{
+		"cbgo_rebalance_current":                dto.MetricType_COUNTER,
+		"cbgo_rebalancing_current":              dto.MetricType_GAUGE,
+		"cbgo_rebalance_duration_ms_current":    dto.MetricType_GAUGE,
+		"cbgo_assigned_vbucket_count_current":   dto.MetricType_GAUGE,
+		"cbgo_unacked_event_current":            dto.MetricType_GAUGE,
+		"cbgo_stream_end_total":                 dto.MetricType_COUNTER,
+		"cbgo_stream_rollback_total":            dto.MetricType_COUNTER,
+		"cbgo_oso_snapshot_total":               dto.MetricType_COUNTER,
+		"cbgo_checkpoint_save_total":            dto.MetricType_COUNTER,
+		"cbgo_checkpoint_corrupted_reset_total": dto.MetricType_COUNTER,
+		"cbgo_membership_dead_pruned_total":     dto.MetricType_COUNTER,
+		"cbgo_membership_self_reregister_total": dto.MetricType_COUNTER,
+		"cbgo_membership_error_total":           dto.MetricType_COUNTER,
+		"cbgo_membership_type_current":          dto.MetricType_GAUGE,
+	}
+	for name, wantType := range wantTypes {
+		if got := types[name]; got != wantType {
+			t.Fatalf("metric %s type = %v, want %v", name, got, wantType)
+		}
 	}
 }

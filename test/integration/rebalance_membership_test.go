@@ -169,23 +169,23 @@ func TestIntegration_CouchbaseMembershipAutoRebalance_NoDataLoss(t *testing.T) {
 	}
 }
 
-func TestIntegration_LilCouchbaseMembershipWithFileMetadata_NoDataLoss(t *testing.T) {
+func TestIntegration_CouchbaseMembershipWithFileMetadata_NoDataLoss(t *testing.T) {
 	env := getClusterEnv(t)
 
-	srcBucket := "dcp-it-lil-src"
+	srcBucket := "dcp-it-cb-file-src"
 	env.createBucket(t, srcBucket, "couchbase", 100, 0)
 	writer := env.connectKVClient(t, srcBucket)
 
-	// Exercises lilCouchbase membership paired with non-couchbase (file) metadata (verifies metaAgent init fix).
-	cfg := env.baseConfig(srcBucket, "it-lil-cb-file")
+	// Exercises couchbase membership paired with non-couchbase (file) metadata (verifies metaAgent init fix).
+	cfg := env.baseConfig(srcBucket, "it-cb-file")
 	cfg.Metadata = config.Metadata{
 		Type: config.MetadataTypeFile,
 		Config: map[string]string{
-			config.FileMetadataFileNameConfig: filepath.Join(t.TempDir(), "lil-cp.json"),
+			config.FileMetadataFileNameConfig: filepath.Join(t.TempDir(), "cb-file-cp.json"),
 		},
 	}
 	cfg.Dcp.Group.Membership = config.DCPGroupMembership{
-		Type:           membership.LilCouchbaseMembershipType,
+		Type:           membership.CouchbaseMembershipType,
 		RebalanceDelay: 2 * time.Second,
 		Config: map[string]string{
 			config.CouchbaseMembershipExpirySecondsConfig:      "15",
@@ -200,9 +200,9 @@ func TestIntegration_LilCouchbaseMembershipWithFileMetadata_NoDataLoss(t *testin
 	connector, done := startDcpAsync(t, cfg, tr.listener)
 	waitDcpReady(t, connector, 30*time.Second)
 
-	writeDocsWithOptions(t, writer, "_default", "_default", "lil", 0, 300, `{"ok":true}`, 0)
-	waitForCondition(t, 45*time.Second, "all 300 lilCouchbase docs consumed", func() bool {
-		return tr.hasAllMutationsWithPrefix("lil", 0, 300)
+	writeDocsWithOptions(t, writer, "_default", "_default", "cbf", 0, 300, `{"ok":true}`, 0)
+	waitForCondition(t, 45*time.Second, "all 300 couchbase-membership+file-metadata docs consumed", func() bool {
+		return tr.hasAllMutationsWithPrefix("cbf", 0, 300)
 	})
 
 	connector.Close()

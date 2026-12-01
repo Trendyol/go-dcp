@@ -26,7 +26,7 @@ func TestVBucketDiscovery_StaticAndMetric(t *testing.T) {
 
 	m := vbd.GetMetric()
 	if m.Type != membership.StaticMembershipType || m.TotalMembers != 4 || m.MemberNumber != 2 ||
-		m.VBucketCount != 16 || m.VBucketRangeStart != 4 || m.VBucketRangeEnd != 7 {
+		m.VBucketCount != 16 || m.AssignedVBucketCount != 4 || m.VBucketRangeStart != 4 || m.VBucketRangeEnd != 7 {
 		t.Fatalf("unexpected metric: %+v", m)
 	}
 }

@@ -47,15 +47,30 @@ type persistSeqNoUUIDSetter interface {
 }
 
 type Metric struct {
-	ProcessLatency int64
-	DcpLatency     int64
-	Rebalance      int
+	ProcessLatency       int64
+	DcpLatency           int64
+	Rebalance            int
+	Rebalancing          bool
+	RebalanceDurationMs  int64
+	UnackedEvents        int64
+	StreamEndOk          int64
+	StreamEndClosed      int64
+	StreamEndFilterEmpty int64
+	StreamEndError       int64
+	OSOSnapshots         int64
+}
+
+type observerCounterTotals struct {
+	mutations   uint64
+	deletions   uint64
+	expirations uint64
 }
 
 type pendingAckState struct {
-	mu       sync.Mutex
-	unacked  map[uint16]int
-	deferred map[uint16]*deferredOffset
+	mu           sync.Mutex
+	unacked      map[uint16]int
+	deferred     map[uint16]*deferredOffset
+	totalUnacked atomic.Int64
 }
 
 type deferredOffset struct {
@@ -73,6 +88,7 @@ func newPendingAckState() *pendingAckState {
 func (p *pendingAckState) addUnacked(vbID uint16) {
 	p.mu.Lock()
 	p.unacked[vbID]++
+	p.totalUnacked.Add(1)
 	p.mu.Unlock()
 }
 
@@ -81,6 +97,7 @@ func (p *pendingAckState) completeUnacked(vbID uint16) (*models.Offset, bool, bo
 	defer p.mu.Unlock()
 	if p.unacked[vbID] > 0 {
 		p.unacked[vbID]--
+		p.totalUnacked.Add(-1)
 	}
 	if p.unacked[vbID] > 0 {
 		return nil, false, false
@@ -114,51 +131,71 @@ func (p *pendingAckState) reset() {
 	p.mu.Lock()
 	clear(p.unacked)
 	clear(p.deferred)
+	p.totalUnacked.Store(0)
 	p.mu.Unlock()
 }
 
+func (p *pendingAckState) count() int64 {
+	return p.totalUnacked.Load()
+}
+
 type stream struct {
-	client                     couchbase.Client
-	metadata                   metadata.Metadata
-	checkpoint                 Checkpoint
-	rollbackMitigation         couchbase.RollbackMitigation
-	vBucketDiscovery           VBucketDiscovery
-	eventHandler               models.EventHandler
-	systemEventHandler         models.SystemEventHandler
-	systemEventDispatcher      *systemEventDispatcher
-	collectionRegistry         *couchbase.CollectionRegistry
-	config                     *config.Dcp
-	metric                     *Metric
-	rebalanceTimer             *time.Timer
-	vbIDRange                  *models.VbIDRange
-	dirtyOffsets               *wrapper.ConcurrentSwissMap[uint16, bool]
-	stopCh                     chan struct{}
-	closedCh                   chan struct{}
-	consumer                   models.Consumer
-	bucketInfo                 *couchbase.BucketInfo
-	lifecycle                  *streamLifecycle
-	offsets                    *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
-	observers                  *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer]
-	collectionIDs              map[uint32]string
-	streamEndNotSupportedData  *streamEndNotSupportedData
-	tracerComponent            *tracing.TracerComponent
-	pendingAcks                *pendingAckState
-	reopenRetryDelay           time.Duration
-	opMu                       sync.Mutex
-	rebalanceStateMu           sync.Mutex
-	rebalanceWg                sync.WaitGroup
-	stateMu                    sync.RWMutex
-	metricMu                   sync.RWMutex
-	stopOnce                   sync.Once
-	closedChOnce               sync.Once
-	activeStreams              atomic.Int32
-	closed                     atomic.Bool
-	rollbackMitigationDisabled atomic.Bool
-	anyDirtyOffset             bool
-	balancing                  bool
-	rebalancePending           bool
-	closeWithCancel            bool
-	open                       bool
+	client                       couchbase.Client
+	metadata                     metadata.Metadata
+	checkpoint                   Checkpoint
+	rollbackMitigation           couchbase.RollbackMitigation
+	vBucketDiscovery             VBucketDiscovery
+	eventHandler                 models.EventHandler
+	systemEventHandler           models.SystemEventHandler
+	systemEventDispatcher        *systemEventDispatcher
+	collectionRegistry           *couchbase.CollectionRegistry
+	config                       *config.Dcp
+	rebalanceTimer               *time.Timer
+	vbIDRange                    *models.VbIDRange
+	dirtyOffsets                 *wrapper.ConcurrentSwissMap[uint16, bool]
+	stopCh                       chan struct{}
+	closedCh                     chan struct{}
+	consumer                     models.Consumer
+	bucketInfo                   *couchbase.BucketInfo
+	lifecycle                    *streamLifecycle
+	offsets                      *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
+	observers                    *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer]
+	observerMetricTotals         map[uint16]observerCounterTotals
+	collectionIDs                map[uint32]string
+	streamEndNotSupportedData    *streamEndNotSupportedData
+	tracerComponent              *tracing.TracerComponent
+	pendingAcks                  *pendingAckState
+	reopenRetryDelay             time.Duration
+	checkpointSaveSuccessBase    int64
+	checkpointSaveErrorBase      int64
+	checkpointCorruptedResetBase int64
+	lastCheckpointOffsetWrite    int
+	lastCheckpointWriteLatency   int64
+	processLatencyMs             atomic.Int64
+	dcpLatencyMs                 atomic.Int64
+	rebalanceCount               atomic.Int64
+	rebalanceStartNano           atomic.Int64
+	rebalanceDurationMs          atomic.Int64
+	streamEndOk                  atomic.Int64
+	streamEndClosed              atomic.Int64
+	streamEndFilterEmpty         atomic.Int64
+	streamEndError               atomic.Int64
+	osoSnapshots                 atomic.Int64
+	opMu                         sync.Mutex
+	rebalanceStateMu             sync.Mutex
+	rebalanceWg                  sync.WaitGroup
+	stateMu                      sync.RWMutex
+	stopOnce                     sync.Once
+	closedChOnce                 sync.Once
+	activeStreams                atomic.Int32
+	closed                       atomic.Bool
+	rebalancing                  atomic.Bool
+	rollbackMitigationDisabled   atomic.Bool
+	anyDirtyOffset               bool
+	balancing                    bool
+	rebalancePending             bool
+	closeWithCancel              bool
+	open                         bool
 }
 
 // Each opening owns its completion. Neither a late callback nor a delayed
@@ -277,11 +314,13 @@ func (s *stream) waitAndForward(
 		return
 	}
 
-	s.metricMu.Lock()
-	if s.metric != nil {
-		s.metric.DcpLatency = time.Since(eventTime).Milliseconds()
+	if !eventTime.IsZero() {
+		dcpLatency := time.Since(eventTime).Milliseconds()
+		if dcpLatency < 0 {
+			dcpLatency = 0
+		}
+		s.dcpLatencyMs.Store(dcpLatency)
 	}
-	s.metricMu.Unlock()
 
 	s.stateMu.RLock()
 	cp := s.checkpoint
@@ -319,11 +358,7 @@ func (s *stream) waitAndForward(
 
 	s.consumer.ConsumeEvent(ctx)
 
-	s.metricMu.Lock()
-	if s.metric != nil {
-		s.metric.ProcessLatency = time.Since(start).Milliseconds()
-	}
-	s.metricMu.Unlock()
+	s.processLatencyMs.Store(time.Since(start).Milliseconds())
 }
 
 func (s *stream) listen(args models.ListenerArgs) {
@@ -349,9 +384,7 @@ func (s *stream) listen(args models.ListenerArgs) {
 	case models.DcpSeqNoAdvanced:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 	case models.InternalDcpOSOSnapshot:
-		if v.DcpOSOSnapshot != nil && v.SnapshotType == models.OSOSnapshotEnd && v.Offset != nil {
-			s.setControlOrMetaOffset(v.VbID, v.Offset, true, false)
-		}
+		s.handleOSOSnapshot(v)
 	case models.DcpCollectionCreation:
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleCollectionCreated(v)
@@ -371,6 +404,15 @@ func (s *stream) listen(args models.ListenerArgs) {
 		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleCollectionModified(v)
 	default:
+	}
+}
+
+func (s *stream) handleOSOSnapshot(v models.InternalDcpOSOSnapshot) {
+	if v.DcpOSOSnapshot != nil && v.SnapshotType == models.OSOSnapshotEnd {
+		s.osoSnapshots.Add(1)
+		if v.Offset != nil {
+			s.setControlOrMetaOffset(v.VbID, v.Offset, true, false)
+		}
 	}
 }
 
@@ -550,6 +592,19 @@ func (s *stream) reopenStream(vbID uint16, lifecycle *streamLifecycle) {
 	}
 }
 
+func (s *stream) recordStreamEnd(err error) {
+	switch {
+	case err == nil:
+		s.streamEndOk.Add(1)
+	case errors.Is(err, gocbcore.ErrDCPStreamClosed):
+		s.streamEndClosed.Add(1)
+	case errors.Is(err, gocbcore.ErrDCPStreamFilterEmpty):
+		s.streamEndFilterEmpty.Add(1)
+	default:
+		s.streamEndError.Add(1)
+	}
+}
+
 func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *streamLifecycle) {
 	if s.streamEndNotSupportedData != nil && s.streamEndNotSupportedData.ending.Load() {
 		select {
@@ -562,6 +617,8 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 		lifecycle.mu.Unlock()
 		return
 	}
+
+	s.recordStreamEnd(endContext.Err)
 
 	s.stateMu.RLock()
 	closeWithCancel := s.closeWithCancel
@@ -665,6 +722,14 @@ func (s *stream) openLocked() {
 		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
 			setter.SetCollectionRegistry(s.collectionRegistry)
 		}
+		if baseSetter, ok := obs.(couchbase.ObserverMetricBaseSetter); ok {
+			s.stateMu.RLock()
+			base := s.observerMetricTotals[vbID]
+			s.stateMu.RUnlock()
+			if base.mutations > 0 || base.deletions > 0 || base.expirations > 0 {
+				baseSetter.SetMetricBase(base.mutations, base.deletions, base.expirations)
+			}
+		}
 		observers.Store(vbID, obs)
 
 		return true
@@ -755,6 +820,8 @@ func (s *stream) tryReschedulePendingRebalance() bool {
 
 	if !s.balancing {
 		s.balancing = true
+		s.rebalancing.Store(true)
+		s.rebalanceStartNano.Store(time.Now().UnixNano())
 		s.rebalanceWg.Add(1)
 		return false
 	}
@@ -798,6 +865,7 @@ func (s *stream) Rebalance() {
 	s.rebalanceStateMu.Lock()
 	if s.closed.Load() {
 		s.balancing = false
+		s.rebalancing.Store(false)
 		s.rebalancePending = false
 		s.rebalanceTimer = nil
 		s.rebalanceStateMu.Unlock()
@@ -834,6 +902,7 @@ func (s *stream) waitDelayOrClosed(delay time.Duration) bool {
 func (s *stream) clearRebalanceState() {
 	s.rebalanceStateMu.Lock()
 	s.balancing = false
+	s.rebalancing.Store(false)
 	s.rebalancePending = false
 	s.rebalanceTimer = nil
 	s.rebalanceStateMu.Unlock()
@@ -872,11 +941,14 @@ func (s *stream) rebalance() {
 		s.eventHandler.BeforeRebalanceEnd()
 		s.Open()
 
-		s.metricMu.Lock()
-		if s.metric != nil {
-			s.metric.Rebalance++
+		s.rebalanceCount.Add(1)
+		if startNano := s.rebalanceStartNano.Load(); startNano > 0 {
+			elapsedMs := (time.Now().UnixNano() - startNano) / int64(time.Millisecond)
+			if elapsedMs < 0 {
+				elapsedMs = 0
+			}
+			s.rebalanceDurationMs.Store(elapsedMs)
 		}
-		s.metricMu.Unlock()
 
 		logger.Log.Info("rebalance is finished")
 		s.eventHandler.AfterRebalanceEnd()
@@ -884,12 +956,14 @@ func (s *stream) rebalance() {
 		s.rebalanceStateMu.Lock()
 		if !s.rebalancePending || s.closed.Load() {
 			s.balancing = false
+			s.rebalancing.Store(false)
 			s.rebalancePending = false
 			s.rebalanceTimer = nil
 			s.rebalanceStateMu.Unlock()
 			return
 		}
 		s.rebalancePending = false
+		s.rebalanceStartNano.Store(time.Now().UnixNano())
 		s.rebalanceStateMu.Unlock()
 
 		s.closeForFollowUpRebalance()
@@ -1176,6 +1250,8 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 	}
 
 	s.stateMu.Lock()
+	s.snapshotObserversLocked(observers)
+	s.snapshotCheckpointLocked(cp)
 	s.observers = nil
 	s.checkpoint = nil
 	s.vbIDRange = nil
@@ -1214,24 +1290,94 @@ func (s *stream) GetObservers() *wrapper.ConcurrentSwissMap[uint16, couchbase.Ob
 	return observers
 }
 
-func (s *stream) GetMetric() (*Metric, int32) {
-	s.metricMu.RLock()
-	var m Metric
-	if s.metric != nil {
-		m = *s.metric
+func (s *stream) snapshotObserversLocked(observers *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer]) {
+	if observers == nil {
+		return
 	}
-	s.metricMu.RUnlock()
-	return &m, s.activeStreams.Load()
+	if s.observerMetricTotals == nil {
+		s.observerMetricTotals = make(map[uint16]observerCounterTotals)
+	}
+	observers.Range(func(vbID uint16, obs couchbase.Observer) bool {
+		if obs == nil {
+			return true
+		}
+		m := obs.GetMetrics()
+		if m == nil {
+			return true
+		}
+		prev := s.observerMetricTotals[vbID]
+		prev.mutations = max(prev.mutations, uint64(m.TotalMutations))
+		prev.deletions = max(prev.deletions, uint64(m.TotalDeletions))
+		prev.expirations = max(prev.expirations, uint64(m.TotalExpirations))
+		s.observerMetricTotals[vbID] = prev
+		return true
+	})
+}
+
+func (s *stream) snapshotCheckpointLocked(cp Checkpoint) {
+	if cp == nil {
+		return
+	}
+	m := cp.GetMetric()
+	if m == nil {
+		return
+	}
+	s.checkpointSaveSuccessBase += m.SaveSuccess
+	s.checkpointSaveErrorBase += m.SaveError
+	s.checkpointCorruptedResetBase += m.CorruptedReset
+	if m.SaveSuccess > 0 || m.OffsetWrite > 0 {
+		s.lastCheckpointOffsetWrite = m.OffsetWrite
+	}
+	if m.SaveSuccess > 0 || m.SaveError > 0 || m.OffsetWriteLatency > 0 {
+		s.lastCheckpointWriteLatency = m.OffsetWriteLatency
+	}
+}
+
+func (s *stream) GetMetric() (*Metric, int32) {
+	var unacked int64
+	if s.pendingAcks != nil {
+		unacked = s.pendingAcks.count()
+	}
+	return &Metric{
+		ProcessLatency:       s.processLatencyMs.Load(),
+		DcpLatency:           s.dcpLatencyMs.Load(),
+		Rebalance:            int(s.rebalanceCount.Load()),
+		Rebalancing:          s.rebalancing.Load(),
+		RebalanceDurationMs:  s.rebalanceDurationMs.Load(),
+		UnackedEvents:        unacked,
+		StreamEndOk:          s.streamEndOk.Load(),
+		StreamEndClosed:      s.streamEndClosed.Load(),
+		StreamEndFilterEmpty: s.streamEndFilterEmpty.Load(),
+		StreamEndError:       s.streamEndError.Load(),
+		OSOSnapshots:         s.osoSnapshots.Load(),
+	}, s.activeStreams.Load()
 }
 
 func (s *stream) GetCheckpointMetric() *CheckpointMetric {
 	s.stateMu.RLock()
-	cp := s.checkpoint
-	s.stateMu.RUnlock()
-	if cp == nil {
-		return &CheckpointMetric{}
+	defer s.stateMu.RUnlock()
+
+	m := &CheckpointMetric{
+		OffsetWrite:        s.lastCheckpointOffsetWrite,
+		OffsetWriteLatency: s.lastCheckpointWriteLatency,
+		SaveSuccess:        s.checkpointSaveSuccessBase,
+		SaveError:          s.checkpointSaveErrorBase,
+		CorruptedReset:     s.checkpointCorruptedResetBase,
 	}
-	return cp.GetMetric()
+	if s.checkpoint != nil {
+		if cur := s.checkpoint.GetMetric(); cur != nil {
+			if cur.SaveSuccess > 0 || cur.OffsetWrite > 0 {
+				m.OffsetWrite = cur.OffsetWrite
+			}
+			if cur.SaveSuccess > 0 || cur.SaveError > 0 || cur.OffsetWriteLatency > 0 {
+				m.OffsetWriteLatency = cur.OffsetWriteLatency
+			}
+			m.SaveSuccess += cur.SaveSuccess
+			m.SaveError += cur.SaveError
+			m.CorruptedReset += cur.CorruptedReset
+		}
+	}
+	return m
 }
 
 func (s *stream) unmarkSavedOffsets(saved map[uint16]savedOffset) {
@@ -1313,22 +1459,22 @@ func NewStream(client couchbase.Client,
 ) Stream {
 	reg, _ := couchbase.NewCollectionRegistry(config, nil, collectionIDs)
 	st := &stream{
-		client:             client,
-		metadata:           metadata,
-		consumer:           consumer,
-		config:             config,
-		bucketInfo:         bucketInfo,
-		vBucketDiscovery:   vBucketDiscovery,
-		collectionIDs:      collectionIDs,
-		collectionRegistry: reg,
-		lifecycle:          newStreamLifecycle(),
-		stopCh:             stopCh,
-		closedCh:           make(chan struct{}),
-		eventHandler:       eventHandler,
-		systemEventHandler: models.DefaultSystemEventHandler,
-		metric:             &Metric{},
-		tracerComponent:    tc,
-		pendingAcks:        newPendingAckState(),
+		client:               client,
+		metadata:             metadata,
+		consumer:             consumer,
+		config:               config,
+		bucketInfo:           bucketInfo,
+		vBucketDiscovery:     vBucketDiscovery,
+		collectionIDs:        collectionIDs,
+		collectionRegistry:   reg,
+		lifecycle:            newStreamLifecycle(),
+		stopCh:               stopCh,
+		closedCh:             make(chan struct{}),
+		eventHandler:         eventHandler,
+		systemEventHandler:   models.DefaultSystemEventHandler,
+		observerMetricTotals: make(map[uint16]observerCounterTotals),
+		tracerComponent:      tc,
+		pendingAcks:          newPendingAckState(),
 	}
 
 	if version != nil && version.Lower(couchbase.SrvVer550) {

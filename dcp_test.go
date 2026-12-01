@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/Trendyol/go-dcp/membership"
 	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/stream"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 	"github.com/couchbase/gocbcore/v10"
@@ -670,4 +672,59 @@ func TestDcp_StartVariantsAndPanics(t *testing.T) {
 		}()
 		d.Start()
 	})
+}
+
+type orderRecordingStream struct {
+	stream.Stream
+	mu    *sync.Mutex
+	order *[]string
+}
+
+func (o *orderRecordingStream) Close(_ bool)           { o.record("stream.Close") }
+func (o *orderRecordingStream) StopPermanently(_ bool) { o.record("stream.StopPermanently") }
+func (o *orderRecordingStream) record(step string) {
+	o.mu.Lock()
+	*o.order = append(*o.order, step)
+	o.mu.Unlock()
+}
+
+type orderRecordingVBD struct {
+	stream.VBucketDiscovery
+	mu    *sync.Mutex
+	order *[]string
+}
+
+func (o *orderRecordingVBD) Close() {
+	o.mu.Lock()
+	*o.order = append(*o.order, "vbd.Close")
+	o.mu.Unlock()
+}
+
+func TestDcp_GracefulCloseStopsStreamBeforeClosingMembership(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+	}
+	fc := &fakeDcpClient{numVBuckets: 1}
+	d := newUnitDcp(cfg, fc)
+	d.started = true
+	d.opened = true
+	d.stream = &orderRecordingStream{mu: &mu, order: &order}
+	d.vBucketDiscovery = &orderRecordingVBD{mu: &mu, order: &order}
+
+	d.close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 2 || order[0] != "stream.StopPermanently" || order[1] != "vbd.Close" {
+		t.Fatalf("expected stream stop/checkpoint flush before membership Close, got %v", order)
+	}
+	if !fc.dcpClosed.Load() || !fc.closed.Load() {
+		t.Fatal("expected client DcpClose and Close after membership Close")
+	}
 }

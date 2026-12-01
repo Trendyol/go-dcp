@@ -115,11 +115,11 @@ You can construct a client with:
 | `dcp.connectionTimeout`                  |   time.Duration   |    no    |     1m     | DCP connection timeout.                                                                                                                                                                                                                       |
 | `dcp.maxQueueSize`                       |        int        |    no    |    2048    | Maximum number of DCP requests that can be queued waiting to be sent to a node.                                                                                                                                                               |
 | `dcp.listener.skipUntil`                 |     time.Time     |    no    |  *not set  | Skip events whose timestamp is earlier than this time.                                                                                                                                                                                        |
-| `dcp.group.membership.type`              |      string       |    no    | couchbase  | DCP membership type: `couchbase`, `lilCouchbase`, `kubernetesHa`, `kubernetesStatefulSet`, `static`, or `dynamic`.                                                                                                                            |
+| `dcp.group.membership.type`              |      string       |    no    | couchbase  | DCP membership type: `couchbase`, `kubernetesHa`, `kubernetesStatefulSet`, `static`, or `dynamic`.                                                                                                                                            |
 | `dcp.group.membership.memberNumber`      |        int        |    no    |     1      | 1-based member index (`1 <= memberNumber <= totalMembers`). Used when membership is `static`.                                                                                                                                                 |
 | `dcp.group.membership.totalMembers`      |        int        |    no    |     1      | Total members (`1..4096`). Used when membership is `static` or `kubernetesStatefulSet`.                                                                                                                                                       |
-| `dcp.group.membership.rebalanceDelay`    |   time.Duration   |    no    |    30s     | Delay before applying a detected rebalance. Ignored (forced to `0s`) when membership is `dynamic`.                                                                                                                                            |
-| `dcp.group.membership.config`            | map[string]string |    no    |  *not set  | Key-values for `couchbase` and `lilCouchbase` membership: `expirySeconds` (`120`), `heartbeatInterval` (`10s`), `heartbeatToleranceDuration` (`1m`), `monitorInterval` (`30s`), `timeout` (`30s`).                                            |
+| `dcp.group.membership.rebalanceDelay`    |   time.Duration   |    no    |     5s     | Delay before applying a detected rebalance. Ignored (forced to `0s`) when membership is `dynamic`.                                                                                                                                            |
+| `dcp.group.membership.config`            | map[string]string |    no    |  *not set  | Key-values for `couchbase` membership: `expirySeconds` (`120`), `heartbeatInterval` (`5s`), `heartbeatToleranceDuration` (`15s`), `monitorInterval` (`10s`), `watchInterval` (`1s`), `timeout` (`10s`).                                       |
 | `dcp.config.disableChangeStreams`        |       bool        |    no    |   false    | Set `true` to disable [change history](https://docs.couchbase.com/server/current/learn/data/change-history.html) streams on Couchbase Server 7.2.0+ Magma buckets.                                                                            |
 | `dcp.config.includeXattrs`               |       bool        |    no    |   false    | Set `true` to include Couchbase Extended Attributes (XATTRs) on `DcpMutation` and `DcpDeletion` events (`event.Xattrs`). XATTR framing is automatically stripped so `event.Value` always holds only the clean document body.                  |
 | `dcp.config.disableCompression`          |       bool        |    no    |   false    | Set `true` to disable Snappy wire compression on the DCP connection (enabled by default). Both compressed and uncompressed packets are decoded cleanly across XATTR and non-XATTR modes.                                                      |
@@ -186,6 +186,7 @@ Prometheus metrics are exposed at `metric.path` (default `/metrics`) using an is
 | `cbgo_expiration_total`                | Total number of expirations on a specific vBucket       | `vbId`: vBucket ID                            | Counter    |
 | `cbgo_agent_queue_current`             | Current number of queued items in an agent pipeline     | `address`: node address, `is_dcp`: `true`/`false` | Gauge  |
 | `cbgo_agent_queue_max`                 | Maximum queue capacity of an agent pipeline             | `address`: node address, `is_dcp`: `true`/`false` | Gauge  |
+| `cbgo_stream_rollback_total`           | Total DCP stream rollbacks encountered on `OpenStream`  | N/A                                           | Counter    |
 | `cbgo_seq_no_current`                  | Current acknowledged sequence number on a vBucket       | `vbId`: vBucket ID                            | Gauge      |
 | `cbgo_start_seq_no_current`            | Current snapshot start sequence number on a vBucket     | `vbId`: vBucket ID                            | Gauge      |
 | `cbgo_end_seq_no_current`              | Current snapshot end sequence number on a vBucket       | `vbId`: vBucket ID                            | Gauge      |
@@ -194,16 +195,27 @@ Prometheus metrics are exposed at `metric.path` (default `/metrics`) using an is
 | `cbgo_total_lag_current`               | Sum of sequence number lag across assigned vBuckets     | N/A                                           | Gauge      |
 | `cbgo_process_latency_ms_current`      | Latest consumer event processing latency in ms          | N/A                                           | Gauge      |
 | `cbgo_dcp_latency_ms_current`          | Latest consumed DCP message latency in ms               | N/A                                           | Gauge      |
-| `cbgo_rebalance_current`               | Total number of rebalances                              | N/A                                           | Counter    |
+| `cbgo_rebalance_current`               | Total number of completed rebalances                    | N/A                                           | Counter    |
+| `cbgo_rebalancing_current`             | Whether a rebalance is currently in progress (`1`/`0`)  | N/A                                           | Gauge      |
+| `cbgo_rebalance_duration_ms_current`   | Duration of the last completed rebalance in ms          | N/A                                           | Gauge      |
+| `cbgo_unacked_event_current`           | Current number of delivered events awaiting `Ack()`     | N/A                                           | Gauge      |
+| `cbgo_stream_end_total`                | Total organic DCP stream end events by reason           | `reason`: `ok`/`closed`/`filter_empty`/`error` | Counter   |
+| `cbgo_oso_snapshot_total`              | Total completed OSO backfill snapshots                  | N/A                                           | Counter    |
 | `cbgo_active_stream_current`           | Current number of active vBucket streams                | N/A                                           | Gauge      |
 | `cbgo_total_members_current`           | Total number of members in the consumer group           | N/A                                           | Gauge      |
 | `cbgo_member_number_current`           | 1-based member number of this instance                  | N/A                                           | Gauge      |
-| `cbgo_membership_type_current`         | Active membership type                                  | `type`: membership type                       | Gauge      |
-| `cbgo_vbucket_count_current`           | Number of vBuckets assigned to this member              | N/A                                           | Gauge      |
+| `cbgo_membership_type_current`         | Active membership type (value is always `1`)            | `type`: membership type                       | Gauge      |
+| `cbgo_vbucket_count_current`           | Total number of vBuckets in the bucket                  | N/A                                           | Gauge      |
+| `cbgo_assigned_vbucket_count_current`  | Number of vBuckets assigned to this member              | N/A                                           | Gauge      |
 | `cbgo_vbucket_range_start_current`     | First vBucket ID in this member's assigned range        | N/A                                           | Gauge      |
 | `cbgo_vbucket_range_end_current`       | Last vBucket ID in this member's assigned range         | N/A                                           | Gauge      |
-| `cbgo_offset_write_current`            | Number of dirty vBucket offsets written in last commit         | N/A                                             | Gauge      |
-| `cbgo_offset_write_latency_ms_current` | Latency of the last checkpoint write in ms                     | N/A                                             | Gauge      |
+| `cbgo_membership_dead_pruned_total`    | Total dead member entries pruned (Couchbase membership) | N/A                                           | Counter    |
+| `cbgo_membership_self_reregister_total`| Total self re-registrations after eviction/missing doc  | N/A                                           | Counter    |
+| `cbgo_membership_error_total`          | Total Couchbase membership operation errors by op       | `op`: `heartbeat`/`monitor`/`prune`/`register`| Counter    |
+| `cbgo_offset_write_current`            | Number of dirty vBucket offsets written in last commit  | N/A                                           | Gauge      |
+| `cbgo_offset_write_latency_ms_current` | Latency of the last checkpoint write attempt in ms      | N/A                                           | Gauge      |
+| `cbgo_checkpoint_save_total`           | Total checkpoint save attempts by status                | `status`: `success`/`error`                   | Counter    |
+| `cbgo_checkpoint_corrupted_reset_total`| Total corrupted checkpoint resets to seqNo 0            | N/A                                           | Counter    |
 | `cbgo_collection_event_total`          | Cluster-deduplicated scope & collection lifecycle event counts | `type`: `collection_created`/`deleted`/`flushed`/`modified`, `scope_created`/`deleted` | Counter    |
 | `cbgo_collection_manifest_uid_current` | Latest observed Couchbase collection manifest UID              | N/A                                             | Gauge      |
 | `cbgo_active_collection_count_current` | Current number of active tracked collections                   | N/A                                             | Gauge      |
@@ -232,7 +244,6 @@ Prometheus metrics are exposed at `metric.path` (default `/metrics`) using an is
 - [kubernetesHa membership config](example/config_k8s_leader_election.yml)
 - [static membership config](example/config_static.yml)
 - [dynamic membership config](example/config_dynamic.yml)
-- [lilCouchbase membership config](example/config_lil_couchbase.yml)
 
 ### Testing
 
@@ -240,7 +251,7 @@ Prometheus metrics are exposed at `metric.path` (default `/metrics`) using an is
   ```sh
   make test
   ```
-- **Live 3-node Couchbase integration tests** (stop/resume, finite mode, dynamic/couchbase/lilCouchbase membership, rebalance, rollback, hard & graceful failover, collections/deletions/expirations, ephemeral buckets, async batching):
+- **Live 3-node Couchbase integration tests** (stop/resume, finite mode, dynamic/couchbase membership, rebalance, rollback, hard & graceful failover, collections/deletions/expirations, ephemeral buckets, async batching):
   ```sh
   make create-cluster version=7.6.5
   cd test/integration && CB_REQUIRE_CLUSTER=true go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .

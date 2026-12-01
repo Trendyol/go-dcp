@@ -3,6 +3,7 @@ package couchbase
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,18 +39,80 @@ func newFastMembershipConfig() *config.Dcp {
 	}
 }
 
-func runMembershipLifecycleTest(
-	t *testing.T,
-	setup func(*testing.T),
-	ctor func(*config.Dcp, Client, EventBus.Bus) membership.Membership,
-) {
+type cbMembershipStore struct {
+	mu     sync.Mutex
+	allMap map[string]Instance
+	cas    atomic.Uint64
+}
+
+func (s *cbMembershipStore) createPath(path, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := string(path)
+	if strings.HasSuffix(p, "."+_heartbeatPath) {
+		id := strings.TrimSuffix(p, "."+_heartbeatPath)
+		inst, ok := s.allMap[id]
+		if !ok {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+		}
+		var hb int64
+		_ = sonic.Unmarshal(value, &hb)
+		inst.HeartbeatTime = hb
+		s.allMap[id] = inst
+		s.cas.Add(1)
+		return nil
+	}
+	var inst Instance
+	_ = sonic.Unmarshal(value, &inst)
+	s.allMap[p] = inst
+	s.cas.Add(1)
+	return nil
+}
+
+func (s *cbMembershipStore) deletePath(path []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := string(path)
+	if _, ok := s.allMap[p]; !ok {
+		return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+	}
+	delete(s.allMap, p)
+	s.cas.Add(1)
+	return nil
+}
+
+func setupCBMembershipDocOps(t *testing.T) *cbMembershipStore {
 	t.Helper()
+	deadID := "dead-peer"
+	s := &cbMembershipStore{
+		allMap: map[string]Instance{
+			deadID: {ID: &deadID, Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1},
+		},
+	}
+	s.cas.Store(1)
+
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path, value []byte, _ memd.SubdocDocFlag) error {
+		return s.createPath(path, value)
+	}
+	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path []byte) error {
+		return s.deletePath(path)
+	}
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		b, _ := sonic.Marshal(s.allMap)
+		return &gocbcore.GetResult{Value: b, Cas: gocbcore.Cas(s.cas.Load())}, nil
+	}
+	return s
+}
+
+func TestCBMembership_LifecycleAndRebalance(t *testing.T) {
 	restoreDocOps(t)
-	setup(t)
+	store := setupCBMembershipDocOps(t)
 
 	bus := EventBus.New()
 	cfg := newFastMembershipConfig()
-	m := ctor(cfg, &mockClient{}, bus)
+	m := NewCBMembership(cfg, &mockClient{}, bus)
 
 	infoCh := make(chan *membership.Model, 1)
 	go func() {
@@ -72,301 +135,104 @@ func runMembershipLifecycleTest(
 	time.Sleep(30 * time.Millisecond)
 	m.Close()
 	m.Close()
-}
 
-type cbMembershipStore struct {
-	mu       sync.Mutex
-	indexMap map[string]int64
-	docs     map[string][]byte
-	cas      atomic.Uint64
-}
-
-func setupCBMembershipDocOps(t *testing.T) {
-	t.Helper()
-	s := &cbMembershipStore{
-		indexMap: map[string]int64{"dead-peer": 1, "missing-peer": 2},
-		docs:     map[string][]byte{},
-	}
-	s.cas.Store(1)
-	s.docs["dead-peer"], _ = sonic.Marshal(Instance{Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1})
-
-	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path, value []byte, _ memd.SubdocDocFlag) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		var joinTime int64
-		_ = sonic.Unmarshal(value, &joinTime)
-		s.indexMap[string(path[1:len(path)-1])] = joinTime
-		return nil
-	}
-	createDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id, value []byte, _, _ uint32) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.docs[string(id)] = append([]byte(nil), value...)
-		return nil
-	}
-	updateDocumentFn = func(
-		_ context.Context, _ *gocbcore.Agent, _, _ string, id, value []byte, _ uint32, expectedCas *gocbcore.Cas,
-	) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if expectedCas != nil {
-			var updated map[string]int64
-			_ = sonic.Unmarshal(value, &updated)
-			s.indexMap = updated
-			s.cas.Add(1)
-			return nil
-		}
-		if _, ok := s.docs[string(id)]; !ok {
-			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
-		}
-		s.docs[string(id)] = append([]byte(nil), value...)
-		return nil
-	}
-	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) (*gocbcore.GetResult, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if string(id) == helpers.Prefix+"test-grp:"+_type+":all" {
-			b, _ := sonic.Marshal(s.indexMap)
-			return &gocbcore.GetResult{Value: b, Cas: gocbcore.Cas(s.cas.Load())}, nil
-		}
-		val, ok := s.docs[string(id)]
-		if !ok {
-			return nil, &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
-		}
-		return &gocbcore.GetResult{Value: append([]byte(nil), val...), Cas: 1}, nil
+	// Verify dead peer was pruned and self was deregistered cleanly on Close().
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.allMap) != 0 {
+		t.Fatalf("expected empty membership map after Close deregistration, got %v", store.allMap)
 	}
 }
 
-func TestCBMembership_LifecycleAndRebalance(t *testing.T) {
-	runMembershipLifecycleTest(t, setupCBMembershipDocOps, NewCBMembership)
-}
-
-func TestCBMembership_EdgeCases(t *testing.T) {
-	restoreDocOps(t)
-
-	cfg := newFastMembershipConfig()
-	cbm := &cbMembership{
+func newTestCBMembership(cfg *config.Dcp, bus EventBus.Bus) *cbMembership {
+	return &cbMembership{
 		id:               []byte("self"),
+		heartbeatPath:    buildHeartbeatPath([]byte("self")),
 		instanceAll:      []byte("all"),
 		client:           &mockClient{},
-		bus:              EventBus.New(),
+		bus:              bus,
 		membershipConfig: cfg.GetCouchbaseMembership(),
 		config:           cfg,
 		infoChan:         make(chan struct{}),
 		stopCh:           make(chan struct{}),
-	}
-
-	// isClusterChanged comparisons
-	idA, idB := "a", "b"
-	cbm.lastActiveInstances = []Instance{{ID: &idA}}
-	if cbm.isClusterChanged([]Instance{{ID: &idA}}) {
-		t.Fatal("expected unchanged cluster")
-	}
-	if !cbm.isClusterChanged([]Instance{{ID: &idB}}) {
-		t.Fatal("expected changed cluster for different ID")
-	}
-
-	// monitor handles get error and invalid JSON gracefully.
-	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
-		return nil, errors.New("get fail")
-	}
-	cbm.monitor()
-
-	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
-		return &gocbcore.GetResult{Value: []byte("{bad-json")}, nil
-	}
-	cbm.monitor()
-
-	// heartbeat error logged without panic, and KeyNotFound triggers self re-registration.
-	var reRegistered atomic.Bool
-	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
-		reRegistered.Store(true)
-		return nil
-	}
-	createDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _, _ uint32) error {
-		return nil
-	}
-	updateDocumentFn = func(
-		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
-	) error {
-		return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
-	}
-	cbm.heartbeat()
-	if !reRegistered.Load() {
-		t.Fatal("expected heartbeat StatusKeyNotFound to re-register self")
-	}
-
-	// rebalance with self missing triggers re-registration instead of crashing monitor goroutine.
-	reRegistered.Store(false)
-	cbm.rebalance([]Instance{{ID: &idA}})
-	if !reRegistered.Load() {
-		t.Fatal("expected missing self in rebalance to trigger re-registration")
+		triggerMonitorCh: make(chan struct{}, 1),
 	}
 }
 
-func TestCBMembership_BoundedCasRetriesAndConcurrentRegister(t *testing.T) {
-	restoreDocOps(t)
-	cfg := newFastMembershipConfig()
-	cbm := &cbMembership{
-		id:               []byte("self"),
-		instanceAll:      []byte("all"),
-		client:           &mockClient{},
-		bus:              EventBus.New(),
-		membershipConfig: cfg.GetCouchbaseMembership(),
-		config:           cfg,
-		infoChan:         make(chan struct{}),
-		stopCh:           make(chan struct{}),
-	}
-
-	// Include a dead peer so updateIndex is actually needed and triggers CAS contention.
-	var casAttempts atomic.Int32
-	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) (*gocbcore.GetResult, error) {
-		now := time.Now().UnixNano()
-		if string(id) == "all" {
-			b, _ := sonic.Marshal(map[string]int64{"self": now, "dead": 1})
-			return &gocbcore.GetResult{Value: b, Cas: 1}, nil
-		}
-		if string(id) == "dead" {
-			b, _ := sonic.Marshal(Instance{Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1})
-			return &gocbcore.GetResult{Value: b, Cas: 1}, nil
-		}
-		b, _ := sonic.Marshal(Instance{Type: _type, HeartbeatTime: now, ClusterJoinTime: now})
-		return &gocbcore.GetResult{Value: b, Cas: 1}, nil
-	}
-	updateDocumentFn = func(
-		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
-	) error {
-		casAttempts.Add(1)
-		return gocbcore.ErrCasMismatch
-	}
-	cbm.monitor()
-	if casAttempts.Load() != maxMembershipCasRetries {
-		t.Fatalf("expected %d bounded CAS retries, got %d", maxMembershipCasRetries, casAttempts.Load())
-	}
-
-	// Concurrent heartbeat and registerSelf must be race-free on clusterJoinTime.
-	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
-		return nil
-	}
-	updateDocumentFn = func(
-		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
-	) error {
-		return nil
-	}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for range 20 {
-			cbm.heartbeat()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for range 20 {
-			_ = cbm.registerSelf()
-		}
-	}()
-	wg.Wait()
-}
-
-func setupLilMembershipDocOps(t *testing.T) {
-	t.Helper()
-	var mu sync.Mutex
-	allMap := map[string]Instance{}
-	var cas atomic.Uint64
-	cas.Store(1)
-	var casMismatchOnce atomic.Bool
-	casMismatchOnce.Store(true)
-
-	deadID := "dead-lil"
-	allMap[deadID] = Instance{ID: &deadID, Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1}
-
-	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path, value []byte, _ memd.SubdocDocFlag) error {
-		mu.Lock()
-		defer mu.Unlock()
-		p := string(path)
-		if len(p) > len(_heartbeatPath)+1 && p[len(p)-len(_heartbeatPath)-1:] == "."+_heartbeatPath {
-			id := p[:len(p)-len(_heartbeatPath)-1]
-			var hb int64
-			_ = sonic.Unmarshal(value, &hb)
-			if inst, ok := allMap[id]; ok {
-				inst.HeartbeatTime = hb
-				allMap[id] = inst
-			}
-			return nil
-		}
-		var inst Instance
-		_ = sonic.Unmarshal(value, &inst)
-		allMap[p] = inst
-		return nil
-	}
-	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		b, _ := sonic.Marshal(allMap)
-		return &gocbcore.GetResult{Value: b, Cas: gocbcore.Cas(cas.Load())}, nil
-	}
-	updateDocumentFn = func(
-		_ context.Context, _ *gocbcore.Agent, _, _ string, _, value []byte, _ uint32, _ *gocbcore.Cas,
-	) error {
-		if casMismatchOnce.CompareAndSwap(true, false) {
-			return gocbcore.ErrCasMismatch
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		var updated map[string]Instance
-		_ = sonic.Unmarshal(value, &updated)
-		allMap = updated
-		cas.Add(1)
-		return nil
-	}
-}
-
-func TestLilCBMembership_Lifecycle(t *testing.T) {
-	runMembershipLifecycleTest(t, setupLilMembershipDocOps, NewLilCBMembership)
-}
-
-func TestLilCBMembership_EdgeCases(t *testing.T) {
+func TestCBMembership_HeartbeatAndSelfEvictionWakeup(t *testing.T) {
 	restoreDocOps(t)
 
-	cfg := newFastMembershipConfig()
-	l := &lilCbMembership{
-		id:               []byte("self"),
-		instanceAll:      []byte("all"),
-		client:           &mockClient{},
-		bus:              EventBus.New(),
-		membershipConfig: cfg.GetCouchbaseMembership(),
-		config:           cfg,
-		infoChan:         make(chan struct{}),
-		stopCh:           make(chan struct{}),
-	}
-
-	idA, idB := "a", "b"
-	l.lastActiveInstances = []Instance{{ID: &idA}}
-	if l.isClusterChanged([]Instance{{ID: &idA}}) || !l.isClusterChanged([]Instance{{ID: &idB}}) {
-		t.Fatal("unexpected isClusterChanged result")
-	}
+	cbm := newTestCBMembership(newFastMembershipConfig(), EventBus.New())
 
 	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
 		return errors.New("hb fail")
 	}
-	l.heartbeat()
+	cbm.heartbeat()
+
+	var reReg atomic.Bool
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, path, _ []byte, _ memd.SubdocDocFlag) error {
+		if strings.HasSuffix(string(path), "."+_heartbeatPath) {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+		}
+		reReg.Store(true)
+		return nil
+	}
+	cbm.heartbeat()
+	if !reReg.Load() {
+		t.Fatal("expected heartbeat StatusSubDocPathNotFound to re-register self")
+	}
+	select {
+	case <-cbm.triggerMonitorCh:
+	default:
+		t.Fatal("expected heartbeat re-registration to trigger immediate monitor wakeup")
+	}
+
+	// Missing self triggers re-registration + immediate monitor wakeup once (without tight-looping).
+	idA := "a"
+	reReg.Store(false)
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		reReg.Store(true)
+		return nil
+	}
+	cbm.rebalance([]Instance{{ID: &idA}})
+	if !reReg.Load() {
+		t.Fatal("expected missing self in rebalance to trigger re-registration")
+	}
+	select {
+	case <-cbm.triggerMonitorCh:
+	default:
+		t.Fatal("expected first self-missing rebalance to trigger immediate monitor wakeup")
+	}
+	cbm.rebalance([]Instance{{ID: &idA}})
+	select {
+	case <-cbm.triggerMonitorCh:
+		t.Fatal("expected consecutive self-missing rebalance to back off to watch ticker")
+	default:
+	}
+}
+
+func TestCBMembership_MonitorEdgeCases(t *testing.T) {
+	restoreDocOps(t)
+
+	cbm := newTestCBMembership(newFastMembershipConfig(), EventBus.New())
+
+	idA, idB := "a", "b"
+	cbm.lastActiveInstances = []Instance{{ID: &idA}}
+	if cbm.isClusterChanged([]Instance{{ID: &idA}}) || !cbm.isClusterChanged([]Instance{{ID: &idB}}) {
+		t.Fatal("unexpected isClusterChanged result")
+	}
 
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
 		return nil, errors.New("get fail")
 	}
-	l.monitor()
-
+	cbm.monitor()
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
 		return &gocbcore.GetResult{Value: []byte("{bad")}, nil
 	}
-	l.monitor()
+	cbm.monitor()
 
-	// Missing "id" / null "id" in lil index JSON must not panic.
 	now := time.Now().UnixNano()
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
-		// Two entries with identical ClusterJoinTime and missing/null ID fields.
 		raw := map[string]Instance{
 			"b-peer": {ID: nil, Type: _type, HeartbeatTime: now, ClusterJoinTime: 100},
 			"self":   {ID: nil, Type: _type, HeartbeatTime: now, ClusterJoinTime: 100},
@@ -374,60 +240,264 @@ func TestLilCBMembership_EdgeCases(t *testing.T) {
 		b, _ := sonic.Marshal(raw)
 		return &gocbcore.GetResult{Value: b, Cas: 1}, nil
 	}
-	updateDocumentFn = func(
-		_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ uint32, _ *gocbcore.Cas,
-	) error {
-		return nil
-	}
-	l.monitor()
+	cbm.monitor()
+}
 
-	// Missing self triggers re-registration without panicking.
-	var reReg atomic.Bool
-	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
-		reReg.Store(true)
+func TestCBMembership_LockFreePruning(t *testing.T) {
+	restoreDocOps(t)
+
+	bus := EventBus.New()
+	cbm := newTestCBMembership(newFastMembershipConfig(), bus)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
+
+	var deletedPaths sync.Map
+	now := time.Now().UnixNano()
+	allMap := map[string]Instance{
+		"self":   {Type: _type, HeartbeatTime: now, ClusterJoinTime: now - 100},
+		"dead-1": {Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1},
+		"dead-2": {Type: _type, HeartbeatTime: 1, ClusterJoinTime: 2},
+	}
+
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		b, _ := sonic.Marshal(allMap)
+		return &gocbcore.GetResult{Value: b, Cas: 1}, nil
+	}
+	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path []byte) error {
+		key := string(path)
+		deletedPaths.Store(key, true)
+		if key == "dead-1" {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+		}
 		return nil
 	}
-	l.rebalance([]Instance{{ID: &idA}})
-	if !reReg.Load() {
-		t.Fatal("expected lil rebalance to re-register self when missing")
+
+	cbm.monitor()
+	if _, ok := deletedPaths.Load("dead-1"); !ok {
+		t.Fatal("expected dead-1 to be pruned via deletePathFn")
+	}
+	if _, ok := deletedPaths.Load("dead-2"); !ok {
+		t.Fatal("expected dead-2 to be pruned via deletePathFn")
+	}
+	if info := cbm.getInfo(); info == nil || info.TotalMembers != 1 || info.MemberNumber != 1 {
+		t.Fatalf("expected rebalance to (1,1) after pruning, got %+v", info)
+	}
+
+	// Non-benign prune error must not advance lastIndexCas.
+	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
+		return errors.New("transient kv timeout")
+	}
+	cbm.lastIndexCas = 99
+	cbm.monitor()
+	if cbm.lastIndexCas != 99 {
+		t.Fatalf("expected failed prune not to advance lastIndexCas, got %d", cbm.lastIndexCas)
 	}
 }
 
-func TestLilCBMembership_CloseUnblocksGetInfoAndEmptyIndex(t *testing.T) {
+func TestCBMembership_FastCasWatchSkipsParseAndTriggersOnChange(t *testing.T) {
 	restoreDocOps(t)
 
-	// Empty filteredInstances on startup triggers registerSelf instead of hanging forever.
+	cfg := newFastMembershipConfig()
+	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipMonitorIntervalConfig] = "10s"
+	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipHeartbeatIntervalConfig] = "1s"
+	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipHeartbeatToleranceConfig] = "10s"
+
+	bus := EventBus.New()
+	cbm := newTestCBMembership(cfg, bus)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
+
+	now := time.Now().UnixNano()
+	allMap := map[string]Instance{
+		"self": {Type: _type, HeartbeatTime: now, ClusterJoinTime: now - 100},
+	}
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		b, _ := sonic.Marshal(allMap)
+		return &gocbcore.GetResult{Value: b, Cas: 10}, nil
+	}
+	cbm.monitor()
+	if cbm.lastIndexCas != 10 {
+		t.Fatalf("expected lastIndexCas=10, got %d", cbm.lastIndexCas)
+	}
+
+	// Corrupt body while keeping identical CAS to prove fast path skips JSON unmarshal.
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: []byte("{not-parsed-on-fast-path"), Cas: 10}, nil
+	}
+	cbm.monitor()
+
+	// New peer joins and bumps CAS -> immediately detected!
+	allMap["peer-2"] = Instance{Type: _type, HeartbeatTime: now, ClusterJoinTime: now}
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		b, _ := sonic.Marshal(allMap)
+		return &gocbcore.GetResult{Value: b, Cas: 11}, nil
+	}
+	cbm.monitor()
+	if info := cbm.getInfo(); info == nil || info.TotalMembers != 2 {
+		t.Fatalf("expected immediate detection of peer-2 (TotalMembers=2), got %+v", info)
+	}
+}
+
+func TestCBMembership_CloseUnblocksGetInfoAndEmptyIndex(t *testing.T) {
+	restoreDocOps(t)
+
 	var reReg atomic.Bool
 	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
 		reReg.Store(true)
 		return nil
+	}
+	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
+		return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
 	}
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
 		return &gocbcore.GetResult{Value: []byte(`{}`), Cas: 1}, nil
 	}
-	cfg := newFastMembershipConfig()
-	l := &lilCbMembership{
-		id:               []byte("self"),
-		instanceAll:      []byte("all"),
-		client:           &mockClient{},
-		bus:              EventBus.New(),
-		membershipConfig: cfg.GetCouchbaseMembership(),
-		config:           cfg,
-		infoChan:         make(chan struct{}),
-		stopCh:           make(chan struct{}),
-	}
-	l.monitor()
+	cbm := newTestCBMembership(newFastMembershipConfig(), EventBus.New())
+	cbm.monitor()
 	if !reReg.Load() {
 		t.Fatal("expected empty instanceAll to trigger self re-registration")
 	}
 
 	gotCh := make(chan *membership.Model, 1)
-	go func() { gotCh <- l.GetInfo() }()
+	go func() { gotCh <- cbm.GetInfo() }()
 	time.Sleep(10 * time.Millisecond)
-	l.Close()
+	cbm.Close()
 	select {
 	case <-gotCh:
 	case <-time.After(time.Second):
-		t.Fatal("lilCbMembership.GetInfo deadlocked on Close")
+		t.Fatal("cbMembership.GetInfo deadlocked on Close")
+	}
+}
+
+func TestMembershipTimingHelpersAndDeletePathNilAgent(t *testing.T) {
+	if err := DeletePath(context.Background(), nil, "_default", "_default", []byte("doc"), []byte("path")); !errors.Is(err, errNilAgent) {
+		t.Fatalf("expected errNilAgent from DeletePath, got %v", err)
+	}
+
+	if got := effectiveWatchInterval(&config.CouchbaseMembership{MonitorInterval: 30 * time.Second}); got != time.Second {
+		t.Fatalf("expected 1s default watchInterval for 30s monitorInterval, got %s", got)
+	}
+	if got := effectiveWatchInterval(&config.CouchbaseMembership{MonitorInterval: 200 * time.Millisecond}); got != 200*time.Millisecond {
+		t.Fatalf("expected watchInterval capped by monitorInterval (200ms), got %s", got)
+	}
+	if got := effectiveWatchInterval(&config.CouchbaseMembership{
+		MonitorInterval: 30 * time.Second,
+		WatchInterval:   250 * time.Millisecond,
+	}); got != 250*time.Millisecond {
+		t.Fatalf("expected explicit watchInterval 250ms, got %s", got)
+	}
+	if got := effectiveWatchInterval(&config.CouchbaseMembership{
+		MonitorInterval: 2 * time.Second,
+		WatchInterval:   5 * time.Second,
+	}); got != 2*time.Second {
+		t.Fatalf("expected watchInterval capped by monitorInterval (2s), got %s", got)
+	}
+
+	if got := effectiveStartupDelay(30*time.Second, time.Second, false); got != time.Second {
+		t.Fatalf("expected 1s solo startupDelay, got %s", got)
+	}
+	if got := effectiveStartupDelay(30*time.Second, time.Second, true); got != 2*time.Second {
+		t.Fatalf("expected 2s peer-join startupDelay, got %s", got)
+	}
+	if got := effectiveStartupDelay(500*time.Millisecond, time.Second, true); got != 500*time.Millisecond {
+		t.Fatalf("expected startupDelay capped by rebalanceDelay (500ms), got %s", got)
+	}
+	if got := effectiveStartupDelay(0, time.Second, true); got != 0 {
+		t.Fatalf("expected 0 startupDelay when rebalanceDelay=0, got %s", got)
+	}
+}
+
+func TestCBMembership_HeartbeatMetrics(t *testing.T) {
+	restoreDocOps(t)
+
+	cbm := newTestCBMembership(newFastMembershipConfig(), EventBus.New())
+
+	// 1. Heartbeat generic error -> ErrorHeartbeat++
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		return errors.New("kv temp fail")
+	}
+	cbm.heartbeat()
+	if got := cbm.GetMetric().ErrorHeartbeat; got != 1 {
+		t.Fatalf("ErrorHeartbeat = %d, want 1", got)
+	}
+
+	// 2. Heartbeat path-not-found -> registerSelf fails -> ErrorRegister++
+	calls := 0
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		calls++
+		if calls == 1 {
+			return gocbcore.ErrPathNotFound
+		}
+		return errors.New("register fail")
+	}
+	cbm.heartbeat()
+	if m := cbm.GetMetric(); m.ErrorRegister != 1 || m.SelfReregister != 0 {
+		t.Fatalf("unexpected metric after failed reregister: %+v", m)
+	}
+
+	// 3. Heartbeat path-not-found -> registerSelf succeeds -> SelfReregister++
+	calls = 0
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		calls++
+		if calls == 1 {
+			return gocbcore.ErrPathNotFound
+		}
+		return nil
+	}
+	cbm.heartbeat()
+	if got := cbm.GetMetric().SelfReregister; got != 1 {
+		t.Fatalf("SelfReregister = %d, want 1", got)
+	}
+}
+
+func TestCBMembership_MonitorMetrics(t *testing.T) {
+	restoreDocOps(t)
+
+	cbm := newTestCBMembership(newFastMembershipConfig(), EventBus.New())
+	now := time.Now().UnixNano()
+	deadTs := now - int64(time.Minute)
+
+	// 1. Monitor get error -> ErrorMonitor++
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return nil, errors.New("get fail")
+	}
+	cbm.monitor()
+	if got := cbm.GetMetric().ErrorMonitor; got != 1 {
+		t.Fatalf("ErrorMonitor = %d, want 1", got)
+	}
+
+	// 2. Monitor prune error -> ErrorPrune++, then prune success -> DeadPruned += 2
+	docBytes, _ := sonic.Marshal(map[string]Instance{
+		string(cbm.id): {HeartbeatTime: now, ClusterJoinTime: now},
+		"dead-1":       {HeartbeatTime: deadTs, ClusterJoinTime: deadTs},
+		"dead-2":       {HeartbeatTime: deadTs, ClusterJoinTime: deadTs},
+	})
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: docBytes, Cas: 10}, nil
+	}
+	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
+		return errors.New("delete fail")
+	}
+	cbm.monitor()
+	if m := cbm.GetMetric(); m.ErrorPrune != 1 || m.DeadPruned != 0 {
+		t.Fatalf("unexpected metric after prune fail: %+v", m)
+	}
+
+	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
+		return nil
+	}
+	cbm.monitor()
+	if m := cbm.GetMetric(); m.DeadPruned != 2 {
+		t.Fatalf("DeadPruned = %d, want 2", m.DeadPruned)
+	}
+
+	// 3. Self missing from doc -> monitor rebalance re-registers self -> SelfReregister++
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		return nil
+	}
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: []byte(`{}`), Cas: 11}, nil
+	}
+	cbm.monitor()
+	if got := cbm.GetMetric().SelfReregister; got != 1 {
+		t.Fatalf("SelfReregister = %d, want 1", got)
 	}
 }

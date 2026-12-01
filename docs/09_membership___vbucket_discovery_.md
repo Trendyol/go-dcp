@@ -24,7 +24,7 @@ Configure membership under `dcp.group.membership` (defaults to `type: couchbase`
 
 ### 1. `couchbase` (Default)
 
-Instances coordinate dynamically using heartbeat documents in Couchbase metadata (see our [deep-dive article](https://medium.com/trendyol-tech/a-deep-dive-into-the-custom-membership-algorithm-of-go-couchbase-connectors-574f7314e35d)). Each instance writes a heartbeat document and periodically monitors all active group instances, sorting them to derive `MemberNumber`/`TotalMembers` and publishing membership changes on the internal event bus when members join or expire.
+Instances coordinate dynamically using a **single** Couchbase metadata document (`_connector:cbgo:<group>:instance:members`) updated with atomic sub-document operations (`couchbase/membership.go`). Each instance writes and refreshes its entry via sub-document `DictSet`, watches the document CAS at `watchInterval` (auto-defaulting to `min(monitorInterval, 1s)`) with a CAS-skip fast path, prunes expired peers via lock-free sub-document deletes (avoiding CAS storms across concurrent heartbeats and peers), and deregisters itself cleanly on `Close()` after stream checkpoints are flushed. Requires Couchbase metadata connectivity (note: checkpoints themselves can still use `couchbase`, `file`, or `noop` metadata).
 
 ```yaml
 dcp:
@@ -32,13 +32,14 @@ dcp:
     name: auto-scaling-group
     membership:
       type: couchbase
-      rebalanceDelay: 30s
+      rebalanceDelay: 5s
       config:
-        expirySeconds: "120"              # Heartbeat document TTL (default: 120)
-        heartbeatInterval: "10s"          # Heartbeat update interval (default: 10s)
-        heartbeatToleranceDuration: "1m"  # Grace period before dead member eviction (default: 1m)
-        monitorInterval: "30s"            # Member list poll interval (default: 30s)
-        timeout: "30s"                    # KV timeout for membership ops (default: 30s)
+        expirySeconds: "120"              # Retained for config compatibility (default: 120)
+        heartbeatInterval: "5s"           # Heartbeat update interval (default: 5s)
+        heartbeatToleranceDuration: "15s" # Grace period before dead member eviction (default: 15s)
+        monitorInterval: "10s"            # Full safety-belt poll interval (default: 10s)
+        watchInterval: "1s"               # Fast index CAS watch interval (default: 1s, capped by monitorInterval)
+        timeout: "10s"                    # KV timeout for membership ops (default: 10s)
 
 metadata:
   type: couchbase
@@ -48,23 +49,7 @@ metadata:
     collection: _default
 ```
 
-### 2. `lilCouchbase`
-
-A lightweight Couchbase-backed membership algorithm (`couchbase/lil_membership.go`) that stores all active member heartbeats inside a **single** Couchbase document using sub-document operations instead of separate per-instance documents. It uses the exact same `dcp.group.membership.config` keys (`expirySeconds`, `heartbeatInterval`, `heartbeatToleranceDuration`, `monitorInterval`, `timeout`) and requires Couchbase metadata connectivity (note: checkpoints themselves can still use `couchbase`, `file`, or `noop` metadata).
-
-```yaml
-dcp:
-  group:
-    name: auto-scaling-group
-    membership:
-      type: lilCouchbase
-      config:
-        heartbeatInterval: "10s"
-        heartbeatToleranceDuration: "1m"
-        monitorInterval: "30s"
-```
-
-### 3. `static`
+### 2. `static`
 
 Fixed assignment for single-instance deployments, testing, or externally templated configs. You specify `memberNumber` and `totalMembers` (which can also be overridden at runtime via `GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER` and `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS`). No dynamic discovery occurs.
 
@@ -78,7 +63,7 @@ dcp:
       memberNumber: 1
 ```
 
-### 4. `dynamic`
+### 3. `dynamic`
 
 External controller mode (`membership/dynamic_membership.go`). The client receives its `(memberNumber, totalMembers)` assignment via the HTTP API endpoint `PUT /membership/info` (see [Chapter 10: API](10_api_.md)). `rebalanceDelay` is automatically set to `0s` for immediate rebalancing when an update arrives.
 
@@ -93,7 +78,7 @@ api:
   port: 8080
 ```
 
-### 5. `kubernetesStatefulSet`
+### 4. `kubernetesStatefulSet`
 
 Designed for Kubernetes StatefulSets (`kubernetes/stateful_set_membership.go`). Reads `POD_NAME` (falling back to `os.Hostname()`), parses the trailing pod ordinal (`<name>-<ordinal>`), computes `memberNumber = ordinal + 1`, and uses the configured `totalMembers` (or `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS`).
 
@@ -106,7 +91,7 @@ dcp:
       totalMembers: 3
 ```
 
-### 6. `kubernetesHa`
+### 5. `kubernetesHa`
 
 High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). Uses Kubernetes `Lease` leader election together with an internal RPC service discovery server (`leaderElection.rpc.port`, default `8081`) so the elected leader tracks active followers and broadcasts membership assignments across the group. Reads `POD_NAME` and `POD_NAMESPACE` (falling back to hostname and in-cluster namespace).
 
@@ -141,7 +126,7 @@ sequenceDiagram
     Participant Stream as Stream
 
     DcpClient->>VbDiscovery: NewVBucketDiscovery(client, config, vBuckets, bus)
-    VbDiscovery->>Membership: Create selected Membership (couchbase, lilCouchbase, static, dynamic, k8s...)
+    VbDiscovery->>Membership: Create selected Membership (couchbase, static, dynamic, k8s...)
 
     DcpClient->>Stream: Open()
     Stream->>VbDiscovery: Get()
@@ -162,12 +147,12 @@ sequenceDiagram
 Key implementation details:
 
 *   **`Membership` interface (`membership/membership.go`):** Exposes `GetInfo() *Model` and `Close()`.
-*   **`VBucketDiscovery` (`stream/vbucket_discovery.go`):** Calls `membership.GetInfo()`, slices the vBucket list, and updates Prometheus discovery metrics (`cbgo_total_members_current`, `cbgo_member_number_current`, `cbgo_membership_type_current`, `cbgo_vbucket_count_current`, `cbgo_vbucket_range_start_current`, `cbgo_vbucket_range_end_current`).
+*   **`VBucketDiscovery` (`stream/vbucket_discovery.go`):** Calls `membership.GetInfo()`, slices the vBucket list, and updates Prometheus discovery metrics (`cbgo_total_members_current`, `cbgo_member_number_current`, `cbgo_membership_type_current`, `cbgo_vbucket_count_current`, `cbgo_assigned_vbucket_count_current`, `cbgo_vbucket_range_start_current`, `cbgo_vbucket_range_end_current`) plus Couchbase membership health counters (`cbgo_membership_dead_pruned_total`, `cbgo_membership_self_reregister_total`, `cbgo_membership_error_total`).
 *   **Safe rebalancing (`stream/stream.go`):** When `Rebalance()` runs, `go-dcp` flushes dirty checkpoints, shuts down the previous stream generation (invalidating stale stream-end callbacks via `streamLifecycle`), queries `vBucketDiscovery.Get()` for the new slice, loads checkpoints for the newly assigned vBuckets, and opens the new streams.
 
 ## Conclusion
 
-**Membership / VBucket Discovery** lets you scale `go-dcp` horizontally across static, externally orchestrated (`dynamic`), Couchbase-coordinated (`couchbase`, `lilCouchbase`), or Kubernetes-native (`kubernetesStatefulSet`, `kubernetesHa`) deployments with automatic vBucket partitioning and rebalancing.
+**Membership / VBucket Discovery** lets you scale `go-dcp` horizontally across static, externally orchestrated (`dynamic`), Couchbase-coordinated (`couchbase`), or Kubernetes-native (`kubernetesStatefulSet`, `kubernetesHa`) deployments with automatic vBucket partitioning and rebalancing.
 
 In the final chapter, let's look at the built-in HTTP **API** and Prometheus metrics.
 

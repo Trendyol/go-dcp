@@ -1153,3 +1153,108 @@ func TestStream_OSOSnapshot_DisconnectMidSnapshotResumesFromY(t *testing.T) {
 		t.Fatalf("after mid-OSO disconnect offset must stay at Y=0 for safe resume, got %d", off.SeqNo)
 	}
 }
+
+func TestStream_LatencyClampUnackedAndStreamEndMetrics(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	var heldCtxs []*models.ListenerContext
+	st.consumer = &asyncTestConsumer{
+		onEvent: func(ctx *models.ListenerContext) {
+			heldCtxs = append(heldCtxs, ctx)
+		},
+	}
+	st.Open()
+	defer st.Close(true)
+
+	// Zero and future EventTime clamp DcpLatency to 0; UnackedEvents tracks in-flight events.
+	st.waitAndForward(models.DcpMutation{}, tracing.RequestSpanContext{}, &models.Offset{SeqNo: 1}, 0, time.Time{}, []byte("k0"), false)
+	st.waitAndForward(
+		models.DcpMutation{}, tracing.RequestSpanContext{}, &models.Offset{SeqNo: 2}, 0, time.Now().Add(time.Minute), []byte("k1"), false,
+	)
+	if m, _ := st.GetMetric(); m.DcpLatency != 0 || m.UnackedEvents != 2 {
+		t.Fatalf("expected DcpLatency=0 UnackedEvents=2, got %+v", m)
+	}
+	for _, ctx := range heldCtxs {
+		ctx.Ack()
+	}
+	if m, _ := st.GetMetric(); m.UnackedEvents != 0 {
+		t.Fatalf("expected UnackedEvents=0 after Ack, got %+v", m)
+	}
+
+	// OSO snapshot end + organic stream end counters (ignoring closing lifecycle).
+	obs0, _ := st.observers.Load(0)
+	obs0.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotEnd})
+
+	lc := newStreamLifecycle()
+	lc.activeStreams.Store(4)
+	st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: nil}, lc)
+	st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: gocbcore.ErrDCPStreamClosed}, lc)
+	st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: gocbcore.ErrDCPStreamFilterEmpty}, lc)
+	st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: errors.New("server reset")}, lc)
+	lc.markClosing()
+	st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: gocbcore.ErrDCPStreamClosed}, lc)
+	lc.wg.Wait()
+
+	m, _ := st.GetMetric()
+	if m.OSOSnapshots != 1 || m.StreamEndOk != 1 || m.StreamEndClosed != 1 || m.StreamEndFilterEmpty != 1 || m.StreamEndError != 1 {
+		t.Fatalf("unexpected OSO/stream end counters: %+v", m)
+	}
+}
+
+func emitSampleObserverEvents(obs couchbase.Observer, startSeq uint64) {
+	obs.SnapshotMarker(models.DcpSnapshotMarker{StartSeqNo: startSeq, EndSeqNo: startSeq + 10})
+	nowCas := uint64(time.Now().UnixNano())
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: startSeq + 1, Cas: nowCas, Key: []byte("m1")})
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 0, SeqNo: startSeq + 2, Cas: nowCas, Key: []byte("d1")})
+	obs.Expiration(gocbcore.DcpExpiration{VbID: 0, SeqNo: startSeq + 3, Cas: nowCas, Key: []byte("e1")})
+}
+
+func TestStream_CountersMonotonicAcrossRebalance(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	meta := &fakeCheckpointMetadata{
+		loadState: wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2),
+	}
+	meta.loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+	meta.loadState.Store(1, models.NewEmptyCheckpointDocument(""))
+	st.metadata = meta
+	st.Open()
+	defer st.Close(true)
+
+	obs0, _ := st.observers.Load(0)
+	emitSampleObserverEvents(obs0, 1)
+
+	meta.saveErr = errors.New("boom")
+	st.Save()
+	meta.saveErr = nil
+	st.Save()
+	if cm := st.GetCheckpointMetric(); cm.SaveSuccess != 1 || cm.SaveError != 1 {
+		t.Fatalf("pre-rebalance checkpoint metrics unexpected: %+v", cm)
+	}
+
+	st.config.Dcp.Group.Membership.RebalanceDelay = 25 * time.Millisecond
+	st.Rebalance()
+	if m, _ := st.GetMetric(); !m.Rebalancing {
+		t.Fatal("expected Rebalancing=true while rebalance delay is active")
+	}
+	if cm := st.GetCheckpointMetric(); cm.SaveSuccess < 1 || cm.SaveError < 1 {
+		t.Fatalf("checkpoint counters dropped during rebalance: %+v", cm)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, _ := st.GetMetric(); m.Rebalance >= 1 && !m.Rebalancing && st.IsOpen() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	obs0After, _ := st.observers.Load(0)
+	emitSampleObserverEvents(obs0After, 5)
+	if om := obs0After.GetMetrics(); om.TotalMutations != 2 || om.TotalDeletions != 2 || om.TotalExpirations != 2 {
+		t.Fatalf("observer counters reset across rebalance: got %+v, want (2,2,2)", om)
+	}
+
+	st.Save()
+	if cm := st.GetCheckpointMetric(); cm.SaveSuccess < 2 || cm.SaveError != 1 {
+		t.Fatalf("checkpoint counters did not accumulate across rebalance: %+v", cm)
+	}
+}

@@ -77,6 +77,16 @@ func TestGetCouchbaseMetadata(t *testing.T) {
 }
 
 func TestGetCouchbaseMembership(t *testing.T) {
+	defaults := (&Dcp{}).GetCouchbaseMembership()
+	if defaults.ExpirySeconds != 120 ||
+		defaults.HeartbeatInterval != 5*time.Second ||
+		defaults.HeartbeatToleranceDuration != 15*time.Second ||
+		defaults.MonitorInterval != 10*time.Second ||
+		defaults.WatchInterval != time.Second ||
+		defaults.Timeout != 10*time.Second {
+		t.Fatalf("unexpected default couchbase membership config: %+v", defaults)
+	}
+
 	dcp := &Dcp{
 		Dcp: ExternalDcp{
 			Group: DCPGroup{
@@ -85,6 +95,7 @@ func TestGetCouchbaseMembership(t *testing.T) {
 						CouchbaseMembershipExpirySecondsConfig:     "120",
 						CouchbaseMembershipHeartbeatIntervalConfig: "10s",
 						CouchbaseMembershipMonitorIntervalConfig:   "30s",
+						CouchbaseMembershipWatchIntervalConfig:     "2s",
 						CouchbaseMembershipTimeoutConfig:           "30s",
 					},
 				},
@@ -96,8 +107,9 @@ func TestGetCouchbaseMembership(t *testing.T) {
 
 	expectedExpiryDuration := uint32(120)
 	expectedHeartbeatInterval := 10 * time.Second
-	expectedHeartbeatTolerance := 60 * time.Second
+	expectedHeartbeatTolerance := 15 * time.Second
 	expectedMonitorInterval := 30 * time.Second
+	expectedWatchInterval := 2 * time.Second
 	expectedTimeout := 30 * time.Second
 
 	if couchbaseMembership.ExpirySeconds != expectedExpiryDuration {
@@ -114,6 +126,10 @@ func TestGetCouchbaseMembership(t *testing.T) {
 
 	if couchbaseMembership.MonitorInterval != expectedMonitorInterval {
 		t.Errorf("MonitorInterval is not set to expected value")
+	}
+
+	if couchbaseMembership.WatchInterval != expectedWatchInterval {
+		t.Errorf("WatchInterval is not set to expected value")
 	}
 
 	if couchbaseMembership.Timeout != expectedTimeout {
@@ -194,7 +210,7 @@ func TestDcpApplyDefaultGroupMembership(t *testing.T) {
 	c := &Dcp{}
 	c.applyDefaultGroupMembership()
 
-	if c.Dcp.Group.Membership.RebalanceDelay != 30*time.Second {
+	if c.Dcp.Group.Membership.RebalanceDelay != 5*time.Second {
 		t.Errorf("Dcp.Group.Membership.RebalanceDelay is not set to expected value")
 	}
 
@@ -417,9 +433,9 @@ func TestConfigTypePredicatesAndPriority(t *testing.T) {
 		t.Fatal("expected IsNoopMetadata true")
 	}
 
-	c.Dcp.Group.Membership.Type = MembershipTypeLilCouchbase
+	c.Dcp.Group.Membership.Type = MembershipTypeCouchbase
 	if !c.IsCouchbaseMembership() {
-		t.Fatal("expected IsCouchbaseMembership true for lilCouchbase")
+		t.Fatal("expected IsCouchbaseMembership true for couchbase")
 	}
 
 	c.Dcp.Group.Membership.Type = "static"
@@ -461,13 +477,14 @@ func TestGetCouchbaseMembership_CustomAndPanics(t *testing.T) {
 				Membership: DCPGroupMembership{
 					Config: map[string]string{
 						CouchbaseMembershipHeartbeatToleranceConfig: "45s",
+						CouchbaseMembershipWatchIntervalConfig:      "500ms",
 					},
 				},
 			},
 		},
 	}
 	got := cfg.GetCouchbaseMembership()
-	if got.HeartbeatToleranceDuration != 45*time.Second || got.ExpirySeconds != 120 {
+	if got.HeartbeatToleranceDuration != 45*time.Second || got.ExpirySeconds != 120 || got.WatchInterval != 500*time.Millisecond {
 		t.Fatalf("unexpected membership config: %+v", got)
 	}
 
@@ -476,6 +493,7 @@ func TestGetCouchbaseMembership_CustomAndPanics(t *testing.T) {
 		CouchbaseMembershipHeartbeatIntervalConfig,
 		CouchbaseMembershipHeartbeatToleranceConfig,
 		CouchbaseMembershipMonitorIntervalConfig,
+		CouchbaseMembershipWatchIntervalConfig,
 		CouchbaseMembershipTimeoutConfig,
 	}
 	for _, k := range invalidKeys {

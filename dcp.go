@@ -91,6 +91,7 @@ type dcp struct {
 	closeOnce          sync.Once
 	cleanupOnce        sync.Once
 	started            bool
+	opened             bool
 	closing            bool
 	closeWithCancel    bool
 }
@@ -182,13 +183,6 @@ func (s *dcp) initMetadata(vBuckets int) {
 	logger.Log.Info("using metadata", "metadata", reflect.TypeOf(s.metadata))
 }
 
-func (s *dcp) isClosing() bool {
-	s.mu.RLock()
-	closing := s.closing
-	s.mu.RUnlock()
-	return closing
-}
-
 //nolint:funlen
 func (s *dcp) Start() {
 	s.mu.Lock()
@@ -267,11 +261,13 @@ func (s *dcp) Start() {
 
 	// Unblock vBucketDiscovery.Get() if SIGTERM/Close arrives while waiting for initial membership.
 	openDone := make(chan struct{})
+	openGuardDone := make(chan struct{})
 	var openDoneOnce sync.Once
 	closeOpenDone := func() { openDoneOnce.Do(func() { close(openDone) }) }
 	defer closeOpenDone()
 
 	go func() {
+		defer close(openGuardDone)
 		select {
 		case <-openDone:
 		case sig := <-s.cancelCh:
@@ -289,8 +285,13 @@ func (s *dcp) Start() {
 
 	st.Open()
 	closeOpenDone()
+	<-openGuardDone
 
-	if s.isClosing() {
+	s.mu.Lock()
+	s.opened = true
+	closingNow := s.closing
+	s.mu.Unlock()
+	if closingNow {
 		return
 	}
 
@@ -338,6 +339,7 @@ func (s *dcp) Close() {
 	s.mu.Lock()
 	s.closing = true
 	started := s.started
+	opened := s.opened
 	vbd := s.vBucketDiscovery
 	closedCh := s.closedCh
 	s.mu.Unlock()
@@ -357,7 +359,7 @@ func (s *dcp) Close() {
 		case s.cancelCh <- syscall.SIGTERM:
 		default:
 		}
-		if vbd != nil {
+		if !opened && vbd != nil {
 			vbd.Close()
 		}
 	})
@@ -399,21 +401,23 @@ func (s *dcp) close() {
 			}
 		}
 
-		if vbd != nil {
-			vbd.Close()
-		}
-
 		if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
 			logger.Log.Debug("unsubscribe skipped", "error", err)
 		}
 		s.bus.WaitAsync()
 
+		// Close streams and flush checkpoints before closing membership so peers that
+		// immediately detect graceful deregistration resume from committed checkpoints.
 		if st != nil {
 			if stopper, ok := st.(permanentStreamStopper); ok {
 				stopper.StopPermanently(closeWithCancel)
 			} else {
 				st.Close(closeWithCancel)
 			}
+		}
+
+		if vbd != nil {
+			vbd.Close()
 		}
 
 		if s.client != nil {

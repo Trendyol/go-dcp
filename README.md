@@ -89,7 +89,27 @@ go get github.com/Trendyol/go-dcp
 You can construct a client with:
 - `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` with a `models.Listener` callback.
 - `dcp.NewDcpWithLogger(cfg, listener, zerologLogger)` — installs a custom `zerolog.Logger` before creating the client.
+- `dcp.NewDcpWithSlog(cfg, listener, slogLogger)` — installs a standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
 - `dcp.NewExtendedDcp(cfg, consumer)` — uses a full `models.Consumer` (`ConsumeEvent` + `TrackOffset`).
+- `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with value-embedded events, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker` for deferred `AckToken` acks).
+- `dcp.NewTypedDcpWithSlog(cfg, typedConsumer, slogLogger)` — combines `NewTypedDcp` with a standard library `*slog.Logger`.
+
+#### Zero-Allocation `TypedConsumer` Example
+
+```go
+type myConsumer struct{}
+
+func (myConsumer) OnMutation(ev *models.MutationEvent) bool {
+  // Borrowed slices (ev.Key, ev.Value, ForEachXattr) are valid until OnMutation returns.
+  return true // return true for synchronous 0-alloc ack, or capture ev.AckToken() and return false
+}
+func (myConsumer) OnDeletion(ev *models.DeletionEvent) bool     { return true }
+func (myConsumer) OnExpiration(ev *models.ExpirationEvent) bool { return true }
+
+connector, err := dcp.NewTypedDcpWithSlog("config.yml", myConsumer{}, slog.Default())
+```
+
+See [examples/typed/main.go](examples/typed/main.go) for a complete runnable example.
 
 ### Configuration
 
@@ -113,18 +133,21 @@ You can construct a client with:
 | `dcp.prefetch.enabled`                   |       bool        |    no    |   false    | Enables a byte-bounded sliding prefetch buffer between `gocbcore` and your consumer so Couchbase can stream the next window while your consumer processes the current one.                                                                    |
 | `dcp.prefetch.bufferSize`                |   uint, string    |    no    | `dcp.bufferSize` | Total byte capacity shared across the prefetch buffer (not multiplied by data node count) when `dcp.prefetch.enabled` is `true`. Applies backpressure to DCP once full.                                                                       |
 | `dcp.prefetch.workers`                   |        int        |    no    |     1      | Number of per-vBucket sharded worker goroutines (`vbID % workers`, `1..1024`, capped at assigned vBucket count) when `dcp.prefetch.enabled` is `true`. Preserves strict per-vBucket event ordering.                                           |
-| `dcp.mode`                               |      string       |    no    |  infinite  | Set `finite` to stream existing events up to the current high sequence numbers and exit automatically; set `infinite` to stream continuously.                                                                                                 |
+| `dcp.mode`                               |      string       |    no    |  infinite  | Set `finite` to stream existing events up to the current high sequence numbers (or `dcp.endTime`) and exit automatically; set `infinite` to stream continuously.                                                                               |
+| `dcp.endTime`                            |     time.Time     |    no    |  *not set  | Optional point-in-time upper bound for `dcp.mode: finite` (RFC3339). Drops events strictly after `endTime`; historical `endTime` stops each vBucket early once crossed, while a future `endTime` streams live until the deadline elapses.      |
 | `dcp.connectionBufferSize`               |   uint, string    |    no    |    20mb    | DCP TCP connection buffer size (x Node Count). Check this if you get OOM killed.                                                                                                                                                              |
 | `dcp.connectionTimeout`                  |   time.Duration   |    no    |     1m     | DCP connection timeout.                                                                                                                                                                                                                       |
 | `dcp.maxQueueSize`                       |        int        |    no    |    2048    | Maximum number of DCP requests that can be queued waiting to be sent to a node.                                                                                                                                                               |
 | `dcp.listener.skipUntil`                 |     time.Time     |    no    |  *not set  | Skip events whose timestamp is earlier than this time.                                                                                                                                                                                        |
 | `dcp.group.membership.type`              |      string       |    no    | couchbase  | DCP membership type: `couchbase`, `kubernetesHa`, `kubernetesStatefulSet`, `static`, or `dynamic`.                                                                                                                                            |
+| `dcp.group.membership.assignmentStrategy`|      string       |    no    |   range    | vBucket partitioning strategy: `range` (contiguous chunks) or `consistent` (jump consistent hash, moving only `~1/N` vBuckets on scale). Combined with incremental diff-based rebalancing so unchanged vBuckets remain open without pausing.   |
 | `dcp.group.membership.memberNumber`      |        int        |    no    |     1      | 1-based member index (`1 <= memberNumber <= totalMembers`). Used when membership is `static`.                                                                                                                                                 |
 | `dcp.group.membership.totalMembers`      |        int        |    no    |     1      | Total members (`1..4096`). Used when membership is `static` or `kubernetesStatefulSet`.                                                                                                                                                       |
 | `dcp.group.membership.rebalanceDelay`    |   time.Duration   |    no    |     5s     | Delay before applying a detected rebalance. Ignored (forced to `0s`) when membership is `dynamic`.                                                                                                                                            |
 | `dcp.group.membership.config`            | map[string]string |    no    |  *not set  | Key-values for `couchbase` membership: `expirySeconds` (`120`), `heartbeatInterval` (`5s`), `heartbeatToleranceDuration` (`15s`), `monitorInterval` (`10s`), `watchInterval` (`1s`), `timeout` (`10s`).                                       |
 | `dcp.config.disableChangeStreams`        |       bool        |    no    |   false    | Set `true` to disable [change history](https://docs.couchbase.com/server/current/learn/data/change-history.html) streams on Couchbase Server 7.2.0+ Magma buckets.                                                                            |
 | `dcp.config.includeXattrs`               |       bool        |    no    |   false    | Set `true` to include Couchbase Extended Attributes (XATTRs) on `DcpMutation` and `DcpDeletion` events (`event.Xattrs`). XATTR framing is automatically stripped so `event.Value` always holds only the clean document body.                  |
+| `dcp.config.noValue`                     |       bool        |    no    |   false    | Set `true` to open DCP streams with `memd.DcpOpenFlagNoValue` (key-only mode), omitting document bodies on the wire for cache invalidation or key-index connectors.                                                                           |
 | `dcp.config.disableCompression`          |       bool        |    no    |   false    | Set `true` to disable Snappy wire compression on the DCP connection (enabled by default). Both compressed and uncompressed packets are decoded cleanly across XATTR and non-XATTR modes.                                                      |
 | `dcp.config.enableOSOBackfill`           |       bool        |    no    |   false    | Set `true` to negotiate Out-of-Sequence-Order (OSO) backfills (`enable_out_of_order_snapshots=true_with_seqno_advanced`) on Couchbase Server 7.1.0+ persistent buckets. Speeds up initial backfills of small collections; items arrive out of seqNo order and checkpoints only advance once each OSO snapshot completes. |
 | `dcp.config.priority`                    |      string       |    no    |    low     | DCP stream priority requested from Couchbase: `low`, `medium`, or `high`. Maps to gocbcore `DcpAgentPriority` (`set_priority` DCP control).                                                                                                   |
@@ -140,7 +163,9 @@ You can construct a client with:
 | `leaderElection.rpc.tls.clientAuth`      |       bool        |    no    |   false    | Require and verify client certificates (mutual TLS / mTLS) on the gRPC server.                                                                                                                                                                |
 | `leaderElection.rpc.tls.insecureSkipVerify` |    bool        |    no    |   false    | Skip server certificate verification on the gRPC client (development/testing only).                                                                                                                                                           |
 | `checkpoint.type`                        |      string       |    no    |    auto    | Checkpoint commit mode: `auto` (periodic background saves) or `manual` (via `ctx.Commit()` / `connector.Commit()`).                                                                                                                           |
-| `checkpoint.autoReset`                   |      string       |    no    |  earliest  | Starting position when no checkpoint exists for a vBucket: `earliest` (seqNo 0) or `latest` (current high seqNo).                                                                                                                             |
+| `checkpoint.autoReset`                   |      string       |    no    |  earliest  | Starting position when no checkpoint exists for a vBucket: `earliest` (seqNo 0), `latest` (current high seqNo), `timestamp` (seeks past events before `checkpoint.startTime` while advancing checkpoints), or `offsets` (seeds from `checkpoint.initialOffsets`). |
+| `checkpoint.startTime`                   |     time.Time     |    no    |  *not set  | Required when `checkpoint.autoReset` is `timestamp` (RFC3339). Events earlier than `startTime` are skipped while advancing vBucket checkpoints so restarts do not rescan skipped history.                                                      |
+| `checkpoint.initialOffsets`              | map[uint16]CheckpointOffset | no | *not set | Required when `checkpoint.autoReset` is `offsets`. Per-vBucket starting coordinates (`seqNo`, optional `vbUUID`, `startSeqNo`, `endSeqNo`); omitted `vbUUID` is resolved from Couchbase failover logs automatically.                         |
 | `checkpoint.interval`                    |   time.Duration   |    no    |     1m     | Auto-checkpoint flush interval.                                                                                                                                                                                                               |
 | `checkpoint.timeout`                     |   time.Duration   |    no    |     1m     | Timeout for loading, saving, and clearing checkpoints in Couchbase metadata.                                                                                                                                                                  |
 | `checkpoint.rollbackToZeroWhenCorrupted` |       bool        |    no    |   false    | When `true`, if any assigned vBucket checkpoint is corrupted (unparseable JSON, missing fields, `BucketUUID` mismatch, invalid snapshot range, `seqNo > 0` with `vbUUID == 0`, or `seqNo > latestSeqNo`), rolls all assigned vBuckets back to seqNo `0` and persists clean zero checkpoints. |
@@ -150,14 +175,14 @@ You can construct a client with:
 | `rollbackMitigation.disabled`            |       bool        |    no    |   false    | Disable proactive persisted-seqNo rollback mitigation. Automatically disabled at runtime for ephemeral buckets.                                                                                                                               |
 | `rollbackMitigation.interval`            |   time.Duration   |    no    |     1s     | Persisted sequence number (`ObserveVb`) polling interval.                                                                                                                                                                                     |
 | `rollbackMitigation.configWatchInterval` |   time.Duration   |    no    |    10s     | Cluster topology config watch interval for rollback mitigation.                                                                                                                                                                               |
-| `metadata.type`                          |      string       |    no    | couchbase  | Metadata storage backend: `couchbase`, `file`, or `noop`.                                                                                                                                                                                     |
+| `metadata.type`                          |      string       |    no    | couchbase  | Metadata storage backend: `couchbase`, `file`, or `noop`. Couchbase metadata bounds concurrent KV ops and materializes only dirty vBuckets during saves.                                                                                      |
 | `metadata.readOnly`                      |       bool        |    no    |   false    | Wraps metadata in a read-only adapter so checkpoints are loaded but never written (useful for debugging).                                                                                                                                     |
-| `metadata.config`                        | map[string]string |    no    |  *not set  | For `couchbase`: `hosts`, `username`, `password`, `bucket`, `scope`, `collection`, `maxQueueSize` (`2048`), `connectionBufferSize` (`5mb` x Node Count), `connectionTimeout` (`1m`), `secureConnection`, `rootCAPath`. For `file`: `fileName`. |
+| `metadata.config`                        | map[string]string |    no    |  *not set  | For `couchbase`: `hosts`, `username`, `password`, `bucket`, `scope`, `collection`, `maxQueueSize` (`2048`), `maxConcurrency` (`64`), `connectionBufferSize` (`5mb` x Node Count), `connectionTimeout` (`1m`), `secureConnection`, `rootCAPath`. For `file`: `fileName`. |
 | `api.disabled`                           |       bool        |    no    |   false    | Disable the HTTP API server (metrics, health, rebalance, membership, and debug endpoints).                                                                                                                                                    |
 | `api.port`                               |        int        |    no    |    8080    | HTTP API listen port (`0..65535`). Multiple `go-dcp` instances in the same process configured with the same port share a single HTTP server and `/metrics` endpoint.                                                                          |
 | `metric.path`                            |      string       |    no    |  /metrics  | Prometheus metrics endpoint path.                                                                                                                                                                                                             |
 | `metric.labels`                          | map[string]string |    no    |  *not set  | Optional custom Prometheus constant labels attached to every metric of this instance (valid Prometheus label names, not starting with `__`). Merged with default `bucket` and `group` labels.                                                 |
-| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`, `error`) using `zerolog`. Ignored if a custom logger is installed via `NewDcpWithLogger` or `logger.Set`.                                                                                    |
+| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`, `error`) using `zerolog`. Ignored if a custom logger is installed via `NewDcpWithLogger`, `NewDcpWithSlog`, `NewTypedDcpWithSlog`, `logger.Set`, or `logger.SetSlog`.                        |
 
 ### Environment Variables
 
@@ -208,6 +233,9 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 | `cbgo_total_lag_current`               | Sum of sequence number lag across assigned vBuckets     | N/A                                           | Gauge      |
 | `cbgo_process_latency_ms_current`      | Latest consumer event processing latency in ms          | N/A                                           | Gauge      |
 | `cbgo_dcp_latency_ms_current`          | Latest consumed DCP message latency in ms               | N/A                                           | Gauge      |
+| `cbgo_process_latency_seconds`         | Histogram of consumer event processing latency (s)      | N/A                                           | Histogram  |
+| `cbgo_dcp_latency_seconds`             | Histogram of end-to-end DCP delivery latency (s)        | N/A                                           | Histogram  |
+| `cbgo_processed_bytes_total`           | Total processed key and payload bytes by event type     | `type`: `mutation`/`deletion`/`expiration`    | Counter    |
 | `cbgo_rebalance_current`               | Total number of completed rebalances                    | N/A                                           | Counter    |
 | `cbgo_rebalancing_current`             | Whether a rebalance is currently in progress (`1`/`0`)  | N/A                                           | Gauge      |
 | `cbgo_rebalance_duration_ms_current`   | Duration of the last completed rebalance in ms          | N/A                                           | Gauge      |
@@ -255,6 +283,7 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 ### Examples
 
 - [simple single-instance example](examples/simple/main.go)
+- [zero-allocation `TypedConsumer` + `log/slog` example](examples/typed/main.go)
 - [multiple go-dcp instances sharing `/metrics` example](examples/multi/main.go)
 - [couchbase membership config](examples/simple/config.yml) - thanks to [@onursak](https://github.com/onursak)
 - [kubernetesStatefulSet membership config](examples/simple/config_k8s_stateful_set.yml)
@@ -275,6 +304,14 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
   make delete-cluster
   ```
   Override cluster targets with `CB_HOSTS`, `CB_USERNAME`, and `CB_PASSWORD`. When `CB_REQUIRE_CLUSTER` is unset and no cluster is reachable, integration tests skip cleanly.
+- **Kubernetes HA (`kubernetesHa` + gRPC bidi/mTLS) `kind` integration tests:**
+  ```sh
+  kind create cluster --name go-dcp-ha --kubeconfig /tmp/kind-kubeconfig --wait 120s
+  docker build -f test/k8s/Dockerfile -t go-dcp-k8s-ha-test:local .
+  kind load docker-image go-dcp-k8s-ha-test:local --name go-dcp-ha
+  KUBECONFIG=/tmp/kind-kubeconfig K8S_REQUIRE_CLUSTER=true go test -v -race -tags=k8s_integration -count=1 -timeout=10m ./test/k8s
+  kind delete cluster --name go-dcp-ha
+  ```
 - **Downstream compatibility test (`go-dcp-redis`):**
   ```sh
   cd test/compatibility/go-dcp-redis && go test -race -v ./...

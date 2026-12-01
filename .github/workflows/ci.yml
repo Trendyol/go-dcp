@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/integration/go.sum
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.3.0
+          args: --config=.golangci.yml --timeout=5m
+
+      - name: Lint integration tests
+        run: |
+          golangci-lint run --config=.golangci.yml --build-tags=k8s_integration --timeout=5m ./test/k8s
+          (cd test/integration && golangci-lint run --config=../../.golangci.yml --timeout=5m .)
+
+      - name: Check formatting
+        run: |
+          diff_output="$(golangci-lint fmt --config=.golangci.yml --diff)"
+          if [ -n "$diff_output" ]; then
+            echo "$diff_output"
+            echo "::error::Code formatting check failed. Run 'golangci-lint fmt' to fix."
+            exit 1
+          fi
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/integration/go.sum
+            examples/grafana/go.sum
+            examples/multi/go.sum
+            examples/simple/go.sum
+            examples/typed/go.sum
+
+      - name: Build root module
+        run: |
+          go mod verify
+          go build -v ./...
+
+      - name: Compile integration tests
+        run: |
+          go build -o /dev/null ./test/k8s/cmd/ha-node
+          go test -tags=k8s_integration -c -o /dev/null ./test/k8s
+          (cd test/integration && go mod verify && go test -c -o /dev/null .)
+
+      - name: Build examples
+        run: |
+          for dir in examples/simple examples/multi examples/typed examples/grafana; do
+            echo "::group::Building $dir"
+            (cd "$dir" && go mod verify && go build -o /dev/null ./...)
+            echo "::endgroup::"
+          done
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Run unit tests
+        run: go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
+
+      - name: Generate coverage report
+        run: |
+          go tool cover -func=coverage.out | tee coverage.txt
+          go tool cover -html=coverage.out -o coverage.html
+          {
+            echo "## Unit Test Coverage Report"
+            echo ""
+            echo "**Total Coverage:** \`$(tail -n 1 coverage.txt | awk '{print $NF}')\`"
+            echo ""
+            echo "<details>"
+            echo "<summary>Function Coverage Details</summary>"
+            echo ""
+            echo '```'
+            cat coverage.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: |
+            coverage.out
+            coverage.txt
+            coverage.html
+          retention-days: 14
+          if-no-files-found: ignore
+
+  security-gates:
+    name: Security Gates
+    needs: [lint, build, unit-tests]
+    uses: Trendyol/security-actions/.github/workflows/security-gates.yml@master
+    permissions:
+      actions: read
+      contents: read
+      security-events: write

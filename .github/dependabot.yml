@@ -3,12 +3,19 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
-    open-pull-requests-limit: 10
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
-      prefix: "chore: bump"
-    allow:
-      - dependency-name: github.com/couchbase/gocbcore/v10
-      - dependency-name: github.com/mhmtszr/concurrent-swiss-map
-      - dependency-name: github.com/asaskevich/EventBus
-      - dependency-name: github.com/json-iterator/go
+      prefix: "chore"
+
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"

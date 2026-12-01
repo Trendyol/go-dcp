@@ -2,83 +2,202 @@ name: Integration
 
 on:
   push:
-    branches: [ master ]
+    branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
   pull_request:
-    branches: [ master ]
-    types: [ opened, reopened, synchronize ]
+    branches: [master]
+    types: [opened, reopened, synchronize]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
+  schedule:
+    - cron: '0 3 * * 0'
   workflow_dispatch:
+    inputs:
+      couchbase_version:
+        description: 'Couchbase Server version to test'
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - '5.0.1'
+          - '5.1.3'
+          - '5.5.6'
+          - '6.0.5'
+          - '6.5.2'
+          - '6.6.6'
+          - '7.0.5'
+          - '7.1.6'
+          - '7.2.5'
+          - '7.6.5'
+      run_cluster:
+        description: 'Run 3-node Couchbase cluster integration tests'
+        type: boolean
+        default: true
+      run_throughput:
+        description: 'Run single-node DCP throughput test (TestDcp)'
+        type: boolean
+        default: true
+      run_k8s:
+        description: 'Run Kubernetes HA integration tests (kind)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  integration:
+  plan:
+    name: Resolve Matrix
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_cluster || inputs.run_throughput }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.matrix.outputs.versions }}
+    steps:
+      - name: Select Couchbase versions
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.couchbase_version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "all" ]; then
+            versions=$(jq -nc --arg v "$INPUT_VERSION" '[$v]')
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            versions='["5.0.1","6.5.2","7.6.5"]'
+          else
+            versions='["5.0.1","5.1.3","5.5.6","6.0.5","6.5.2","6.6.6","7.0.5","7.1.6","7.2.5","7.6.5"]'
+          fi
+          echo "versions=${versions}" >> "$GITHUB_OUTPUT"
+          echo "Selected Couchbase versions (${EVENT_NAME}): ${versions}"
+
+  couchbase-cluster:
+    name: Couchbase Cluster (${{ matrix.version }})
+    needs: plan
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_cluster }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        version: [ "5.0.1", "5.1.3", "5.5.6", "6.0.5", "6.5.2", "6.6.6", "7.0.5", "7.1.6", "7.2.5", "7.6.5" ]
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/integration/go.sum
 
-      - name: Verify Dependencies
+      - name: Verify dependencies
         run: |
           go mod verify
-          cd test/integration && go mod verify
+          (cd test/integration && go mod verify)
 
-      - name: Start cluster
+      - name: Start Couchbase cluster
+        env:
+          CB_VERSION: ${{ matrix.version }}
         run: |
           rm -f /tmp/cb_hosts.txt
-          make create-cluster version=${{ matrix.version }} hosts_path=/tmp/cb_hosts.txt
+          make create-cluster version="$CB_VERSION" hosts_path=/tmp/cb_hosts.txt
 
-      - name: Integration Test
+      - name: Run cluster integration tests
+        env:
+          CB_VERSION: ${{ matrix.version }}
+          CB_REQUIRE_CLUSTER: 'true'
         run: |
           CB_HOSTS="$(paste -sd, /tmp/cb_hosts.txt)"
           export CB_HOSTS
-          export CB_VERSION="${{ matrix.version }}"
-          export CB_REQUIRE_CLUSTER=true
           cd test/integration && go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
 
-      - name: Delete cluster
+      - name: Delete Couchbase cluster
         if: always()
         run: make delete-cluster
 
+  couchbase-throughput:
+    name: DCP Throughput (${{ matrix.version }})
+    needs: plan
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_throughput }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/integration/go.sum
+
+      - name: Verify dependencies
+        run: |
+          go mod verify
+          (cd test/integration && go mod verify)
+
+      - name: Run DCP throughput test
+        env:
+          CB_VERSION: ${{ matrix.version }}
+        run: cd test/integration && go test -v -count=1 -timeout=15m -run "^TestDcp$" .
+
   kubernetes-ha:
+    name: Kubernetes HA
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_k8s }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
 
-      - name: Verify Dependencies
+      - name: Verify dependencies
         run: go mod verify
 
       - name: Install kind
+        env:
+          KIND_VERSION: v0.27.0
+          KIND_SHA256: a6875aaea358acf0ac07786b1a6755d08fd640f4c79b7a2e46681cc13f49a04b
         run: |
-          go install sigs.k8s.io/kind@v0.27.0
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64" -o "$HOME/.local/bin/kind"
+          echo "${KIND_SHA256}  $HOME/.local/bin/kind" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Create kind cluster
         run: kind create cluster --name go-dcp-ha --kubeconfig /tmp/kind-kubeconfig --wait 120s
@@ -88,12 +207,12 @@ jobs:
           docker build -f test/k8s/Dockerfile -t go-dcp-k8s-ha-test:local .
           kind load docker-image go-dcp-k8s-ha-test:local --name go-dcp-ha
 
-      - name: Kubernetes HA Integration Test
-        run: |
-          export KUBECONFIG=/tmp/kind-kubeconfig
-          export K8S_REQUIRE_CLUSTER=true
-          export K8S_HA_IMAGE=go-dcp-k8s-ha-test:local
-          go test -v -race -tags=k8s_integration -count=1 -timeout=10m ./test/k8s
+      - name: Run Kubernetes HA integration tests
+        env:
+          KUBECONFIG: /tmp/kind-kubeconfig
+          K8S_REQUIRE_CLUSTER: 'true'
+          K8S_HA_IMAGE: go-dcp-k8s-ha-test:local
+        run: go test -v -race -tags=k8s_integration -count=1 -timeout=10m ./test/k8s
 
       - name: Delete kind cluster
         if: always()

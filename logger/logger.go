@@ -106,8 +106,9 @@ func IsCustom() bool {
 }
 
 var (
-	gocbcoreLoggerOnce sync.Once
-	gocbcoreLoggerInst = &goCbCoreLogger{}
+	gocbcoreLoggerOnce    sync.Once
+	gocbcoreLoggerInst    = &goCbCoreLogger{}
+	defaultLoggerExplicit atomic.Bool
 )
 
 func syncGoCbCoreLoggerLevel(level gocbcore.LogLevel) {
@@ -142,6 +143,28 @@ func InitDefaultLogger(logLevel string) {
 	Log.mu.Lock()
 	Log.s = s
 	Log.custom = false
+	Log.mu.Unlock()
+	defaultLoggerExplicit.Store(true)
+	syncGoCbCoreLoggerLevel(slogToCore(s))
+}
+
+// InitDefaultLoggerIfUnset initializes the default logger only if no custom or
+// explicit default log level has been configured yet.
+func InitDefaultLoggerIfUnset(logLevel string) {
+	if IsCustom() || defaultLoggerExplicit.Load() {
+		return
+	}
+	level, err := ParseLevel(logLevel)
+	if err != nil {
+		return
+	}
+	Log.mu.Lock()
+	if Log.custom || defaultLoggerExplicit.Load() {
+		Log.mu.Unlock()
+		return
+	}
+	s := newDefaultSlog(os.Stdout, level)
+	Log.s = s
 	Log.mu.Unlock()
 	syncGoCbCoreLoggerLevel(slogToCore(s))
 }

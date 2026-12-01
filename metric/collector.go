@@ -1,7 +1,9 @@
 package metric
 
 import (
+	"context"
 	"strconv"
+	"time"
 
 	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/helpers"
@@ -13,11 +15,14 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+const defaultMetricSeqNoTimeout = 3 * time.Second
+
 type metricCollector struct {
 	stream           stream.Stream
 	client           couchbase.Client
 	vBucketDiscovery stream.VBucketDiscovery
 	seqNoFlight      singleflight.Group
+	seqNoTimeout     time.Duration
 
 	mutation   *prometheus.Desc
 	deletion   *prometheus.Desc
@@ -201,8 +206,20 @@ func (s *metricCollector) collectClient(ch chan<- prometheus.Metric) {
 	}
 }
 
+func (s *metricCollector) effectiveSeqNoTimeout() time.Duration {
+	if s.seqNoTimeout > 0 {
+		return s.seqNoTimeout
+	}
+	return defaultMetricSeqNoTimeout
+}
+
 func (s *metricCollector) fetchSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
 	v, err, _ := s.seqNoFlight.Do("seqnos", func() (interface{}, error) {
+		if ctxClient, ok := s.client.(couchbase.VBucketSeqNosContextClient); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), s.effectiveSeqNoTimeout())
+			defer cancel()
+			return ctxClient.GetVBucketSeqNosWithContext(ctx, true)
+		}
 		return s.client.GetVBucketSeqNos(true)
 	})
 	if err != nil {

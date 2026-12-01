@@ -3,15 +3,16 @@ package helpers
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 
 	"github.com/Trendyol/go-dcp/logger"
 )
 
-// maxExactIntFloat64 is the largest float64 strictly less than math.MaxInt+1
+// maxExactIntFloat64 is the largest power-of-two float64 strictly less than math.MaxInt+1
 // (2^63 cannot be represented as int64; float64(math.MaxInt) rounds up to 2^63).
-const maxExactIntFloat64 = float64(1 << 62)
+const maxExactIntFloat64 = float64(int(1) << (bits.UintSize - 2))
 
 func panicResolveSizeError(err error) {
 	logger.Log.Error("error while resolve size value", "error", err)
@@ -55,6 +56,7 @@ func ParseUnionIntOrStringValue(input any) (int, error) {
 	}
 
 	if value, ok := input.(string); ok {
+		value = strings.TrimSpace(value)
 		intValue, err := strconv.ParseInt(value, 10, 64)
 		if err == nil {
 			if intValue < 0 || intValue > math.MaxInt {

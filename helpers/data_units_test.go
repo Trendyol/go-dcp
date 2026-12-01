@@ -107,6 +107,13 @@ func TestParseUnionIntOrStringValue(t *testing.T) {
 			t.Errorf("expected error for invalid input %v", bad)
 		}
 	}
+
+	if got, err := ParseUnionIntOrStringValue(" 16mb "); err != nil || got != 16*1024*1024 {
+		t.Fatalf("ParseUnionIntOrStringValue(\" 16mb \") = %d, %v", got, err)
+	}
+	if got, err := ParseUnionIntOrStringValue(" 2048 "); err != nil || got != 2048 {
+		t.Fatalf("ParseUnionIntOrStringValue(\" 2048 \") = %d, %v", got, err)
+	}
 }
 
 func TestConvertToBytes(t *testing.T) {

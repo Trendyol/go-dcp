@@ -1,9 +1,11 @@
 package metric
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/models"
@@ -696,5 +698,102 @@ func TestMetricCollector_LatencyHistogramsAndProcessedBytes(t *testing.T) {
 	}
 	if gotStrategy != "consistent" || stratFam.GetMetric()[0].GetGauge().GetValue() != 1 {
 		t.Fatalf("unexpected assignment strategy metric: strategy=%q val=%v", gotStrategy, stratFam.GetMetric()[0].GetGauge().GetValue())
+	}
+}
+
+type unhashableValueCollector struct {
+	tags []string
+	desc *prometheus.Desc
+}
+
+func (c unhashableValueCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c unhashableValueCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(len(c.tags)))
+}
+
+func TestRegisterer_UnhashableAndNilCollectors(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	wrapped := WrapWithRegisterer(reg)
+
+	if err := wrapped.Register(nil); err == nil {
+		t.Fatal("expected error registering nil collector")
+	}
+	if wrapped.Unregister(nil) {
+		t.Fatal("expected false unregistering nil collector")
+	}
+
+	funcDesc := prometheus.NewDesc("test_func_collector_metric", "h", nil, nil)
+	fnCollector := prometheus.CollectorFunc(func(ch chan<- prometheus.Metric) {
+		ch <- prometheus.MustNewConstMetric(funcDesc, prometheus.GaugeValue, 7)
+	})
+	if err := wrapped.Register(fnCollector); err != nil {
+		t.Fatalf("register CollectorFunc failed: %v", err)
+	}
+
+	sliceCollector := unhashableValueCollector{
+		tags: []string{"a", "b"},
+		desc: prometheus.NewDesc("test_slice_collector_metric", "h", nil, nil),
+	}
+	if err := wrapped.Register(sliceCollector); err != nil {
+		t.Fatalf("register unhashable value collector failed: %v", err)
+	}
+
+	if !wrapped.Unregister(fnCollector) {
+		t.Fatal("expected Unregister(CollectorFunc) to succeed")
+	}
+	if !wrapped.UnregisterAll() {
+		t.Fatal("expected UnregisterAll to succeed")
+	}
+}
+
+type blockingSeqNoClient struct {
+	fakeMetricClient
+	calledWithCtx bool
+}
+
+func (b *blockingSeqNoClient) GetVBucketSeqNosWithContext(ctx context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	b.calledWithCtx = true
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestMetricCollector_FetchSeqNosRespectsContextTimeout(t *testing.T) {
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](16)
+	offsets.Store(0, &models.Offset{SeqNo: 42})
+
+	client := &blockingSeqNoClient{}
+	fs := &fakeMetricStream{offsets: offsets, metric: &stream.Metric{}}
+	mc := NewMetricCollector(client, fs, nil)
+	mc.seqNoTimeout = 50 * time.Millisecond
+
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(mc); err != nil {
+		t.Fatalf("register failed: %v", err)
+	}
+
+	start := time.Now()
+	fams, err := reg.Gather()
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("gather failed: %v", err)
+	}
+	if !client.calledWithCtx {
+		t.Fatal("expected GetVBucketSeqNosWithContext to be invoked")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected bounded scrape timeout, took %v", elapsed)
+	}
+	foundSeqNo := false
+	for _, f := range fams {
+		if f.GetName() == "cbgo_seq_no_current" {
+			foundSeqNo = true
+		}
+	}
+	if !foundSeqNo {
+		t.Fatal("expected non-lag offset metrics even when seqNo fetch times out")
 	}
 }

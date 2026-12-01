@@ -669,3 +669,170 @@ func TestAPI_SharedServerConcurrentJoinLeaveStress(t *testing.T) {
 	}
 	_ = ln.Close()
 }
+
+func TestAPI_SharedServerCanonicalMetricPathsAndSurvivingInstance(t *testing.T) {
+	port := allocateFreePort(t)
+	cfg1 := &config.Dcp{
+		BucketName: "b1",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g1"}},
+	}
+	cfg2 := &config.Dcp{
+		BucketName: "b2",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: " /metrics/ "},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g2"}},
+	}
+	cfg3 := &config.Dcp{
+		BucketName: "b3",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "custom-metrics/"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g3"}},
+	}
+
+	a1 := NewAPI(cfg1, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	a2 := NewAPI(cfg2, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	a3 := NewAPI(cfg3, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	defer func() {
+		a2.Shutdown()
+		a3.Shutdown()
+	}()
+
+	// Shut down the first instance; surviving "/metrics/" instance must keep /metrics alive.
+	a1.Shutdown()
+
+	code, _ := doRequest(t, a2, http.MethodGet, "/metrics", nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected surviving canonical /metrics to return 200, got %d", code)
+	}
+	code, _ = doRequest(t, a3, http.MethodGet, "/custom-metrics", nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected canonical secondary /custom-metrics to return 200, got %d", code)
+	}
+}
+
+type failingTestCollector struct {
+	desc *prometheus.Desc
+}
+
+func (f *failingTestCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- f.desc
+}
+
+func (f *failingTestCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.NewInvalidMetric(f.desc, errors.New("collector boom"))
+}
+
+func TestAPI_SharedServerBuiltInLabelCollisionAndContinueOnError(t *testing.T) {
+	port := allocateFreePort(t)
+	cfg1 := &config.Dcp{
+		BucketName: "same-bucket",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics", Labels: map[string]string{"type": "orders"}},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "same-group"}},
+	}
+	cfg2 := &config.Dcp{
+		BucketName: "same-bucket",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics", Labels: map[string]string{"type": "payments"}},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "same-group"}},
+	}
+
+	c1 := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test_builtin_var_collision_total", Help: "h"}, []string{"type"})
+	c1.WithLabelValues("mutation").Add(1)
+	c2 := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test_builtin_var_collision_total", Help: "h"}, []string{"type"})
+	c2.WithLabelValues("mutation").Add(2)
+	bad := &failingTestCollector{desc: prometheus.NewDesc("test_bad_collector_metric", "h", nil, nil)}
+
+	a1 := NewAPI(cfg1, &fakeAPIClient{}, &fakeAPIStream{}, nil, []prometheus.Collector{c1}, EventBus.New()).(*api)
+	a2 := NewAPI(cfg2, &fakeAPIClient{}, &fakeAPIStream{}, nil, []prometheus.Collector{c2, bad}, EventBus.New()).(*api)
+	defer func() {
+		a1.Shutdown()
+		a2.Shutdown()
+	}()
+
+	code, body := doRequest(t, a1, http.MethodGet, "/metrics", nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics with ContinueOnError and disambiguation, got %d: %s", code, body)
+	}
+	if !strings.Contains(body, `dcp_instance="2"`) {
+		t.Fatalf("expected second instance to be disambiguated when differing only on built-in variable label 'type', body:\n%s", body)
+	}
+}
+
+func TestAPI_SharedServerListenerUnexpectedExitCleansUp(t *testing.T) {
+	port := allocateFreePort(t)
+	cfg1 := &config.Dcp{
+		BucketName: "b1",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g1"}},
+	}
+	a1 := NewAPI(cfg1, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	listenDone := make(chan struct{})
+	go func() {
+		defer close(listenDone)
+		a1.Listen()
+	}()
+
+	// Wait until listener is bound.
+	deadline := time.Now().Add(2 * time.Second)
+	var ln net.Listener
+	for time.Now().Before(deadline) {
+		a1.server.mu.RLock()
+		ln = a1.server.listener
+		a1.server.mu.RUnlock()
+		if ln != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ln == nil {
+		t.Fatal("timed out waiting for listener")
+	}
+
+	// Simulate unexpected listener failure by closing ln directly.
+	_ = ln.Close()
+	select {
+	case <-listenDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Listen did not exit after listener closed")
+	}
+
+	// Shared server map must have evicted the dead server so a fresh instance can bind the same port.
+	sharedServersMu.Lock()
+	_, stillRegistered := sharedServers[port]
+	sharedServersMu.Unlock()
+	if stillRegistered {
+		t.Fatalf("expected dead sharedServer on port %d to be evicted", port)
+	}
+
+	a1.Shutdown()
+
+	cfg2 := &config.Dcp{
+		BucketName: "b2",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g2"}},
+	}
+	a2 := NewAPI(cfg2, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New())
+	defer a2.Shutdown()
+
+	listenDone2 := make(chan struct{})
+	go func() {
+		defer close(listenDone2)
+		a2.Listen()
+	}()
+	readyDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/status", port))
+		if err == nil {
+			_ = resp.Body.Close()
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	a2.Shutdown()
+	<-listenDone2
+}

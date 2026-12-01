@@ -2,6 +2,7 @@ package logger
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"strings"
@@ -273,6 +274,22 @@ func TestLogger_ConcurrentSetAndLog(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestInitDefaultLoggerIfUnset_PreservesExplicitLevel(t *testing.T) {
+	t.Cleanup(func() {
+		InitDefaultLogger(INFO)
+	})
+
+	InitDefaultLogger(DEBUG)
+	if !Log.getBackend().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("expected debug level to be enabled after explicit InitDefaultLogger(DEBUG)")
+	}
+
+	InitDefaultLoggerIfUnset(INFO)
+	if !Log.getBackend().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("expected InitDefaultLoggerIfUnset(INFO) not to clobber explicit DEBUG level")
+	}
 }
 
 type syncBuffer struct {

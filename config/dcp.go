@@ -275,8 +275,23 @@ func (c *Dcp) Validate() error {
 	if err := c.validateSeekAndTimeWindow(); err != nil {
 		return err
 	}
+	if err := c.validateModeAndCheckpoint(); err != nil {
+		return err
+	}
+	if err := c.validateBufferSizes(); err != nil {
+		return err
+	}
 	if err := c.validatePrefetch(); err != nil {
 		return err
+	}
+	return c.validateLoggingScopesAndLabels()
+}
+
+func (c *Dcp) validateLoggingScopesAndLabels() error {
+	if strings.TrimSpace(c.Logging.Level) != "" {
+		if _, err := logger.ParseLevel(c.Logging.Level); err != nil {
+			return fmt.Errorf("invalid logging.level %q: %w", c.Logging.Level, err)
+		}
 	}
 	if c.IsAllScopes() && len(c.CollectionNames) > 0 {
 		for _, name := range c.CollectionNames {
@@ -388,8 +403,43 @@ func (c *Dcp) validatePrefetch() error {
 	return nil
 }
 
+func (c *Dcp) validateModeAndCheckpoint() error {
+	switch DcpMode(strings.TrimSpace(string(c.Dcp.Mode))) {
+	case "", DcpModeInfinite, DcpModeFinite:
+	default:
+		return fmt.Errorf("invalid dcp.mode %q: must be %q or %q", c.Dcp.Mode, DcpModeInfinite, DcpModeFinite)
+	}
+
+	switch strings.TrimSpace(c.Checkpoint.Type) {
+	case "", "auto", "manual":
+	default:
+		return fmt.Errorf("invalid checkpoint.type %q: must be \"auto\" or \"manual\"", c.Checkpoint.Type)
+	}
+
+	return nil
+}
+
+func (c *Dcp) validateBufferSizes() error {
+	for _, field := range []struct {
+		val  any
+		name string
+	}{
+		{val: c.ConnectionBufferSize, name: "connectionBufferSize"},
+		{val: c.Dcp.BufferSize, name: "dcp.bufferSize"},
+		{val: c.Dcp.ConnectionBufferSize, name: "dcp.connectionBufferSize"},
+	} {
+		if field.val == nil {
+			continue
+		}
+		if _, err := helpers.ParseUnionIntOrStringValue(field.val); err != nil {
+			return fmt.Errorf("invalid %s: %w", field.name, err)
+		}
+	}
+	return nil
+}
+
 func isValidMetricLabelName(name string) bool {
-	if name == "" || strings.HasPrefix(name, "__") {
+	if name == "" || strings.HasPrefix(name, "__") || name == "le" || name == "quantile" {
 		return false
 	}
 	for i := range len(name) {
@@ -705,10 +755,12 @@ func (c *Dcp) applyDefaultCheckpoint() {
 		c.Checkpoint.Timeout = time.Minute
 	}
 
+	c.Checkpoint.Type = strings.TrimSpace(c.Checkpoint.Type)
 	if c.Checkpoint.Type == "" {
 		c.Checkpoint.Type = "auto"
 	}
 
+	c.Checkpoint.AutoReset = strings.TrimSpace(c.Checkpoint.AutoReset)
 	if c.Checkpoint.AutoReset == "" {
 		c.Checkpoint.AutoReset = "earliest"
 	}
@@ -827,6 +879,8 @@ func (c *Dcp) applyDefaultLeaderElection() {
 }
 
 func (c *Dcp) applyDefaultDcp() {
+	c.Dcp.Mode = DcpMode(strings.TrimSpace(string(c.Dcp.Mode)))
+
 	if c.Dcp.BufferSize == nil {
 		c.Dcp.BufferSize = helpers.ResolveUnionIntOrStringValue("16mb")
 	}
@@ -841,7 +895,11 @@ func (c *Dcp) applyDefaultDcp() {
 
 	if c.Dcp.Prefetch.Enabled {
 		if c.Dcp.Prefetch.BufferSize == nil {
-			c.Dcp.Prefetch.BufferSize = helpers.ResolveUnionIntOrStringValue(c.Dcp.BufferSize)
+			if parsed, err := helpers.ParseUnionIntOrStringValue(c.Dcp.BufferSize); err == nil {
+				c.Dcp.Prefetch.BufferSize = parsed
+			} else {
+				c.Dcp.Prefetch.BufferSize = c.Dcp.BufferSize
+			}
 		}
 		if c.Dcp.Prefetch.Workers == 0 {
 			c.Dcp.Prefetch.Workers = 1
@@ -860,9 +918,16 @@ func (c *Dcp) applyLogging() {
 		return
 	}
 
-	loggingLevel := c.Logging.Level
+	loggingLevel := strings.TrimSpace(c.Logging.Level)
 	if loggingLevel == "" {
 		c.Logging.Level = logger.INFO
+		logger.InitDefaultLoggerIfUnset(logger.INFO)
+		return
+	}
+
+	c.Logging.Level = loggingLevel
+	if _, err := logger.ParseLevel(loggingLevel); err != nil {
+		return
 	}
 
 	logger.InitDefaultLogger(c.Logging.Level)

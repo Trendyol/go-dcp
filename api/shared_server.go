@@ -125,20 +125,24 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 
 	promHandler := adaptor.HTTPHandler(promhttp.HandlerFor(compReg, promhttp.HandlerOpts{
 		EnableOpenMetrics: true,
+		ErrorHandling:     promhttp.ContinueOnError,
+		ErrorLog:          promErrorLogger{},
 	}))
 
 	fiberPrometheus := fiberprometheus.NewWithRegistry(compReg, serviceName, "http", "", nil)
-	fiberPrometheus.RegisterAt(app, primaryMetricPath, func(c *fiber.Ctx) error {
+	fiberPrometheus.SetSkipPaths([]string{primaryMetricPath})
+	app.Get(primaryMetricPath, func(c *fiber.Ctx) error {
 		if !srv.hasMetricPath(primaryMetricPath) {
 			return fiber.ErrNotFound
 		}
-		return c.Next()
+		return promHandler(c)
 	})
 	logger.Log.Info("metric middleware registered", "path", primaryMetricPath)
 
 	app.Use(fiberPrometheus.Middleware)
 	app.Use(func(c *fiber.Ctx) error {
-		if c.Method() == fiber.MethodGet && c.Path() != primaryMetricPath && srv.hasMetricPath(c.Path()) {
+		reqPath := canonicalMetricPath(c.Path())
+		if c.Method() == fiber.MethodGet && reqPath != primaryMetricPath && srv.hasMetricPath(reqPath) {
 			return promHandler(c)
 		}
 		return c.Next()
@@ -161,11 +165,45 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 	return srv
 }
 
-func normalizeMetricPath(cfg *dcp.Dcp) string {
-	if cfg == nil || cfg.Metric.Path == "" {
+type promErrorLogger struct{}
+
+func (promErrorLogger) Println(v ...interface{}) {
+	logger.Log.Warn("prometheus metrics gather warning", "error", fmt.Sprint(v...))
+}
+
+var builtInMetricVariableLabels = map[string]struct{}{
+	"type":     {},
+	"status":   {},
+	"reason":   {},
+	"op":       {},
+	"strategy": {},
+	"vbId":     {},
+	"address":  {},
+	"is_dcp":   {},
+}
+
+func canonicalMetricPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
 		return "/metrics"
 	}
-	return cfg.Metric.Path
+	if !strings.HasPrefix(trimmed, "/") {
+		trimmed = "/" + trimmed
+	}
+	if len(trimmed) > 1 {
+		trimmed = strings.TrimRight(trimmed, "/")
+		if trimmed == "" {
+			return "/"
+		}
+	}
+	return trimmed
+}
+
+func normalizeMetricPath(cfg *dcp.Dcp) string {
+	if cfg == nil {
+		return "/metrics"
+	}
+	return canonicalMetricPath(cfg.Metric.Path)
 }
 
 func resolveMetricLabels(cfg *dcp.Dcp) prometheus.Labels {
@@ -191,6 +229,9 @@ func labelsFingerprint(labels prometheus.Labels) string {
 	}
 	keys := make([]string, 0, len(labels))
 	for k := range labels {
+		if _, isBuiltInVar := builtInMetricVariableLabels[k]; isBuiltInVar {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
@@ -315,7 +356,25 @@ func (s *sharedServer) ensureListening(caller *api) bool {
 	s.started = true
 
 	go func() {
-		defer close(s.serveDoneCh)
+		defer func() {
+			if s.shared {
+				sharedServersMu.Lock()
+			}
+			s.mu.Lock()
+			if s.listener == ln {
+				_ = ln.Close()
+				s.listener = nil
+			}
+			s.stopped = true
+			if s.shared && sharedServers[s.port] == s {
+				delete(sharedServers, s.port)
+			}
+			s.mu.Unlock()
+			if s.shared {
+				sharedServersMu.Unlock()
+			}
+			close(s.serveDoneCh)
+		}()
 		if serveErr := s.app.Listener(ln); serveErr != nil {
 			logger.Log.Error("api cannot start", "port", s.port, "error", serveErr)
 		} else {

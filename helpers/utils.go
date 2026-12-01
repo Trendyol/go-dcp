@@ -21,7 +21,7 @@ func IsMetadata(data interface{}) bool {
 	}
 
 	rv := reflect.ValueOf(data)
-	for rv.Kind() == reflect.Ptr {
+	for rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {
 			return false
 		}
@@ -48,7 +48,7 @@ func findStructFieldSafely(rv reflect.Value, name string) (reflect.Value, bool) 
 
 	cur := rv
 	for _, idx := range sf.Index {
-		if cur.Kind() == reflect.Ptr {
+		if cur.Kind() == reflect.Pointer {
 			if cur.IsNil() {
 				return reflect.Value{}, false
 			}

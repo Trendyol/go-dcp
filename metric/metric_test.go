@@ -62,7 +62,8 @@ func (f *fakeMetricStream) GetOffsets() (
 	return f.offsets, nil, false
 }
 
-func (f *fakeMetricStream) GetMetric() (*stream.Metric, int32)            { return f.metric, f.activeStreams }
+func (f *fakeMetricStream) GetMetric() (*stream.Metric, int32) { return f.metric, f.activeStreams }
+
 func (f *fakeMetricStream) GetCheckpointMetric() *stream.CheckpointMetric { return f.checkpointMetric }
 
 type fakeVBucketDiscovery struct {

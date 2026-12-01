@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -17,8 +18,8 @@ import (
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/couchbase/gocbcore/v10"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
@@ -85,10 +86,11 @@ func setupContainer(ctx context.Context, c *config.Dcp, version string) (testcon
 		Image:        fmt.Sprintf("couchbase/server:%v", version),
 		ExposedPorts: []string{"8091/tcp", "8093/tcp", "11210/tcp"},
 		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.PortBindings = map[nat.Port][]nat.PortBinding{
-				"8091/tcp":  {{HostIP: "0.0.0.0", HostPort: "8091"}},
-				"8093/tcp":  {{HostIP: "0.0.0.0", HostPort: "8093"}},
-				"11210/tcp": {{HostIP: "0.0.0.0", HostPort: "11210"}},
+			hostIP := netip.MustParseAddr("0.0.0.0")
+			hc.PortBindings = network.PortMap{
+				network.MustParsePort("8091/tcp"):  {{HostIP: hostIP, HostPort: "8091"}},
+				network.MustParsePort("8093/tcp"):  {{HostIP: hostIP, HostPort: "8093"}},
+				network.MustParsePort("11210/tcp"): {{HostIP: hostIP, HostPort: "11210"}},
 			}
 		},
 		WaitingFor: wait.ForLog("/entrypoint.sh couchbase-server").WithStartupTimeout(30 * time.Second),

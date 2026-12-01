@@ -1,4 +1,4 @@
-FROM golang:1.24.5-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 
 WORKDIR /project
 
@@ -8,7 +8,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /ha-node ./test/k8s/cmd/ha-node
 
-FROM alpine:3.21
+FROM alpine:3.24
 
 WORKDIR /app
 RUN apk --no-cache add ca-certificates

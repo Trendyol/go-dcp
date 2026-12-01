@@ -795,18 +795,9 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 }
 
 func (h *cbMembership) isClusterChanged(currentActiveInstances []Instance) bool {
-	if len(h.lastActiveInstances) != len(currentActiveInstances) {
-		return true
-	}
-	for i := range h.lastActiveInstances {
-		if instanceIDString(h.lastActiveInstances[i]) != instanceIDString(currentActiveInstances[i]) {
-			return true
-		}
-		if h.lastActiveInstances[i].AssignmentStrategy != currentActiveInstances[i].AssignmentStrategy {
-			return true
-		}
-	}
-	return false
+	return !slices.EqualFunc(h.lastActiveInstances, currentActiveInstances, func(a, b Instance) bool {
+		return instanceIDString(a) == instanceIDString(b) && a.AssignmentStrategy == b.AssignmentStrategy
+	})
 }
 
 func NewCBMembership(config *config.Dcp, client Client, bus EventBus.Bus) membership.Membership {

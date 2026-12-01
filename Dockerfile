@@ -1,4 +1,4 @@
-FROM golang:1.24.5-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 
 WORKDIR /project
 
@@ -9,7 +9,7 @@ WORKDIR /project/examples/simple
 RUN go mod download
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dcp main.go
 
-FROM alpine:3.21
+FROM alpine:3.24
 
 WORKDIR /app
 

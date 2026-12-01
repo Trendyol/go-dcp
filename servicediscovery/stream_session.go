@@ -232,6 +232,6 @@ func (s *bidiSession) readLoop() {
 }
 
 var (
-	_ grpcMessageStream = (grpc.ClientStream)(nil)
-	_ grpcMessageStream = (grpc.ServerStream)(nil)
+	_ grpcMessageStream = grpc.ClientStream(nil)
+	_ grpcMessageStream = grpc.ServerStream(nil)
 )

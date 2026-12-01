@@ -585,3 +585,89 @@ func TestMetricCollector_PrefetchMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricCollector_LatencyHistogramsAndProcessedBytes(t *testing.T) {
+	procHist := &stream.HistogramSnapshot{
+		Count: 3,
+		Sum:   0.015,
+		Buckets: map[float64]uint64{
+			0.001: 1,
+			0.01:  3,
+			1.0:   3,
+		},
+	}
+	dcpHist := &stream.HistogramSnapshot{
+		Count: 2,
+		Sum:   0.12,
+		Buckets: map[float64]uint64{
+			0.05: 1,
+			0.1:  2,
+			1.0:  2,
+		},
+	}
+
+	mc := NewMetricCollector(
+		&fakeMetricClient{},
+		&fakeMetricStream{
+			metric: &stream.Metric{
+				ProcessLatency:           5,
+				DcpLatency:               60,
+				ProcessLatencyHistogram:  procHist,
+				DcpLatencyHistogram:      dcpHist,
+				ProcessedMutationBytes:   1024,
+				ProcessedDeletionBytes:   128,
+				ProcessedExpirationBytes: 64,
+			},
+			checkpointMetric: &stream.CheckpointMetric{},
+		},
+		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
+	)
+
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(mc); err != nil {
+		t.Fatalf("register metric collector failed: %v", err)
+	}
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather failed: %v", err)
+	}
+
+	byName := make(map[string]*dto.MetricFamily, len(fams))
+	for _, f := range fams {
+		byName[f.GetName()] = f
+	}
+
+	for _, tc := range []struct {
+		name      string
+		wantCount uint64
+		wantSum   float64
+	}{
+		{"cbgo_process_latency_seconds", 3, 0.015},
+		{"cbgo_dcp_latency_seconds", 2, 0.12},
+	} {
+		fam := byName[tc.name]
+		if fam == nil || fam.GetType() != dto.MetricType_HISTOGRAM || len(fam.GetMetric()) != 1 {
+			t.Fatalf("missing or wrong type for %s: %+v", tc.name, fam)
+		}
+		h := fam.GetMetric()[0].GetHistogram()
+		if h.GetSampleCount() != tc.wantCount || h.GetSampleSum() != tc.wantSum {
+			t.Fatalf("%s histogram mismatch: count=%d sum=%f", tc.name, h.GetSampleCount(), h.GetSampleSum())
+		}
+	}
+
+	bytesFam := byName["cbgo_processed_bytes_total"]
+	if bytesFam == nil || bytesFam.GetType() != dto.MetricType_COUNTER {
+		t.Fatalf("missing or wrong type for cbgo_processed_bytes_total: %+v", bytesFam)
+	}
+	gotBytes := map[string]float64{}
+	for _, m := range bytesFam.GetMetric() {
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == "type" {
+				gotBytes[lp.GetValue()] = m.GetCounter().GetValue()
+			}
+		}
+	}
+	if gotBytes["mutation"] != 1024 || gotBytes["deletion"] != 128 || gotBytes["expiration"] != 64 {
+		t.Fatalf("unexpected processed bytes metrics: %+v", gotBytes)
+	}
+}

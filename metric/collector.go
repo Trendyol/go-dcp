@@ -34,6 +34,9 @@ type metricCollector struct {
 
 	processLatency        *prometheus.Desc
 	dcpLatency            *prometheus.Desc
+	processLatencySeconds *prometheus.Desc
+	dcpLatencySeconds     *prometheus.Desc
+	processedBytes        *prometheus.Desc
 	rebalance             *prometheus.Desc
 	rebalancing           *prometheus.Desc
 	rebalanceDuration     *prometheus.Desc
@@ -92,6 +95,9 @@ func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
 		s.persistSeqNo,
 		s.processLatency,
 		s.dcpLatency,
+		s.processLatencySeconds,
+		s.dcpLatencySeconds,
+		s.processedBytes,
 		s.rebalance,
 		s.rebalancing,
 		s.rebalanceDuration,
@@ -131,6 +137,18 @@ func emitConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, valueTy
 	m, err := prometheus.NewConstMetric(desc, valueType, val, labels...)
 	if err != nil {
 		logger.Log.Warn("failed to create prometheus metric", "error", err)
+		return
+	}
+	ch <- m
+}
+
+func emitConstHistogram(ch chan<- prometheus.Metric, desc *prometheus.Desc, snap *stream.HistogramSnapshot, labels ...string) {
+	if snap == nil {
+		return
+	}
+	m, err := prometheus.NewConstHistogram(desc, snap.Count, snap.Sum, snap.Buckets, labels...)
+	if err != nil {
+		logger.Log.Warn("failed to create prometheus histogram", "error", err)
 		return
 	}
 	ch <- m
@@ -262,6 +280,19 @@ func (s *metricCollector) collectStream(ch chan<- prometheus.Metric) {
 
 	emitConstMetric(ch, s.processLatency, prometheus.GaugeValue, float64(streamMetric.ProcessLatency))
 	emitConstMetric(ch, s.dcpLatency, prometheus.GaugeValue, float64(streamMetric.DcpLatency))
+	procHist := streamMetric.ProcessLatencyHistogram
+	if procHist == nil {
+		procHist = stream.EmptyHistogramSnapshot(stream.ProcessLatencyBucketsSeconds)
+	}
+	emitConstHistogram(ch, s.processLatencySeconds, procHist)
+	dcpHist := streamMetric.DcpLatencyHistogram
+	if dcpHist == nil {
+		dcpHist = stream.EmptyHistogramSnapshot(stream.DcpLatencyBucketsSeconds)
+	}
+	emitConstHistogram(ch, s.dcpLatencySeconds, dcpHist)
+	emitConstMetric(ch, s.processedBytes, prometheus.CounterValue, float64(streamMetric.ProcessedMutationBytes), "mutation")
+	emitConstMetric(ch, s.processedBytes, prometheus.CounterValue, float64(streamMetric.ProcessedDeletionBytes), "deletion")
+	emitConstMetric(ch, s.processedBytes, prometheus.CounterValue, float64(streamMetric.ProcessedExpirationBytes), "expiration")
 	emitConstMetric(ch, s.rebalance, prometheus.CounterValue, float64(streamMetric.Rebalance))
 
 	var rebalancing float64
@@ -379,6 +410,9 @@ func NewMetricCollectorWithLabels(
 		totalLag:              desc("total_lag", "current", "Total Lag"),
 		processLatency:        desc("process_latency_ms", "current", "Latest process latency ms"),
 		dcpLatency:            desc("dcp_latency_ms", "current", "Latest consumed dcp message latency ms"),
+		processLatencySeconds: desc("process_latency", "seconds", "Histogram of consumer event processing latency in seconds"),
+		dcpLatencySeconds:     desc("dcp_latency", "seconds", "Histogram of end-to-end DCP event delivery latency in seconds"),
+		processedBytes:        desc("processed_bytes", "total", "Total processed event key and payload bytes by event type", "type"),
 		rebalance:             desc("rebalance", "current", "Rebalance count"),
 		rebalancing:           desc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
 		rebalanceDuration:     desc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),

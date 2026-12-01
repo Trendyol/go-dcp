@@ -62,20 +62,25 @@ type persistSeqNoUUIDSetter interface {
 }
 
 type Metric struct {
-	ProcessLatency        int64
-	DcpLatency            int64
-	Rebalance             int
-	Rebalancing           bool
-	RebalanceDurationMs   int64
-	UnackedEvents         int64
-	StreamEndOk           int64
-	StreamEndClosed       int64
-	StreamEndFilterEmpty  int64
-	StreamEndError        int64
-	OSOSnapshots          int64
-	PrefetchQueueEvents   int64
-	PrefetchQueueBytes    int64
-	PrefetchQueueMaxBytes int64
+	ProcessLatency           int64
+	DcpLatency               int64
+	ProcessLatencyHistogram  *HistogramSnapshot
+	DcpLatencyHistogram      *HistogramSnapshot
+	ProcessedMutationBytes   uint64
+	ProcessedDeletionBytes   uint64
+	ProcessedExpirationBytes uint64
+	Rebalance                int
+	Rebalancing              bool
+	RebalanceDurationMs      int64
+	UnackedEvents            int64
+	StreamEndOk              int64
+	StreamEndClosed          int64
+	StreamEndFilterEmpty     int64
+	StreamEndError           int64
+	OSOSnapshots             int64
+	PrefetchQueueEvents      int64
+	PrefetchQueueBytes       int64
+	PrefetchQueueMaxBytes    int64
 }
 
 type observerCounterTotals struct {
@@ -327,6 +332,11 @@ type stream struct {
 	lastCheckpointWriteLatency   int64
 	processLatencyMs             atomic.Int64
 	dcpLatencyMs                 atomic.Int64
+	processLatencyHist           *latencyHistogram
+	dcpLatencyHist               *latencyHistogram
+	processedMutationBytes       atomic.Uint64
+	processedDeletionBytes       atomic.Uint64
+	processedExpirationBytes     atomic.Uint64
 	rebalanceCount               atomic.Int64
 	rebalanceStartNano           atomic.Int64
 	rebalanceDurationMs          atomic.Int64
@@ -918,12 +928,16 @@ func (s *stream) completeEventAckValue(vbID uint16, off models.EventOffset, inOS
 
 func (s *stream) recordDcpLatency(eventTime time.Time) {
 	if !eventTime.IsZero() {
-		dcpLatency := time.Since(eventTime).Milliseconds()
-		if dcpLatency < 0 {
-			dcpLatency = 0
-		}
-		s.dcpLatencyMs.Store(dcpLatency)
+		dcpDuration := max(time.Since(eventTime), 0)
+		s.dcpLatencyMs.Store(dcpDuration.Milliseconds())
+		s.dcpLatencyHist.observe(dcpDuration)
 	}
+}
+
+func (s *stream) recordProcessLatency(d time.Duration) {
+	d = max(d, 0)
+	s.processLatencyMs.Store(d.Milliseconds())
+	s.processLatencyHist.observe(d)
 }
 
 func (s *stream) handleTypedMutation(ev *models.MutationEvent, inOSOSnapshot bool) {
@@ -933,13 +947,14 @@ func (s *stream) handleTypedMutation(ev *models.MutationEvent, inOSOSnapshot boo
 	}
 
 	s.recordDcpLatency(ev.EventTime)
+	s.processedMutationBytes.Add(uint64(len(ev.Key) + len(ev.Value)))
 	if s.pendingAcks != nil {
 		s.pendingAcks.addUnacked(ev.VbID)
 	}
 
 	start := time.Now()
 	acked := s.typedConsumer.OnMutation(ev)
-	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+	s.recordProcessLatency(time.Since(start))
 
 	if acked {
 		s.completeEventAckValue(ev.VbID, ev.Offset, inOSOSnapshot)
@@ -953,13 +968,14 @@ func (s *stream) handleTypedDeletion(ev *models.DeletionEvent, inOSOSnapshot boo
 	}
 
 	s.recordDcpLatency(ev.EventTime)
+	s.processedDeletionBytes.Add(uint64(len(ev.Key) + len(ev.Value)))
 	if s.pendingAcks != nil {
 		s.pendingAcks.addUnacked(ev.VbID)
 	}
 
 	start := time.Now()
 	acked := s.typedConsumer.OnDeletion(ev)
-	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+	s.recordProcessLatency(time.Since(start))
 
 	if acked {
 		s.completeEventAckValue(ev.VbID, ev.Offset, inOSOSnapshot)
@@ -973,13 +989,14 @@ func (s *stream) handleTypedExpiration(ev *models.ExpirationEvent, inOSOSnapshot
 	}
 
 	s.recordDcpLatency(ev.EventTime)
+	s.processedExpirationBytes.Add(uint64(len(ev.Key)))
 	if s.pendingAcks != nil {
 		s.pendingAcks.addUnacked(ev.VbID)
 	}
 
 	start := time.Now()
 	acked := s.typedConsumer.OnExpiration(ev)
-	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+	s.recordProcessLatency(time.Since(start))
 
 	if acked {
 		s.completeEventAckValue(ev.VbID, ev.Offset, inOSOSnapshot)
@@ -1009,6 +1026,23 @@ func (a *listenerAckCtx) ack() {
 	}
 }
 
+func (s *stream) recordLegacyProcessedBytes(payload interface{}) {
+	switch v := payload.(type) {
+	case models.DcpMutation:
+		if v.DcpMutation != nil {
+			s.processedMutationBytes.Add(uint64(len(v.Key) + len(v.Value)))
+		}
+	case models.DcpDeletion:
+		if v.DcpDeletion != nil {
+			s.processedDeletionBytes.Add(uint64(len(v.Key) + len(v.Value)))
+		}
+	case models.DcpExpiration:
+		if v.DcpExpiration != nil {
+			s.processedExpirationBytes.Add(uint64(len(v.Key)))
+		}
+	}
+}
+
 func (s *stream) waitAndForward(
 	payload interface{},
 	spanCtx tracing.RequestSpanContext,
@@ -1023,13 +1057,8 @@ func (s *stream) waitAndForward(
 		return
 	}
 
-	if !eventTime.IsZero() {
-		dcpLatency := time.Since(eventTime).Milliseconds()
-		if dcpLatency < 0 {
-			dcpLatency = 0
-		}
-		s.dcpLatencyMs.Store(dcpLatency)
-	}
+	s.recordDcpLatency(eventTime)
+	s.recordLegacyProcessedBytes(payload)
 
 	s.stateMu.RLock()
 	commitFn := s.checkpointSaveFn
@@ -1060,7 +1089,7 @@ func (s *stream) waitAndForward(
 
 	s.consumer.ConsumeEvent(&holder.ctx)
 
-	s.processLatencyMs.Store(time.Since(start).Milliseconds())
+	s.recordProcessLatency(time.Since(start))
 }
 
 func (s *stream) listen(args models.ListenerArgs) {
@@ -2835,20 +2864,25 @@ func (s *stream) GetMetric() (*Metric, int32) {
 	}
 
 	return &Metric{
-		ProcessLatency:        s.processLatencyMs.Load(),
-		DcpLatency:            s.dcpLatencyMs.Load(),
-		Rebalance:             int(s.rebalanceCount.Load()),
-		Rebalancing:           s.rebalancing.Load(),
-		RebalanceDurationMs:   s.rebalanceDurationMs.Load(),
-		UnackedEvents:         unacked,
-		StreamEndOk:           s.streamEndOk.Load(),
-		StreamEndClosed:       s.streamEndClosed.Load(),
-		StreamEndFilterEmpty:  s.streamEndFilterEmpty.Load(),
-		StreamEndError:        s.streamEndError.Load(),
-		OSOSnapshots:          s.osoSnapshots.Load(),
-		PrefetchQueueEvents:   prefetchEvents,
-		PrefetchQueueBytes:    prefetchBytes,
-		PrefetchQueueMaxBytes: prefetchMaxBytes,
+		ProcessLatency:           s.processLatencyMs.Load(),
+		DcpLatency:               s.dcpLatencyMs.Load(),
+		ProcessLatencyHistogram:  s.processLatencyHist.snapshot(),
+		DcpLatencyHistogram:      s.dcpLatencyHist.snapshot(),
+		ProcessedMutationBytes:   s.processedMutationBytes.Load(),
+		ProcessedDeletionBytes:   s.processedDeletionBytes.Load(),
+		ProcessedExpirationBytes: s.processedExpirationBytes.Load(),
+		Rebalance:                int(s.rebalanceCount.Load()),
+		Rebalancing:              s.rebalancing.Load(),
+		RebalanceDurationMs:      s.rebalanceDurationMs.Load(),
+		UnackedEvents:            unacked,
+		StreamEndOk:              s.streamEndOk.Load(),
+		StreamEndClosed:          s.streamEndClosed.Load(),
+		StreamEndFilterEmpty:     s.streamEndFilterEmpty.Load(),
+		StreamEndError:           s.streamEndError.Load(),
+		OSOSnapshots:             s.osoSnapshots.Load(),
+		PrefetchQueueEvents:      prefetchEvents,
+		PrefetchQueueBytes:       prefetchBytes,
+		PrefetchQueueMaxBytes:    prefetchMaxBytes,
 	}, s.activeStreams.Load()
 }
 
@@ -2991,6 +3025,8 @@ func NewStream(client couchbase.Client,
 		observerMetricTotals: make(map[uint16]observerCounterTotals),
 		tracerComponent:      tc,
 		pendingAcks:          newPendingAckState(),
+		processLatencyHist:   newLatencyHistogram(ProcessLatencyBucketsSeconds, processLatencyBoundsNs),
+		dcpLatencyHist:       newLatencyHistogram(DcpLatencyBucketsSeconds, dcpLatencyBoundsNs),
 	}
 
 	if version != nil && version.Lower(couchbase.SrvVer550) {

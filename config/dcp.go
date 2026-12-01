@@ -118,8 +118,19 @@ type LeaderElection struct {
 	Enabled bool              `yaml:"enabled"`
 }
 
+type RPCTLS struct {
+	CertPath           string `yaml:"certPath"`
+	KeyPath            string `yaml:"keyPath"`
+	CAPath             string `yaml:"caPath"`
+	ServerName         string `yaml:"serverName"`
+	Enabled            bool   `yaml:"enabled"`
+	ClientAuth         bool   `yaml:"clientAuth"`
+	InsecureSkipVerify bool   `yaml:"insecureSkipVerify"`
+}
+
 type RPC struct {
-	Port int `yaml:"port"`
+	TLS  RPCTLS `yaml:"tls"`
+	Port int    `yaml:"port"`
 }
 
 type Checkpoint struct {
@@ -236,6 +247,9 @@ func (c *Dcp) Validate() error {
 	if c.LeaderElection.RPC.Port < 0 || c.LeaderElection.RPC.Port > 65535 {
 		return fmt.Errorf("leaderElection.rpc.port must be between 0 and 65535, got %d", c.LeaderElection.RPC.Port)
 	}
+	if err := c.validateRPCTLS(); err != nil {
+		return err
+	}
 	if err := c.validatePrefetch(); err != nil {
 		return err
 	}
@@ -250,6 +264,17 @@ func (c *Dcp) Validate() error {
 		if !isValidMetricLabelName(name) {
 			return fmt.Errorf("metric.labels contains invalid prometheus label name %q", name)
 		}
+	}
+	return nil
+}
+
+func (c *Dcp) validateRPCTLS() error {
+	tlsCfg := c.LeaderElection.RPC.TLS
+	if !tlsCfg.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(tlsCfg.CertPath) == "" || strings.TrimSpace(tlsCfg.KeyPath) == "" {
+		return errors.New("leaderElection.rpc.tls.certPath and leaderElection.rpc.tls.keyPath are required when tls is enabled")
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/Trendyol/go-dcp/membership"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/asaskevich/EventBus"
+	"google.golang.org/grpc"
 )
 
 type mockRPCClient struct {
@@ -106,7 +107,16 @@ func TestServiceSort(t *testing.T) {
 func TestRPCServerAndClient(t *testing.T) {
 	port := getFreePort(t)
 	leaderBus := EventBus.New()
-	leaderSD := NewServiceDiscovery(&config.Dcp{}, leaderBus)
+	leaderSD := NewServiceDiscovery(&config.Dcp{}, leaderBus).(*serviceDiscovery)
+
+	followerBus := EventBus.New()
+	followerSD := NewServiceDiscovery(&config.Dcp{}, followerBus)
+	followerGotModel := make(chan *membership.Model, 1)
+	if err := followerBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		followerGotModel <- m
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	leaderID := &models.Identity{IP: "127.0.0.1", Name: "leader", ClusterJoinTime: 1}
 	followerID := &models.Identity{IP: "127.0.0.1", Name: "follower", ClusterJoinTime: 2}
@@ -115,7 +125,7 @@ func TestRPCServerAndClient(t *testing.T) {
 	srv.Listen()
 	defer srv.Shutdown()
 
-	c, err := NewClient(port, followerID, leaderID)
+	c, err := NewClient(port, followerID, leaderID, WithClientServiceDiscovery(followerSD))
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
@@ -133,9 +143,30 @@ func TestRPCServerAndClient(t *testing.T) {
 	if all := leaderSD.GetAll(); len(all) != 1 || all[0] != "follower" {
 		t.Fatalf("expected follower registered, got %v", all)
 	}
-	leaderSD.RemoveAll()
+
+	// Verify bi-directional stream: leader pings and rebalances follower over the
+	// SAME stream without the follower running its own server.
+	followerSvc, ok := leaderSD.services.Load("follower")
+	if !ok || followerSvc == nil || followerSvc.Client == nil {
+		t.Fatal("expected registered follower service on leader")
+	}
+	if err := followerSvc.Client.Ping(); err != nil {
+		t.Fatalf("leader->follower bidi Ping failed: %v", err)
+	}
+	if err := followerSvc.Client.Rebalance(2, 4); err != nil {
+		t.Fatalf("leader->follower bidi Rebalance failed: %v", err)
+	}
+	select {
+	case m := <-followerGotModel:
+		if m.MemberNumber != 2 || m.TotalMembers != 4 {
+			t.Fatalf("unexpected follower rebalance model: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected follower MembershipChanged event over bidi stream")
+	}
 
 	assertRPCRebalanceAndClose(t, leaderBus, c)
+	leaderSD.RemoveAll()
 }
 
 func assertRPCRebalanceAndClose(t *testing.T, leaderBus EventBus.Bus, c Client) {
@@ -229,18 +260,39 @@ func TestRPCClientAndServerErrors(t *testing.T) {
 	}
 }
 
+type hungGRPCServer struct {
+	blockCh chan struct{}
+}
+
+func (h *hungGRPCServer) Session(stream grpc.ServerStream) error {
+	// Accept the bi-directional stream and read incoming messages without ever replying.
+	for {
+		msg := new(sessionMessage)
+		if err := stream.RecvMsg(msg); err != nil {
+			return err
+		}
+		select {
+		case <-h.blockCh:
+			return nil
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
+	}
+}
+
 func TestRPCClient_CallTimeoutOnHungPeerE2E(t *testing.T) {
-	// Real TCP listener that accepts connections and never responds (simulates half-open peer).
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// Case 1: raw TCP listener accepts connections and never sends HTTP/2 SETTINGS;
+	// gRPC dial must time out promptly with errRPCTimeout.
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = ln.Close() }()
+	defer func() { _ = rawLn.Close() }()
 
-	accepted := make(chan net.Conn, 4)
+	accepted := make(chan net.Conn, 8)
 	go func() {
 		for {
-			conn, aErr := ln.Accept()
+			conn, aErr := rawLn.Accept()
 			if aErr != nil {
 				return
 			}
@@ -258,27 +310,64 @@ func TestRPCClient_CallTimeoutOnHungPeerE2E(t *testing.T) {
 		}
 	})
 
-	port := ln.Addr().(*net.TCPAddr).Port
-	c := &client{
-		port:           port,
+	rawPort := rawLn.Addr().(*net.TCPAddr).Port
+	dialClient := &client{
+		port:           rawPort,
 		myIdentity:     &models.Identity{IP: "127.0.0.1", Name: "me"},
-		targetIdentity: &models.Identity{IP: "127.0.0.1", Name: "hung-peer"},
-		dialTimeout:    500 * time.Millisecond,
+		targetIdentity: &models.Identity{IP: "127.0.0.1", Name: "hung-tcp"},
+		dialTimeout:    60 * time.Millisecond,
 		callTimeout:    50 * time.Millisecond,
 		dialRetryDelay: time.Millisecond,
 		callRetryDelay: time.Millisecond,
 	}
-	if err := c.connect(); err != nil {
-		t.Fatalf("connect failed: %v", err)
+	dialStart := time.Now()
+	if err := dialClient.connect(); !errors.Is(err, errRPCTimeout) {
+		t.Fatalf("expected errRPCTimeout dialing hung TCP peer, got: %v", err)
 	}
+	if elapsed := time.Since(dialStart); elapsed > 2*time.Second {
+		t.Fatalf("hung TCP dial took too long: %s", elapsed)
+	}
+
+	// Case 2: real gRPC server accepts the bidi stream and never responds to Ping;
+	// Ping must time out with errRPCTimeout and tear down the broken stream.
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hung := &hungGRPCServer{blockCh: make(chan struct{})}
+	gs := grpc.NewServer(grpc.ForceServerCodecV2(sessionCodec{}))
+	gs.RegisterService(&serviceDiscoveryServiceDesc, hung)
+	go func() { _ = gs.Serve(grpcLn) }()
+	t.Cleanup(func() {
+		close(hung.blockCh)
+		gs.Stop()
+	})
+
+	grpcPort := grpcLn.Addr().(*net.TCPAddr).Port
+	c := &client{
+		port:           grpcPort,
+		myIdentity:     &models.Identity{IP: "127.0.0.1", Name: "me"},
+		targetIdentity: &models.Identity{IP: "127.0.0.1", Name: "hung-grpc-peer"},
+		dialTimeout:    500 * time.Millisecond,
+		callTimeout:    60 * time.Millisecond,
+		dialRetryDelay: time.Millisecond,
+		callRetryDelay: time.Millisecond,
+	}
+	if err := c.connect(); err != nil {
+		t.Fatalf("connect to hung gRPC server failed: %v", err)
+	}
+	defer func() { _ = c.Close() }()
 
 	start := time.Now()
 	err = c.Ping()
 	if !errors.Is(err, errRPCTimeout) {
-		t.Fatalf("expected errRPCTimeout from hung RPC server, got: %v", err)
+		t.Fatalf("expected errRPCTimeout from hung gRPC server, got: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("hung RPC Ping took too long: %s", elapsed)
+		t.Fatalf("hung gRPC Ping took too long: %s", elapsed)
+	}
+	if c.IsConnected() {
+		t.Fatal("expected client to disconnect after Ping timeout")
 	}
 }
 

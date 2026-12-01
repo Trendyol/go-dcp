@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.golangci.yml
+docs
+examples
+test/integration
+test/compatibility
+*.out
+coverage.html
+coverage.txt
+*.test

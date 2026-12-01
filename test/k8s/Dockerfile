@@ -1,0 +1,18 @@
+FROM golang:1.24.5-alpine AS builder
+
+WORKDIR /project
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /ha-node ./test/k8s/cmd/ha-node
+
+FROM alpine:3.21
+
+WORKDIR /app
+RUN apk --no-cache add ca-certificates
+COPY --from=builder --chmod=0555 /ha-node ./ha-node
+
+USER 65532:65532
+ENTRYPOINT ["./ha-node"]

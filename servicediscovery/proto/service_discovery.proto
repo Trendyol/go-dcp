@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package servicediscovery;
+
+option go_package = "github.com/Trendyol/go-dcp/servicediscovery;servicediscovery";
+
+enum MessageKind {
+  MESSAGE_KIND_UNSPECIFIED = 0;
+  MESSAGE_KIND_PING_REQUEST = 1;
+  MESSAGE_KIND_PING_RESPONSE = 2;
+  MESSAGE_KIND_REGISTER_REQUEST = 3;
+  MESSAGE_KIND_REGISTER_RESPONSE = 4;
+  MESSAGE_KIND_REBALANCE_REQUEST = 5;
+  MESSAGE_KIND_REBALANCE_RESPONSE = 6;
+  MESSAGE_KIND_CLOSE = 7;
+}
+
+message Identity {
+  string ip = 1;
+  string name = 2;
+  int64 cluster_join_time = 3;
+}
+
+message SessionMessage {
+  uint64 request_id = 1;
+  MessageKind kind = 2;
+  Identity from = 3;
+  Identity identity = 4;
+  int32 member_number = 5;
+  int32 total_members = 6;
+  bool ok = 7;
+  string error = 8;
+}
+
+service ServiceDiscovery {
+  rpc Session(stream SessionMessage) returns (stream SessionMessage);
+}

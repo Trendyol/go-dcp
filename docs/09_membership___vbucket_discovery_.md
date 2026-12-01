@@ -93,7 +93,7 @@ dcp:
 
 ### 5. `kubernetesHa`
 
-High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). Uses Kubernetes `Lease` leader election together with an internal RPC service discovery server (`leaderElection.rpc.port`, default `8081`) so the elected leader tracks active followers and broadcasts membership assignments across the group. Reads `POD_NAME` and `POD_NAMESPACE` (falling back to hostname and in-cluster namespace).
+High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). Uses Kubernetes `Lease` leader election together with an internal gRPC bi-directional streaming service discovery server (`leaderElection.rpc.port`, default `8081`, with optional TLS/mTLS via `leaderElection.rpc.tls`) so followers register over a persistent bi-directional stream and the elected leader pushes heartbeat pings and membership rebalance updates back over the same stream. Reads `POD_NAME` and `POD_NAMESPACE` (falling back to hostname and in-cluster namespace).
 
 ```yaml
 dcp:
@@ -107,6 +107,13 @@ leaderElection:
   type: kubernetes
   rpc:
     port: 8081
+    tls:
+      enabled: false
+      certPath: /etc/dcp/tls/tls.crt
+      keyPath: /etc/dcp/tls/tls.key
+      caPath: /etc/dcp/tls/ca.crt
+      serverName: go-dcp.default.svc.cluster.local
+      clientAuth: false
   config:
     leaseLockName: group-name-lock   # Required
     leaseLockNamespace: default      # Required

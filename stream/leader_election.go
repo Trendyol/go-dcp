@@ -78,7 +78,13 @@ func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
 	l.serviceDiscovery.RemoveLeader()
 	l.newLeaderLock.Unlock()
 
-	leaderClient, err := servicediscovery.NewClient(l.config.LeaderElection.RPC.Port, l.myIdentity, leaderIdentity)
+	leaderClient, err := servicediscovery.NewClient(
+		l.config.LeaderElection.RPC.Port,
+		l.myIdentity,
+		leaderIdentity,
+		servicediscovery.WithClientTLS(l.config.LeaderElection.RPC.TLS),
+		servicediscovery.WithClientServiceDiscovery(l.serviceDiscovery),
+	)
 	if err != nil {
 		logger.Log.Error("error while connecting to leader rpc", "leader", leaderIdentity.Name, "error", err)
 		return
@@ -123,7 +129,12 @@ func (l *leaderElection) Start() {
 		panic(err)
 	}
 
-	l.rpcServer = servicediscovery.NewServer(l.config.LeaderElection.RPC.Port, l.myIdentity, l.serviceDiscovery)
+	l.rpcServer = servicediscovery.NewServer(
+		l.config.LeaderElection.RPC.Port,
+		l.myIdentity,
+		l.serviceDiscovery,
+		servicediscovery.WithServerTLS(l.config.LeaderElection.RPC.TLS),
+	)
 	l.rpcServer.Listen()
 
 	if l.config.LeaderElection.Type == KubernetesLeaderElectionType {

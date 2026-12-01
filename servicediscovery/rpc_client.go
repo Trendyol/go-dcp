@@ -2,22 +2,30 @@ package servicediscovery
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
-	"net/rpc"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 )
 
 const (
-	defaultRPCDialTimeout = 5 * time.Second
-	defaultRPCCallTimeout = 5 * time.Second
+	defaultRPCDialTimeout  = 5 * time.Second
+	defaultRPCCallTimeout  = 5 * time.Second
+	clientKeepaliveTime    = 15 * time.Second
+	clientKeepaliveTimeout = 5 * time.Second
 )
 
 var errRPCTimeout = errors.New("rpc call timed out")
@@ -31,23 +39,174 @@ type Client interface {
 	Rebalance(memberNumber int, totalMembers int) error
 }
 
+type ClientOption func(*client)
+
+func WithClientTLS(cfg config.RPCTLS) ClientOption {
+	return func(c *client) {
+		c.tlsOpts = cfg
+	}
+}
+
+func WithClientTLSConfig(tlsCfg *tls.Config) ClientOption {
+	return func(c *client) {
+		c.tlsConfig = tlsCfg
+	}
+}
+
+// WithClientServiceDiscovery wires the local ServiceDiscovery into the gRPC
+// bi-directional stream client so server-initiated Rebalance requests pushed
+// down the stream update this member's membership state directly.
+func WithClientServiceDiscovery(sd ServiceDiscovery) ClientOption {
+	return func(c *client) {
+		c.serviceDiscovery = sd
+	}
+}
+
 type client struct {
-	client         *rpc.Client
-	myIdentity     *models.Identity
-	targetIdentity *models.Identity
-	port           int
-	dialTimeout    time.Duration
-	callTimeout    time.Duration
-	dialRetryDelay time.Duration
-	callRetryDelay time.Duration
-	mu             sync.Mutex
-	connected      bool
-	closed         bool
+	conn             *grpc.ClientConn
+	session          *bidiSession
+	serviceDiscovery ServiceDiscovery
+	myIdentity       *models.Identity
+	targetIdentity   *models.Identity
+	tlsConfig        *tls.Config
+	tlsOpts          config.RPCTLS
+	port             int
+	dialTimeout      time.Duration
+	callTimeout      time.Duration
+	dialRetryDelay   time.Duration
+	callRetryDelay   time.Duration
+	mu               sync.Mutex
+	connected        bool
+	closed           bool
+}
+
+func (c *client) resolveTransportCredentials() (credentials.TransportCredentials, error) {
+	if c.tlsConfig != nil {
+		cfg := c.tlsConfig.Clone()
+		if cfg.MinVersion == 0 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		return credentials.NewTLS(cfg), nil
+	}
+	if c.tlsOpts.Enabled {
+		tlsCfg, err := BuildClientTLSConfig(c.tlsOpts)
+		if err != nil {
+			return nil, err
+		}
+		return credentials.NewTLS(tlsCfg), nil
+	}
+	return insecure.NewCredentials(), nil
+}
+
+func waitForConnReady(ctx context.Context, conn *grpc.ClientConn) error {
+	conn.Connect()
+	for {
+		state := conn.GetState()
+		switch state {
+		case connectivity.Ready:
+			return nil
+		case connectivity.TransientFailure, connectivity.Shutdown:
+			return fmt.Errorf("grpc connection entered state %s", state)
+		case connectivity.Idle, connectivity.Connecting:
+			if !conn.WaitForStateChange(ctx, state) {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return fmt.Errorf("%w: grpc dial", errRPCTimeout)
+				}
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+func (c *client) handleIncomingRequest(_ *bidiSession, req *sessionMessage) *sessionMessage {
+	switch req.Kind {
+	case messageKindPingRequest:
+		return &sessionMessage{
+			Kind: messageKindPingResponse,
+			From: c.myIdentity,
+			OK:   true,
+		}
+	case messageKindRebalanceRequest:
+		if err := validateRebalancePayload(int(req.MemberNumber), int(req.TotalMembers)); err != nil {
+			return &sessionMessage{
+				Kind:  messageKindRebalanceResponse,
+				From:  c.myIdentity,
+				OK:    false,
+				Error: err.Error(),
+			}
+		}
+		if c.serviceDiscovery != nil {
+			c.serviceDiscovery.SetInfo(int(req.MemberNumber), int(req.TotalMembers))
+		}
+		return &sessionMessage{
+			Kind: messageKindRebalanceResponse,
+			From: c.myIdentity,
+			OK:   true,
+		}
+	case messageKindUnspecified, messageKindPingResponse, messageKindRegisterRequest,
+		messageKindRegisterResponse, messageKindRebalanceResponse, messageKindClose:
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (c *client) onSessionClosed(sess *bidiSession) {
+	c.mu.Lock()
+	if c.session == sess {
+		c.connected = false
+	}
+	c.mu.Unlock()
+}
+
+func (c *client) dialAndOpenStream(
+	creds credentials.TransportCredentials,
+	dialTimeout time.Duration,
+) (*grpc.ClientConn, *bidiSession, error) {
+	connectAddress := net.JoinHostPort(c.targetIdentity.IP, strconv.Itoa(c.port))
+	conn, err := grpc.NewClient(
+		"passthrough:///"+connectAddress,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithDefaultCallOptions(grpc.ForceCodecV2(sessionCodec{})),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                clientKeepaliveTime,
+			Timeout:             clientKeepaliveTimeout,
+			PermitWithoutStream: true,
+		}),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialTimeout)
+	err = waitForConnReady(dialCtx, conn)
+	dialCancel()
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	grpcStream, err := conn.NewStream(streamCtx, &sessionStreamDesc, sessionFullMethod)
+	if err != nil {
+		streamCancel()
+		_ = conn.Close()
+		return nil, nil, err
+	}
+
+	sess := newBidiSession(grpcStream, streamCancel, c.handleIncomingRequest, c.onSessionClosed)
+	sess.start()
+	return conn, sess, nil
 }
 
 func (c *client) connect() error {
 	if c.targetIdentity == nil || c.targetIdentity.IP == "" {
 		return errors.New("target identity IP is empty")
+	}
+
+	creds, err := c.resolveTransportCredentials()
+	if err != nil {
+		return err
 	}
 
 	retryDelay := c.dialRetryDelay
@@ -68,30 +227,33 @@ func (c *client) connect() error {
 			}
 			c.mu.Unlock()
 
-			connectAddress := net.JoinHostPort(c.targetIdentity.IP, strconv.Itoa(c.port))
-			dialer := &net.Dialer{Timeout: dialTimeout}
-			conn, err := dialer.DialContext(context.Background(), "tcp", connectAddress)
-			if err != nil {
-				return err
+			conn, sess, dialErr := c.dialAndOpenStream(creds, dialTimeout)
+			if dialErr != nil {
+				return dialErr
 			}
-			rpcClient := rpc.NewClient(conn)
 
 			c.mu.Lock()
 			if c.closed {
 				c.mu.Unlock()
-				_ = rpcClient.Close()
+				sess.close(errors.New("rpc client is closed"))
+				_ = conn.Close()
 				return errors.New("rpc client is closed")
 			}
-			oldClient := c.client
-			c.client = rpcClient
+			oldConn := c.conn
+			oldSess := c.session
+			c.conn = conn
+			c.session = sess
 			c.connected = true
 			c.mu.Unlock()
 
-			if oldClient != nil {
-				_ = oldClient.Close()
+			if oldSess != nil {
+				oldSess.closeWithNotify(errSessionClosed)
+			}
+			if oldConn != nil {
+				_ = oldConn.Close()
 			}
 
-			logger.Log.Debug("connected as rpc", "client", c.targetIdentity.Name)
+			logger.Log.Debug("connected as grpc bidi stream", "client", c.targetIdentity.Name)
 
 			return nil
 		},
@@ -105,20 +267,29 @@ func (c *client) closeConn(markClosed bool) error {
 	if markClosed {
 		c.closed = true
 	}
-	if !c.connected || c.client == nil {
-		c.connected = false
-		c.mu.Unlock()
+	sess := c.session
+	conn := c.conn
+	wasActive := c.connected || sess != nil || conn != nil
+	c.connected = false
+	c.session = nil
+	c.conn = nil
+	c.mu.Unlock()
+
+	if !wasActive {
 		return nil
 	}
 
-	logger.Log.Debug("closing rpc client", "client", c.targetIdentity.Name)
+	if c.targetIdentity != nil {
+		logger.Log.Debug("closing rpc client", "client", c.targetIdentity.Name)
+	}
 
-	c.connected = false
-	rpcClient := c.client
-	c.client = nil
-	c.mu.Unlock()
-
-	return rpcClient.Close()
+	if sess != nil {
+		sess.closeWithNotify(errSessionClosed)
+	}
+	if conn != nil {
+		return conn.Close()
+	}
+	return nil
 }
 
 func (c *client) Close() error {
@@ -127,7 +298,7 @@ func (c *client) Close() error {
 
 func (c *client) IsConnected() bool {
 	c.mu.Lock()
-	connected := c.connected
+	connected := c.connected && c.session != nil && !c.session.isClosed()
 	c.mu.Unlock()
 	return connected
 }
@@ -140,29 +311,35 @@ func (c *client) Reconnect() error {
 	return c.connect()
 }
 
-func (c *client) callOnce(serviceMethod string, args any, replyFactory func() any, timeout time.Duration) error {
+func (c *client) callOnce(reqFactory func() *sessionMessage, opName string, timeout time.Duration) error {
 	c.mu.Lock()
-	rpcClient := c.client
+	sess := c.session
 	c.mu.Unlock()
-	if rpcClient == nil {
+	if sess == nil || sess.isClosed() {
 		return errors.New("rpc client is not connected")
 	}
 
-	reply := replyFactory()
-	call := rpcClient.Go(serviceMethod, args, reply, make(chan *rpc.Call, 1))
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
-	select {
-	case done := <-call.Done:
-		return done.Error
-	case <-timer.C:
-		_ = c.closeConn(false)
-		return fmt.Errorf("%w: %s after %s", errRPCTimeout, serviceMethod, timeout)
+	resp, err := sess.request(ctx, reqFactory(), opName)
+	if err != nil {
+		if errors.Is(err, errRPCTimeout) {
+			_ = c.closeConn(false)
+			return fmt.Errorf("%w: %s after %s", errRPCTimeout, opName, timeout)
+		}
+		return err
 	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	if !resp.OK {
+		return fmt.Errorf("rpc %s rejected by server", opName)
+	}
+	return nil
 }
 
-func (c *client) call(serviceMethod string, args any, replyFactory func() any) error {
+func (c *client) call(reqFactory func() *sessionMessage, opName string) error {
 	retryDelay := c.callRetryDelay
 	if retryDelay <= 0 {
 		retryDelay = 100 * time.Millisecond
@@ -177,12 +354,12 @@ func (c *client) call(serviceMethod string, args any, replyFactory func() any) e
 		if attempt > 0 {
 			time.Sleep(retryDelay)
 		}
-		err := c.callOnce(serviceMethod, args, replyFactory, callTimeout)
+		err := c.callOnce(reqFactory, opName, callTimeout)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-		// Do not retry against a closed/timed-out connection and overwrite the timeout error.
+		// Do not retry against a closed/timed-out stream and overwrite the timeout error.
 		if errors.Is(err, errRPCTimeout) {
 			return err
 		}
@@ -191,22 +368,36 @@ func (c *client) call(serviceMethod string, args any, replyFactory func() any) e
 }
 
 func (c *client) Ping() error {
-	return c.call("Handler.Ping", Ping{From: c.myIdentity}, func() any { return new(Pong) })
+	return c.call(func() *sessionMessage {
+		return &sessionMessage{
+			Kind: messageKindPingRequest,
+			From: c.myIdentity,
+		}
+	}, "Ping")
 }
 
 func (c *client) Register() error {
-	return c.call("Handler.Register", Register{From: c.myIdentity, Identity: c.myIdentity}, func() any { return new(bool) })
+	return c.call(func() *sessionMessage {
+		return &sessionMessage{
+			Kind:     messageKindRegisterRequest,
+			From:     c.myIdentity,
+			Identity: c.myIdentity,
+		}
+	}, "Register")
 }
 
 func (c *client) Rebalance(memberNumber int, totalMembers int) error {
-	return c.call(
-		"Handler.Rebalance",
-		Rebalance{From: c.myIdentity, MemberNumber: memberNumber, TotalMembers: totalMembers},
-		func() any { return new(bool) },
-	)
+	return c.call(func() *sessionMessage {
+		return &sessionMessage{
+			Kind:         messageKindRebalanceRequest,
+			From:         c.myIdentity,
+			MemberNumber: int32(memberNumber),
+			TotalMembers: int32(totalMembers),
+		}
+	}, "Rebalance")
 }
 
-func NewClient(port int, myIdentity *models.Identity, targetIdentity *models.Identity) (Client, error) {
+func NewClient(port int, myIdentity *models.Identity, targetIdentity *models.Identity, opts ...ClientOption) (Client, error) {
 	c := &client{
 		port:           port,
 		myIdentity:     myIdentity,
@@ -216,9 +407,13 @@ func NewClient(port int, myIdentity *models.Identity, targetIdentity *models.Ide
 		dialRetryDelay: time.Second,
 		callRetryDelay: 100 * time.Millisecond,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
 
-	err := c.connect()
-	if err != nil {
+	if err := c.connect(); err != nil {
 		return nil, err
 	}
 

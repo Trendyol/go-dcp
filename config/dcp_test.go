@@ -644,11 +644,40 @@ func TestConfig_ValidateAndHardening(t *testing.T) {
 			Dcp:            ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}},
 			LeaderElection: LeaderElection{RPC: RPC{Port: -1}},
 		},
+		{
+			Dcp:            ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}},
+			LeaderElection: LeaderElection{RPC: RPC{Port: 8081, TLS: RPCTLS{Enabled: true}}},
+		},
+		{
+			Dcp:            ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{TotalMembers: 1, MemberNumber: 1}}},
+			LeaderElection: LeaderElection{RPC: RPC{Port: 8081, TLS: RPCTLS{Enabled: true, CertPath: "/tmp/cert.pem"}}},
+		},
 	}
 	for i, cfg := range badConfigs {
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("case %d: expected validation error", i)
 		}
+	}
+
+	validTLS := &Dcp{
+		LeaderElection: LeaderElection{
+			Enabled: true,
+			RPC: RPC{
+				TLS: RPCTLS{
+					Enabled:  true,
+					CertPath: "/tmp/tls.crt",
+					KeyPath:  "/tmp/tls.key",
+					CAPath:   "/tmp/ca.crt",
+				},
+			},
+		},
+	}
+	validTLS.ApplyDefaults()
+	if validTLS.LeaderElection.RPC.Port != 8081 {
+		t.Fatalf("expected default rpc port 8081 with tls enabled, got %d", validTLS.LeaderElection.RPC.Port)
+	}
+	if err := validTLS.Validate(); err != nil {
+		t.Fatalf("valid rpc tls config failed validation: %v", err)
 	}
 
 	// Negative intervals reset to positive defaults, empty collectionNames gets _default.

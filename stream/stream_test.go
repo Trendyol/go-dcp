@@ -1,6 +1,8 @@
 package stream
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -10,6 +12,7 @@ import (
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/membership"
 	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
@@ -17,6 +20,7 @@ import (
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/rs/zerolog"
 )
 
 // Embedding an uninitialized interface makes unexpected network calls fail
@@ -971,5 +975,181 @@ func TestStream_SystemEventHandler_DeduplicatedOrderedAndFilterEmpty(t *testing.
 	}
 	if m := st.GetCollectionMetric(); m == nil || m.ManifestUID != 7 || m.CollectionCreated != 1 || m.ScopeDeleted != 1 {
 		t.Fatalf("unexpected collection metric: %+v", m)
+	}
+}
+
+func TestStream_CloseSkipsCloseStreamWhenAllStreamsEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ver  *couchbase.Version
+	}{
+		{name: "modern", ver: couchbase.SrvVer720},
+		{name: "legacy", ver: &couchbase.Version{Major: 5, Minor: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, mc, _ := newFullTestStream(tc.ver, &couchbase.BucketInfo{})
+			st.Open()
+			for vbID := range uint16(2) {
+				st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: vbID}}, st.lifecycle)
+			}
+			st.Close(true)
+			if got := mc.closeCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 CloseStream calls after all streams already ended, got %d", got)
+			}
+		})
+	}
+
+	// If some streams are still active, Close must still invoke CloseStream.
+	st, mc, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.Open()
+	st.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}}, st.lifecycle)
+	st.Close(true)
+	if got := mc.closeCalls.Load(); got == 0 {
+		t.Fatal("expected CloseStream calls while active streams remain")
+	}
+}
+
+func TestStream_CloseStreamErrorSeverity(t *testing.T) {
+	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })
+
+	cases := []struct {
+		name      string
+		err       error
+		wantLevel string
+	}{
+		{
+			name:      "key_enoent_kv_error",
+			err:       &gocbcore.KeyValueError{InnerError: gocbcore.ErrDocumentNotFound, StatusCode: 1},
+			wantLevel: "debug",
+		},
+		{name: "dcp_stream_closed", err: gocbcore.ErrDCPStreamClosed, wantLevel: "debug"},
+		{name: "shutdown", err: gocbcore.ErrShutdown, wantLevel: "debug"},
+		{name: "socket_closed", err: gocbcore.ErrSocketClosed, wantLevel: "debug"},
+		{name: "socket_closed_by_client", err: gocbcore.ErrSocketClosedByClient, wantLevel: "debug"},
+		{name: "request_canceled", err: gocbcore.ErrRequestCanceled, wantLevel: "debug"},
+		{name: "unexpected_timeout", err: gocbcore.ErrTimeout, wantLevel: "warn"},
+		{name: "unexpected_generic", err: errors.New("boom"), wantLevel: "warn"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger.Set(zerolog.New(&buf).Level(zerolog.DebugLevel))
+
+			logCloseStreamError("cannot close stream", 42, tc.err)
+
+			var entry map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+				t.Fatalf("unmarshal log line %q: %v", buf.String(), err)
+			}
+			if got := entry["level"]; got != tc.wantLevel {
+				t.Fatalf("log level for %s = %v, want %s (raw: %s)", tc.name, got, tc.wantLevel, buf.String())
+			}
+		})
+	}
+}
+
+func TestStream_OSOSnapshot_SyncMidSnapshotAndCompletion(t *testing.T) {
+	st, _, rec := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.Open()
+	defer st.Close(true)
+
+	obs, ok := st.observers.Load(0)
+	if !ok || obs == nil {
+		t.Fatal("missing observer for vbID 0")
+	}
+	obs.SetVbUUID(77)
+	nowCas := uint64(time.Now().UnixNano())
+
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 80, Cas: nowCas, Key: []byte("k1")})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 12, Cas: nowCas, Key: []byte("k2")})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 90, Cas: nowCas, Key: []byte(helpers.Prefix + "meta")})
+	obs.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 0, SeqNo: 100})
+
+	// Before OSOSnapshotEnd, even though mutations were acked and SeqNoAdvanced arrived,
+	// the resumable offset MUST stay at Y=0 so mid-OSO restart/disconnect never loses lower seqNos.
+	if off, _ := st.offsets.Load(0); off.SeqNo != 0 {
+		t.Fatalf("offset advanced mid-OSO snapshot: got SeqNo=%d, want 0", off.SeqNo)
+	}
+	rec.mu.Lock()
+	gotEvents := len(rec.events)
+	rec.mu.Unlock()
+	if gotEvents != 2 {
+		t.Fatalf("expected 2 user events delivered mid-OSO, got %d", gotEvents)
+	}
+
+	// Upon OSOSnapshotEnd, offset advances atomically to X=100 with snapshot [100, 100].
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotEnd})
+	off, _ := st.offsets.Load(0)
+	if off.SeqNo != 100 || off.VbUUID != 77 || off.StartSeqNo != 100 || off.EndSeqNo != 100 {
+		t.Fatalf("unexpected post-OSO offset: %+v (snap=%+v)", off, off.SnapshotMarker)
+	}
+	if dirty, _ := st.dirtyOffsets.Load(0); !dirty {
+		t.Fatal("expected vbID 0 marked dirty after OSO completion")
+	}
+}
+
+func TestStream_OSOSnapshot_AsyncDefersEndUntilAllOSOItemsAcked(t *testing.T) {
+	var ctxs []*models.ListenerContext
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.consumer = &asyncTestConsumer{
+		onEvent: func(ctx *models.ListenerContext) {
+			ctxs = append(ctxs, ctx)
+		},
+	}
+	st.Open()
+	defer st.Close(true)
+
+	obs, _ := st.observers.Load(0)
+	obs.SetVbUUID(88)
+	nowCas := uint64(time.Now().UnixNano())
+
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 50, Cas: nowCas, Key: []byte("a")})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 10, Cas: nowCas, Key: []byte("b")})
+	obs.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 0, SeqNo: 75})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotEnd})
+
+	if len(ctxs) != 2 {
+		t.Fatalf("expected 2 unacked OSO contexts, got %d", len(ctxs))
+	}
+	if off, _ := st.offsets.Load(0); off.SeqNo != 0 {
+		t.Fatalf("offset advanced before OSO items acked: got %d, want 0", off.SeqNo)
+	}
+
+	// Acking only the first OSO item must still hold offset at 0 until the second is acked.
+	ctxs[0].Ack()
+	if off, _ := st.offsets.Load(0); off.SeqNo != 0 {
+		t.Fatalf("offset advanced with 1 OSO item still unacked: got %d, want 0", off.SeqNo)
+	}
+
+	// Acking the final OSO item commits the deferred OSO end offset (75).
+	ctxs[1].Ack()
+	off, _ := st.offsets.Load(0)
+	if off.SeqNo != 75 || off.VbUUID != 88 || off.StartSeqNo != 75 || off.EndSeqNo != 75 {
+		t.Fatalf("expected deferred OSO end offset 75 after final ack, got %+v (snap=%+v)", off, off.SnapshotMarker)
+	}
+}
+
+func TestStream_OSOSnapshot_DisconnectMidSnapshotResumesFromY(t *testing.T) {
+	st, _, _ := newFullTestStream(couchbase.SrvVer720, &couchbase.BucketInfo{})
+	st.Open()
+	defer st.Close(true)
+
+	obs, _ := st.observers.Load(0)
+	obs.SetVbUUID(99)
+	nowCas := uint64(time.Now().UnixNano())
+
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 60, Cas: nowCas, Key: []byte("k1")})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 20, Cas: nowCas, Key: []byte("k2")})
+
+	// Simulate abrupt disconnect before OSOSnapshotEnd.
+	obs.End(models.DcpStreamEnd{VbID: 0}, errors.New("connection reset"))
+
+	off, _ := st.offsets.Load(0)
+	if off.SeqNo != 0 {
+		t.Fatalf("after mid-OSO disconnect offset must stay at Y=0 for safe resume, got %d", off.SeqNo)
 	}
 }

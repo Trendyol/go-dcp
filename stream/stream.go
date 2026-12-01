@@ -253,7 +253,10 @@ func (s *stream) setOffset(vbID uint16, offset *models.Offset, dirty bool) {
 	s.stateMu.Unlock()
 }
 
-func (s *stream) setControlOrMetaOffset(vbID uint16, offset *models.Offset, dirty bool) {
+func (s *stream) setControlOrMetaOffset(vbID uint16, offset *models.Offset, dirty bool, inOSOSnapshot bool) {
+	if inOSOSnapshot {
+		return
+	}
 	if s.pendingAcks != nil && s.pendingAcks.deferIfPending(vbID, offset, dirty) {
 		return
 	}
@@ -267,9 +270,10 @@ func (s *stream) waitAndForward(
 	vbID uint16,
 	eventTime time.Time,
 	key []byte,
+	inOSOSnapshot bool,
 ) {
 	if helpers.HasMetadataPrefix(key) {
-		s.setControlOrMetaOffset(vbID, offset, false)
+		s.setControlOrMetaOffset(vbID, offset, false, inOSOSnapshot)
 		return
 	}
 
@@ -298,7 +302,9 @@ func (s *stream) waitAndForward(
 		Event:  payload,
 		Ack: func() {
 			ackOnce.Do(func() {
-				s.setOffset(vbID, offset, true)
+				if !inOSOSnapshot {
+					s.setOffset(vbID, offset, true)
+				}
 				if s.pendingAcks != nil {
 					if defOff, defDirty, ok := s.pendingAcks.completeUnacked(vbID); ok {
 						s.setOffset(vbID, defOff, defDirty)
@@ -327,38 +333,42 @@ func (s *stream) listen(args models.ListenerArgs) {
 		if v.DcpMutation != nil {
 			key = v.Key
 		}
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key)
+		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpDeletion:
 		var key []byte
 		if v.DcpDeletion != nil {
 			key = v.Key
 		}
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key)
+		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpExpiration:
 		var key []byte
 		if v.DcpExpiration != nil {
 			key = v.Key
 		}
-		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key)
+		s.waitAndForward(v, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpSeqNoAdvanced:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
+	case models.InternalDcpOSOSnapshot:
+		if v.DcpOSOSnapshot != nil && v.SnapshotType == models.OSOSnapshotEnd && v.Offset != nil {
+			s.setControlOrMetaOffset(v.VbID, v.Offset, true, false)
+		}
 	case models.DcpCollectionCreation:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleCollectionCreated(v)
 	case models.DcpCollectionDeletion:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleCollectionDeleted(v)
 	case models.DcpCollectionFlush:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleCollectionFlushed(v)
 	case models.DcpScopeCreation:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleScopeCreated(v)
 	case models.DcpScopeDeletion:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleScopeDeleted(v)
 	case models.DcpCollectionModification:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
 		s.handleCollectionModified(v)
 	default:
 	}
@@ -977,7 +987,27 @@ func (s *stream) openAllStreams(vbIDs []uint16) {
 	}
 }
 
-func (s *stream) closeAllStreams() {
+func isBenignCloseStreamError(err error) bool {
+	return errors.Is(err, gocbcore.ErrDocumentNotFound) ||
+		errors.Is(err, gocbcore.ErrDCPStreamClosed) ||
+		errors.Is(err, gocbcore.ErrShutdown) ||
+		errors.Is(err, gocbcore.ErrSocketClosed) ||
+		errors.Is(err, gocbcore.ErrRequestCanceled)
+}
+
+func logCloseStreamError(msg string, vbID uint16, err error) {
+	if isBenignCloseStreamError(err) {
+		logger.Log.Debug(msg, "vbID", vbID, "error", err)
+		return
+	}
+	logger.Log.Warn(msg, "vbID", vbID, "error", err)
+}
+
+func (s *stream) closeAllStreams(lifecycle *streamLifecycle) {
+	if lifecycle != nil && lifecycle.activeStreams.Load() <= 0 {
+		return
+	}
+
 	s.stateMu.RLock()
 	vbIDRange := s.vbIDRange
 	offsets := s.offsets
@@ -1009,11 +1039,7 @@ func (s *stream) closeAllStreams() {
 				case <-s.streamEndNotSupportedData.queue:
 				default:
 				}
-				logger.Log.Error(
-					"cannot close stream on stream end not supporting mode",
-					"vbID", vbID,
-					"error", err,
-				)
+				logCloseStreamError("cannot close stream on stream end not supporting mode", vbID, err)
 			}
 		}
 		s.streamEndNotSupportedData.ending.Store(false)
@@ -1026,7 +1052,7 @@ func (s *stream) closeAllStreams() {
 		go func(vbID uint16) {
 			defer wg.Done()
 			if err := s.client.CloseStream(vbID); err != nil {
-				logger.Log.Error("cannot close stream", "vbID", vbID, "error", err)
+				logCloseStreamError("cannot close stream", vbID, err)
 			}
 		}(vbID)
 
@@ -1128,7 +1154,7 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 		cp.StopSchedule()
 	}
 
-	s.closeAllStreams()
+	s.closeAllStreams(lifecycle)
 
 	if observers != nil {
 		observers.Range(func(_ uint16, observer couchbase.Observer) bool {

@@ -400,3 +400,163 @@ func TestObserver_DecodesXattrsAndCompressedPayloads(t *testing.T) {
 		t.Fatalf("expected malformed event delivered with raw bytes, got %+v", received[3].Event)
 	}
 }
+
+func TestObserver_OSOSnapshot_OutOfOrderAndSeqNoAdvanced(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	var received []models.ListenerArgs
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		received = append(received, args)
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetVbUUID(777)
+
+	nowCas := uint64(time.Now().UnixNano())
+
+	// OSO snapshot delivers items in arbitrary seqNo order WITHOUT a preceding SnapshotMarker.
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 50, Cas: nowCas, Key: []byte("k1"), CollectionID: 7})
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 12, Cas: nowCas, Key: []byte("k2"), CollectionID: 7})
+	obs.Expiration(gocbcore.DcpExpiration{VbID: 3, SeqNo: 80, Cas: nowCas, Key: []byte("k3"), CollectionID: 7})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 3, Cas: nowCas, Key: []byte("k4"), CollectionID: 7})
+	obs.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 3, SeqNo: 100})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+
+	if len(received) != 7 {
+		t.Fatalf("expected 7 events (start + 4 items + seqNoAdv + end), got %d", len(received))
+	}
+	for i := range 6 {
+		if !received[i].InOSOSnapshot {
+			t.Fatalf("event %d (%T) expected InOSOSnapshot=true", i, received[i].Event)
+		}
+	}
+
+	endArgs := received[6]
+	if endArgs.InOSOSnapshot {
+		t.Fatal("OSOSnapshotEnd must have InOSOSnapshot=false")
+	}
+	endEv, ok := endArgs.Event.(models.InternalDcpOSOSnapshot)
+	if !ok || endEv.SnapshotType != models.OSOSnapshotEnd || endEv.Offset == nil {
+		t.Fatalf("unexpected OSO end event: %+v", endArgs.Event)
+	}
+	if endEv.Offset.SeqNo != 100 || endEv.Offset.VbUUID != 777 ||
+		endEv.Offset.StartSeqNo != 100 || endEv.Offset.EndSeqNo != 100 {
+		t.Fatalf("unexpected OSO end offset: %+v (snap=%+v)", endEv.Offset, endEv.Offset.SnapshotMarker)
+	}
+
+	// Normal SnapshotMarker resumes cleanly after OSO ends.
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 3, StartSeqNo: 101, EndSeqNo: 110})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 105, Cas: nowCas, Key: []byte("k5")})
+	if received[8].InOSOSnapshot {
+		t.Fatal("post-OSO normal mutation must have InOSOSnapshot=false")
+	}
+}
+
+func TestObserver_OSOSnapshot_NoSeqNoAdvancedAndEmpty(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	var received []models.ListenerArgs
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		received = append(received, args)
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetVbUUID(888)
+	nowCas := uint64(time.Now().UnixNano())
+
+	// OSO without trailing SeqNoAdvanced uses greatest transmitted item seqNo (X = 80).
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 80, Cas: nowCas})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 15, Cas: nowCas})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+
+	endEv := received[len(received)-1].Event.(models.InternalDcpOSOSnapshot)
+	if endEv.Offset == nil || endEv.Offset.SeqNo != 80 || endEv.Offset.StartSeqNo != 80 || endEv.Offset.EndSeqNo != 80 {
+		t.Fatalf("expected OSO end offset seqNo=80, got %+v", endEv.Offset)
+	}
+
+	// Empty OSO snapshot (0 items, no SeqNoAdvanced) produces nil Offset.
+	received = nil
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+	emptyEnd := received[len(received)-1].Event.(models.InternalDcpOSOSnapshot)
+	if emptyEnd.Offset != nil {
+		t.Fatalf("expected nil offset for empty OSO snapshot, got %+v", emptyEnd.Offset)
+	}
+
+	// Empty OSO with trailing SeqNoAdvanced still advances to the advanced seqNo.
+	received = nil
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 3, SeqNo: 120})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+	advEnd := received[len(received)-1].Event.(models.InternalDcpOSOSnapshot)
+	if advEnd.Offset == nil || advEnd.Offset.SeqNo != 120 {
+		t.Fatalf("expected OSO end offset seqNo=120, got %+v", advEnd.Offset)
+	}
+}
+
+func TestObserver_OSOSnapshot_SkipUntilCatchupAndEndReset(t *testing.T) {
+	skipUntil := time.Unix(2000, 0)
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp:                config.ExternalDcp{Listener: config.DCPListener{SkipUntil: &skipUntil}},
+	}
+	var received []models.ListenerArgs
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		received = append(received, args)
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetVbUUID(555)
+
+	oldCas := uint64(1000) * 1000000000
+	newCas := uint64(3000) * 1000000000
+
+	// Catchup must NOT deactivate early when high seqNo arrives before low seqNo in OSO.
+	obs.SetCatchup(20)
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 50, Cas: oldCas}) // skipped by SkipUntil, still tracked in osoMaxSeqNo
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 30, Cas: newCas}) // > catchupSeqNo -> forwarded
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 10, Cas: newCas}) // <= catchupSeqNo -> still suppressed!
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+
+	var mutSeqs []uint64
+	for _, r := range received {
+		if m, ok := r.Event.(models.InternalDcpMutation); ok {
+			mutSeqs = append(mutSeqs, m.SeqNo)
+		}
+	}
+	if len(mutSeqs) != 1 || mutSeqs[0] != 30 {
+		t.Fatalf("expected only seqNo=30 forwarded, got %v", mutSeqs)
+	}
+	endEv := received[len(received)-1].Event.(models.InternalDcpOSOSnapshot)
+	if endEv.Offset == nil || endEv.Offset.SeqNo != 50 {
+		t.Fatalf("expected OSO end offset to reflect skipped max seqNo=50, got %+v", endEv.Offset)
+	}
+
+	// Stream End mid-OSO resets OSO state so subsequent reopened streams enforce SnapshotMarker.
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 70, Cas: newCas})
+	obs.End(models.DcpStreamEnd{VbID: 3}, errors.New("disconnect"))
+	if obs.inOSOSnapshot || obs.osoMaxSeqNo != 0 {
+		t.Fatalf("expected End to clear OSO state, got inOSO=%v max=%d", obs.inOSOSnapshot, obs.osoMaxSeqNo)
+	}
+}
+
+func TestObserver_OSOSnapshot_BranchInvalidationDropsEndOffset(t *testing.T) {
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: false, Interval: 10 * time.Millisecond},
+	}
+	var received []models.ListenerArgs
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		received = append(received, args)
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetVbUUID(100)
+	obs.SetPersistSeqNoWithUUID(100, 100)
+
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 50, Cas: uint64(time.Now().UnixNano())})
+
+	// Failover invalidates branch 100 before OSOSnapshotEnd arrives.
+	obs.SetPersistSeqNoWithUUID(200, 200)
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+
+	for _, r := range received {
+		if ev, ok := r.Event.(models.InternalDcpOSOSnapshot); ok && ev.SnapshotType == models.OSOSnapshotEnd {
+			t.Fatalf("invalidated branch must not emit OSOSnapshotEnd offset: %+v", ev)
+		}
+	}
+}

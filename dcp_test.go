@@ -431,6 +431,74 @@ func TestNewDcp_ConnectionErrors(t *testing.T) {
 	}
 }
 
+type fakeOptionsConnectClient struct {
+	fakeConnectClient
+	gotOpts couchbase.DcpConnectOptions
+	usedOpt bool
+}
+
+func (f *fakeOptionsConnectClient) DcpConnectWithOptions(opts couchbase.DcpConnectOptions) error {
+	f.gotOpts = opts
+	f.usedOpt = true
+	return f.dcpConnectErr
+}
+
+func TestResolveDcpConnectOptions_OSOBackfill(t *testing.T) {
+	enableCfg := &config.Dcp{Dcp: config.ExternalDcp{Config: config.ExternalDcpConfig{EnableOSOBackfill: true}}}
+	defaultCfg := &config.Dcp{}
+
+	couchstore := &couchbase.BucketInfo{StorageBackend: "couchstore"}
+	magma := &couchbase.BucketInfo{StorageBackend: "magma"}
+	ephemeral := &couchbase.BucketInfo{BucketType: "ephemeral"}
+
+	cases := []struct {
+		name       string
+		cfg        *config.Dcp
+		version    *couchbase.Version
+		bucketInfo *couchbase.BucketInfo
+		wantOSO    bool
+	}{
+		{"disabled by default on 7.2", defaultCfg, couchbase.SrvVer720, couchstore, false},
+		{"enabled on 7.1.0 couchstore", enableCfg, couchbase.SrvVer710, couchstore, true},
+		{"enabled on 7.6.5 magma", enableCfg, &couchbase.Version{Major: 7, Minor: 6, Patch: 5}, magma, true},
+		{"disabled on 7.0.4 (< 7.1.0)", enableCfg, &couchbase.Version{Major: 7, Minor: 0, Patch: 4}, couchstore, false},
+		{"disabled on 6.6.0", enableCfg, &couchbase.Version{Major: 6, Minor: 6}, couchstore, false},
+		{"disabled on ephemeral bucket", enableCfg, couchbase.SrvVer720, ephemeral, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := resolveDcpConnectOptions(tc.cfg, tc.version, tc.bucketInfo)
+			if opts.UseOSOBackfill != tc.wantOSO {
+				t.Fatalf("UseOSOBackfill = %v, want %v", opts.UseOSOBackfill, tc.wantOSO)
+			}
+		})
+	}
+
+	// Verify NewDcp routes DcpConnectOptions through DcpConnectOptionsClient when implemented.
+	origClient := newCouchbaseClient
+	origHTTP := newCouchbaseHTTPClient
+	t.Cleanup(func() {
+		newCouchbaseClient = origClient
+		newCouchbaseHTTPClient = origHTTP
+	})
+
+	fc := &fakeOptionsConnectClient{}
+	fhc := &fakeHTTPClient{
+		version:    couchbase.SrvVer710,
+		bucketInfo: &couchbase.BucketInfo{StorageBackend: "couchstore"},
+	}
+	newCouchbaseClient = func(*config.Dcp) couchbase.Client { return fc }
+	newCouchbaseHTTPClient = func(*config.Dcp, couchbase.Client) couchbase.HTTPClient { return fhc }
+
+	if _, err := NewDcp(enableCfg, func(*models.ListenerContext) {}); err != nil {
+		t.Fatalf("NewDcp failed: %v", err)
+	}
+	if !fc.usedOpt || !fc.gotOpts.UseOSOBackfill || !fc.gotOpts.UseExpiryOpcode {
+		t.Fatalf("unexpected DcpConnectWithOptions call: used=%v opts=%+v", fc.usedOpt, fc.gotOpts)
+	}
+}
+
 func TestDcp_CloseIdempotentMultiWaiterAndPreStartCleanup(t *testing.T) {
 	// Close before Start closes Couchbase connections directly without deadlocking.
 	fc0 := &fakeDcpClient{numVBuckets: 1}

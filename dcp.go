@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"reflect"
@@ -447,12 +448,32 @@ func (s *dcp) GetVersion() *couchbase.Version {
 	return s.version
 }
 
-func resolveDcpFeatureFlags(cfg *config.Dcp, version *couchbase.Version, bucketInfo *couchbase.BucketInfo) (bool, bool) {
+func resolveDcpConnectOptions(cfg *config.Dcp, version *couchbase.Version, bucketInfo *couchbase.BucketInfo) couchbase.DcpConnectOptions {
 	useExpiryOpcode := version.Higher(couchbase.SrvVer650) || version.Equal(couchbase.SrvVer650)
 	useChangeStreams := !cfg.Dcp.Config.DisableChangeStreams &&
 		bucketInfo.IsMagma() &&
 		(version.Higher(couchbase.SrvVer720) || version.Equal(couchbase.SrvVer720))
-	return useExpiryOpcode, useChangeStreams
+
+	useOSOBackfill := false
+	if cfg.Dcp.Config.EnableOSOBackfill {
+		switch {
+		case bucketInfo.IsEphemeral():
+			logger.Log.Warn("oso backfill is not supported for ephemeral buckets, disabling")
+		case version.Lower(couchbase.SrvVer710):
+			logger.Log.Warn(
+				"oso backfill requires couchbase server >= 7.1.0, disabling",
+				"version", fmt.Sprintf("%d.%d.%d", version.Major, version.Minor, version.Patch),
+			)
+		default:
+			useOSOBackfill = true
+		}
+	}
+
+	return couchbase.DcpConnectOptions{
+		UseExpiryOpcode:  useExpiryOpcode,
+		UseChangeStreams: useChangeStreams,
+		UseOSOBackfill:   useOSOBackfill,
+	}
 }
 
 func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
@@ -496,8 +517,12 @@ func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
 		return nil, err
 	}
 
-	useExpiryOpcode, useChangeStreams := resolveDcpFeatureFlags(cfg, version, bucketInfo)
-	if err := client.DcpConnect(useExpiryOpcode, useChangeStreams); err != nil {
+	dcpOpts := resolveDcpConnectOptions(cfg, version, bucketInfo)
+	if optClient, ok := client.(couchbase.DcpConnectOptionsClient); ok {
+		if err := optClient.DcpConnectWithOptions(dcpOpts); err != nil {
+			return nil, err
+		}
+	} else if err := client.DcpConnect(dcpOpts.UseExpiryOpcode, dcpOpts.UseChangeStreams); err != nil {
 		return nil, err
 	}
 

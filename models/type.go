@@ -116,6 +116,11 @@ type InternalDcpCollectionModification struct {
 	CollectionName string
 }
 
+const (
+	OSOSnapshotStart uint32 = 1
+	OSOSnapshotEnd   uint32 = 2
+)
+
 type InternalDcpOSOSnapshot struct {
 	*gocbcore.DcpOSOSnapshot
 	Offset *Offset

@@ -63,6 +63,16 @@ type CollectionRegistryAware interface {
 	SetCollectionRegistry(registry *CollectionRegistry)
 }
 
+type DcpConnectOptions struct {
+	UseExpiryOpcode  bool
+	UseChangeStreams bool
+	UseOSOBackfill   bool
+}
+
+type DcpConnectOptionsClient interface {
+	DcpConnectWithOptions(opts DcpConnectOptions) error
+}
+
 type client struct {
 	agent              *gocbcore.Agent
 	metaAgent          *gocbcore.Agent
@@ -481,6 +491,13 @@ func resolveDcpOpenFlags(useExpiryOpcode bool, includeXattrs bool) memd.DcpOpenF
 }
 
 func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
+	return s.DcpConnectWithOptions(DcpConnectOptions{
+		UseExpiryOpcode:  useExpiryOpcode,
+		UseChangeStreams: useChangeStreams,
+	})
+}
+
+func (s *client) DcpConnectWithOptions(opts DcpConnectOptions) error {
 	agentConfig := &gocbcore.DCPAgentConfig{
 		BucketName: s.config.BucketName,
 		SeedConfig: gocbcore.SeedConfig{
@@ -492,8 +509,9 @@ func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 		},
 		DCPConfig: gocbcore.DCPConfig{
 			BufferSize:       helpers.ResolveUnionIntOrStringValue(s.config.Dcp.BufferSize),
-			UseExpiryOpcode:  useExpiryOpcode,
-			UseChangeStreams: useChangeStreams,
+			UseExpiryOpcode:  opts.UseExpiryOpcode,
+			UseChangeStreams: opts.UseChangeStreams,
+			UseOSOBackfill:   opts.UseOSOBackfill,
 			AgentPriority:    s.config.GetDcpAgentPriority(),
 		},
 		IoConfig: gocbcore.IoConfig{
@@ -508,7 +526,7 @@ func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 	dcpClient, err := gocbcore.CreateDcpAgent(
 		agentConfig,
 		fmt.Sprintf("%s_%s", s.config.Dcp.Group.Name, uuid.New().String()),
-		resolveDcpOpenFlags(useExpiryOpcode, s.config.Dcp.Config.IncludeXattrs),
+		resolveDcpOpenFlags(opts.UseExpiryOpcode, s.config.Dcp.Config.IncludeXattrs),
 	)
 	if err != nil {
 		logger.Log.Error("error while connect to dcp", "error", err)

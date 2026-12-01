@@ -12,8 +12,9 @@ type ListenerContext struct {
 }
 
 type ListenerArgs struct {
-	Event        interface{}
-	TraceContext tracing.RequestSpanContext
+	Event         interface{}
+	TraceContext  tracing.RequestSpanContext
+	InOSOSnapshot bool
 }
 
 type DcpStreamEndContext struct {

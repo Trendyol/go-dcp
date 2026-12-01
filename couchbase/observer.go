@@ -77,12 +77,14 @@ type observer struct {
 	persistVbUUID      gocbcore.VbUUID
 	catchupSeqNo       uint64
 	latestSeqNo        uint64
+	osoMaxSeqNo        uint64
 	persistMu          sync.RWMutex
 	catchupMu          sync.Mutex
 	closeOnce          sync.Once
 	vbID               uint16
 	isCatchupNeed      bool
 	branchInvalidated  bool
+	inOSOSnapshot      bool
 	closed             atomic.Bool
 	endClosed          atomic.Bool
 }
@@ -139,6 +141,13 @@ func (so *observer) needCatchup(seqNo uint64) bool {
 		return false
 	}
 
+	// During an OSO snapshot items arrive out of seqNo order, so seeing a high
+	// seqNo does not imply lower seqNos have passed; keep catchup active until
+	// the OSO snapshot completes.
+	if so.inOSOSnapshot {
+		return seqNo <= so.catchupSeqNo
+	}
+
 	if seqNo >= so.catchupSeqNo {
 		so.isCatchupNeed = false
 		logger.Log.Info("catchup completed", "vbID", so.vbID)
@@ -146,6 +155,16 @@ func (so *observer) needCatchup(seqNo uint64) bool {
 	}
 
 	return true
+}
+
+func (so *observer) completeCatchupIfReached(seqNo uint64) {
+	so.catchupMu.Lock()
+	defer so.catchupMu.Unlock()
+
+	if so.isCatchupNeed && seqNo >= so.catchupSeqNo {
+		so.isCatchupNeed = false
+		logger.Log.Info("catchup completed", "vbID", so.vbID)
+	}
 }
 
 func (so *observer) waitRollbackMitigation(seqNo uint64) bool {
@@ -176,7 +195,7 @@ func (so *observer) waitRollbackMitigation(seqNo uint64) bool {
 	}
 }
 
-func (so *observer) canForward(seqNo uint64, isControl bool) bool {
+func (so *observer) isActiveForSeqNo(seqNo uint64) bool {
 	if so.closed.Load() {
 		return false
 	}
@@ -189,6 +208,22 @@ func (so *observer) canForward(seqNo uint64, isControl bool) bool {
 			return false
 		}
 	}
+
+	return true
+}
+
+func (so *observer) recordOSOSeqNo(seqNo uint64) {
+	if so.inOSOSnapshot && seqNo > so.osoMaxSeqNo {
+		so.osoMaxSeqNo = seqNo
+	}
+}
+
+func (so *observer) canForward(seqNo uint64, isControl bool) bool {
+	if !so.isActiveForSeqNo(seqNo) {
+		return false
+	}
+
+	so.recordOSOSeqNo(seqNo)
 
 	return isControl || !so.needCatchup(seqNo)
 }
@@ -256,9 +291,9 @@ func (so *observer) sendOrSkip(args models.ListenerArgs) bool {
 		tracing.NewObserverLabels(so.vbID, so.collectionIDs),
 	)
 
-	tracingContextAwareListenerArgs := models.ListenerArgs{Event: args.Event, TraceContext: opTrace.RootContext()}
+	args.TraceContext = opTrace.RootContext()
 
-	so.listener(tracingContextAwareListenerArgs)
+	so.listener(args)
 
 	opTrace.Finish()
 	return true
@@ -269,6 +304,8 @@ func (so *observer) SnapshotMarker(event models.DcpSnapshotMarker) {
 		return
 	}
 
+	so.inOSOSnapshot = false
+	so.osoMaxSeqNo = 0
 	so.currentSnapshot = &models.SnapshotMarker{
 		StartSeqNo: event.StartSeqNo,
 		EndSeqNo:   event.EndSeqNo,
@@ -280,6 +317,10 @@ func (so *observer) SnapshotMarker(event models.DcpSnapshotMarker) {
 }
 
 func (so *observer) IsInSnapshotMarker(seqNo uint64) bool {
+	if so.inOSOSnapshot {
+		return true
+	}
+
 	isIn := so.currentSnapshot != nil &&
 		seqNo >= so.currentSnapshot.StartSeqNo && seqNo <= so.currentSnapshot.EndSeqNo
 
@@ -337,6 +378,7 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) { //nolint:dupl
 				CollectionName: colName,
 				EventTime:      eventTime,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		}) {
 			so.totalMutations.Add(1)
 		}
@@ -373,6 +415,7 @@ func (so *observer) Deletion(event gocbcore.DcpDeletion) { //nolint:dupl
 				CollectionName: colName,
 				EventTime:      eventTime,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		}) {
 			so.totalDeletions.Add(1)
 		}
@@ -405,6 +448,7 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
 				CollectionName: colName,
 				EventTime:      eventTime,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		}) {
 			so.totalExpirations.Add(1)
 		}
@@ -413,6 +457,9 @@ func (so *observer) Expiration(event gocbcore.DcpExpiration) { //nolint:dupl
 
 // nolint:staticcheck
 func (so *observer) End(event models.DcpStreamEnd, err error) {
+	so.inOSOSnapshot = false
+	so.osoMaxSeqNo = 0
+
 	if so.endClosed.Load() {
 		return
 	}
@@ -445,6 +492,7 @@ func (so *observer) CreateCollection(event gocbcore.DcpCollectionCreation) {
 				ScopeName:      so.resolveScopeName(event.ScopeID),
 				CollectionName: colName,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		})
 	}
 }
@@ -468,6 +516,7 @@ func (so *observer) DeleteCollection(event gocbcore.DcpCollectionDeletion) {
 				ScopeName:      scopeName,
 				CollectionName: colName,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		})
 	}
 }
@@ -491,6 +540,7 @@ func (so *observer) FlushCollection(event gocbcore.DcpCollectionFlush) {
 				ScopeName:      scopeName,
 				CollectionName: colName,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		})
 	}
 }
@@ -516,6 +566,7 @@ func (so *observer) CreateScope(event gocbcore.DcpScopeCreation) {
 				},
 				ScopeName: scopeName,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		})
 	}
 }
@@ -537,6 +588,7 @@ func (so *observer) DeleteScope(event gocbcore.DcpScopeDeletion) {
 				},
 				ScopeName: so.resolveScopeName(event.ScopeID),
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		})
 	}
 }
@@ -560,17 +612,88 @@ func (so *observer) ModifyCollection(event gocbcore.DcpCollectionModification) {
 				ScopeName:      scopeName,
 				CollectionName: colName,
 			},
+			InOSOSnapshot: so.inOSOSnapshot,
 		})
 	}
 }
 
 func (so *observer) OSOSnapshot(event gocbcore.DcpOSOSnapshot) {
-	so.sendOrSkip(models.ListenerArgs{
-		Event: event,
-	})
+	if so.closed.Load() {
+		return
+	}
+
+	switch event.SnapshotType {
+	case models.OSOSnapshotStart:
+		so.inOSOSnapshot = true
+		so.osoMaxSeqNo = 0
+		so.currentSnapshot = nil
+		logger.Log.Debug("oso snapshot started", "vbID", so.vbID)
+		so.sendOrSkip(models.ListenerArgs{
+			Event: models.InternalDcpOSOSnapshot{
+				DcpOSOSnapshot: &event,
+			},
+			InOSOSnapshot: true,
+		})
+	case models.OSOSnapshotEnd:
+		maxSeq := so.osoMaxSeqNo
+		so.inOSOSnapshot = false
+		so.osoMaxSeqNo = 0
+
+		var endOffset *models.Offset
+		if maxSeq > 0 {
+			if !so.isActiveForSeqNo(maxSeq) {
+				return
+			}
+			so.completeCatchupIfReached(maxSeq)
+			so.currentSnapshot = &models.SnapshotMarker{
+				StartSeqNo: maxSeq,
+				EndSeqNo:   maxSeq,
+			}
+			endOffset = &models.Offset{
+				SnapshotMarker: so.cloneCurrentSnapshot(),
+				VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
+				SeqNo:          maxSeq,
+				LatestSeqNo:    so.latestSeqNo,
+			}
+		}
+
+		logger.Log.Debug("oso snapshot ended", "vbID", so.vbID, "maxSeqNo", maxSeq)
+		so.sendOrSkip(models.ListenerArgs{
+			Event: models.InternalDcpOSOSnapshot{
+				DcpOSOSnapshot: &event,
+				Offset:         endOffset,
+			},
+		})
+	default:
+		logger.Log.Warn("unknown oso snapshot type", "vbID", so.vbID, "snapshotType", event.SnapshotType)
+		so.sendOrSkip(models.ListenerArgs{
+			Event: models.InternalDcpOSOSnapshot{
+				DcpOSOSnapshot: &event,
+			},
+		})
+	}
 }
 
 func (so *observer) SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced) {
+	if so.inOSOSnapshot {
+		if !so.canForward(advanced.SeqNo, true) {
+			return
+		}
+		so.sendOrSkip(models.ListenerArgs{
+			Event: models.InternalDcpSeqNoAdvance{
+				DcpSeqNoAdvanced: &advanced,
+				Offset: &models.Offset{
+					SnapshotMarker: so.cloneCurrentSnapshot(),
+					VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
+					SeqNo:          advanced.SeqNo,
+					LatestSeqNo:    so.latestSeqNo,
+				},
+			},
+			InOSOSnapshot: true,
+		})
+		return
+	}
+
 	if !so.canForward(advanced.SeqNo, false) {
 		return
 	}

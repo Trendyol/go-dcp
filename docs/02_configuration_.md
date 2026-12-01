@@ -25,7 +25,7 @@ All `go-dcp` constructors — `dcp.NewDcp`, `dcp.NewDcpWithLogger`, and `dcp.New
 | :---------------------- | :----------------------------------------------------------------------------------------------------- |
 | **Connection**          | `hosts`, `username`, `password`, `connectionTimeout`, `connectionBufferSize`, `maxQueueSize`, `maxIdemponentCallAttempts`, `secureConnection`, `rootCAPath` |
 | **Data Filtering**      | `bucketName`, `scopeName`, `collectionNames`, `dcp.listener.skipUntil`                                 |
-| **DCP Stream Settings** | `dcp.mode` (`infinite`/`finite`), `dcp.bufferSize`, `dcp.connectionBufferSize`, `dcp.connectionTimeout`, `dcp.maxQueueSize`, `dcp.config.priority` (`low`/`medium`/`high`), `dcp.config.disableChangeStreams`, `dcp.config.includeXattrs`, `dcp.config.disableCompression` |
+| **DCP Stream Settings** | `dcp.mode` (`infinite`/`finite`), `dcp.bufferSize`, `dcp.connectionBufferSize`, `dcp.connectionTimeout`, `dcp.maxQueueSize`, `dcp.config.priority` (`low`/`medium`/`high`), `dcp.config.disableChangeStreams`, `dcp.config.includeXattrs`, `dcp.config.disableCompression`, `dcp.config.enableOSOBackfill` |
 | **Checkpointing**       | `checkpoint.type` (`auto`/`manual`), `checkpoint.autoReset` (`earliest`/`latest`), `checkpoint.interval`, `checkpoint.timeout` |
 | **Metadata Storage**    | `metadata.type` (`couchbase`/`file`/`noop`), `metadata.readOnly`, `metadata.config`                    |
 | **Membership / Group**  | `dcp.group.name`, `dcp.group.membership.type`, `memberNumber`, `totalMembers`, `rebalanceDelay`, `config`, `leaderElection.*` |

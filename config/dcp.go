@@ -80,6 +80,7 @@ type ExternalDcpConfig struct {
 	DisableChangeStreams bool   `yaml:"disableChangeStreams"`
 	IncludeXattrs        bool   `yaml:"includeXattrs"`
 	DisableCompression   bool   `yaml:"disableCompression"`
+	EnableOSOBackfill    bool   `yaml:"enableOSOBackfill"`
 }
 
 type ExternalDcp struct {

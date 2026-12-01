@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -350,6 +351,94 @@ func TestIntegration_CollectionAndScopeSystemEvents_NoDataLoss(t *testing.T) {
 			t.Fatal("expected go-dcp to exit cleanly when all subscribed collections are dropped (ErrDCPStreamFilterEmpty)")
 		}
 	})
+}
+
+func TestIntegration_OSOBackfill_NoDataLossAndCleanResume(t *testing.T) {
+	env := getClusterEnv(t)
+	if !env.versionAtLeast(t, 7, 1) {
+		t.Skipf("Couchbase %s does not support enable_out_of_order_snapshots=true_with_seqno_advanced (requires >= 7.1)", env.serverVersionString(t))
+	}
+
+	bucket := "dcp-it-oso"
+	env.createBucket(t, bucket, "couchbase", 100, 0)
+	const scopeName = "oso-scope"
+	env.createScope(t, bucket, scopeName)
+	env.createCollection(t, bucket, scopeName, "col-bulk")
+	env.createCollection(t, bucket, scopeName, "col-small")
+
+	writer := env.connectKVClient(t, bucket)
+
+	// Populate a bulk collection alongside a small target collection so initial backfill
+	// from seqNo 0 qualifies for OSO backfill even under server-side dcp_oso_backfill=auto.
+	writeDocsWithOptions(t, writer, scopeName, "col-bulk", "bulk", 0, 500, `{"kind":"bulk"}`, 0)
+	writeDocsWithOptions(t, writer, scopeName, "col-small", "small", 0, 40, `{"kind":"small"}`, 0)
+	// Allow KV flusher to persist initial items to disk before opening the DCP stream.
+	time.Sleep(2 * time.Second)
+
+	checkpointFile := filepath.Join(t.TempDir(), "oso-checkpoint.json")
+	makeCfg := func() *config.Dcp {
+		cfg := env.baseConfig(bucket, "it-oso-group")
+		cfg.ScopeName = scopeName
+		cfg.CollectionNames = []string{"col-small"}
+		cfg.Dcp.Config.EnableOSOBackfill = true
+		cfg.Metadata = config.Metadata{
+			Type: config.MetadataTypeFile,
+			Config: map[string]string{
+				config.FileMetadataFileNameConfig: checkpointFile,
+			},
+		}
+		cfg.Checkpoint.Type = "manual"
+		return cfg
+	}
+
+	tr1 := newEventTracker()
+	conn1, err := godcp.NewDcp(makeCfg(), tr1.listener)
+	if err != nil {
+		t.Fatalf("NewDcp (run 1) failed: %v", err)
+	}
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		conn1.Start()
+	}()
+	waitDcpReady(t, conn1, 30*time.Second)
+
+	waitForCondition(t, 45*time.Second, "all 40 col-small OSO backfill docs delivered", func() bool {
+		return tr1.hasAllMutationsWithPrefix("small", 0, 40)
+	})
+
+	conn1.Commit()
+	conn1.Close()
+	select {
+	case <-done1:
+	case <-time.After(30 * time.Second):
+		t.Fatal("conn1 did not shut down cleanly")
+	}
+
+	// Resume from persisted post-OSO checkpoint and verify subsequent mutations stream cleanly.
+	tr2 := newEventTracker()
+	conn2, err := godcp.NewDcp(makeCfg(), tr2.listener)
+	if err != nil {
+		t.Fatalf("NewDcp (run 2) failed: %v", err)
+	}
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		conn2.Start()
+	}()
+	waitDcpReady(t, conn2, 30*time.Second)
+
+	writeDocsWithOptions(t, writer, scopeName, "col-small", "small", 40, 20, `{"kind":"small-post"}`, 0)
+	waitForCondition(t, 45*time.Second, "all 20 post-OSO docs delivered after resume", func() bool {
+		return tr2.hasAllMutationsWithPrefix("small", 40, 20)
+	})
+
+	conn2.Close()
+	select {
+	case <-done2:
+	case <-time.After(30 * time.Second):
+		t.Fatal("conn2 did not shut down cleanly")
+	}
 }
 
 func itoa(n int) string {

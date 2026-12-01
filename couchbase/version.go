@@ -18,6 +18,7 @@ type Version struct {
 var (
 	SrvVer550 = &Version{5, 5, 0, 0}
 	SrvVer650 = &Version{6, 5, 0, 0}
+	SrvVer710 = &Version{7, 1, 0, 0}
 	SrvVer720 = &Version{7, 2, 0, 0}
 )
 

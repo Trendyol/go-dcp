@@ -32,14 +32,17 @@ type metricCollector struct {
 	endSeqNo     *prometheus.Desc
 	persistSeqNo *prometheus.Desc
 
-	processLatency    *prometheus.Desc
-	dcpLatency        *prometheus.Desc
-	rebalance         *prometheus.Desc
-	rebalancing       *prometheus.Desc
-	rebalanceDuration *prometheus.Desc
-	unackedEvent      *prometheus.Desc
-	streamEnd         *prometheus.Desc
-	osoSnapshot       *prometheus.Desc
+	processLatency        *prometheus.Desc
+	dcpLatency            *prometheus.Desc
+	rebalance             *prometheus.Desc
+	rebalancing           *prometheus.Desc
+	rebalanceDuration     *prometheus.Desc
+	unackedEvent          *prometheus.Desc
+	streamEnd             *prometheus.Desc
+	osoSnapshot           *prometheus.Desc
+	prefetchQueueEvents   *prometheus.Desc
+	prefetchQueueBytes    *prometheus.Desc
+	prefetchQueueMaxBytes *prometheus.Desc
 
 	lag      *prometheus.Desc
 	totalLag *prometheus.Desc
@@ -95,6 +98,9 @@ func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
 		s.unackedEvent,
 		s.streamEnd,
 		s.osoSnapshot,
+		s.prefetchQueueEvents,
+		s.prefetchQueueBytes,
+		s.prefetchQueueMaxBytes,
 		s.lag,
 		s.totalLag,
 		s.activeStream,
@@ -270,6 +276,9 @@ func (s *metricCollector) collectStream(ch chan<- prometheus.Metric) {
 	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndFilterEmpty), "filter_empty")
 	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndError), "error")
 	emitConstMetric(ch, s.osoSnapshot, prometheus.CounterValue, float64(streamMetric.OSOSnapshots))
+	emitConstMetric(ch, s.prefetchQueueEvents, prometheus.GaugeValue, float64(streamMetric.PrefetchQueueEvents))
+	emitConstMetric(ch, s.prefetchQueueBytes, prometheus.GaugeValue, float64(streamMetric.PrefetchQueueBytes))
+	emitConstMetric(ch, s.prefetchQueueMaxBytes, prometheus.GaugeValue, float64(streamMetric.PrefetchQueueMaxBytes))
 }
 
 func (s *metricCollector) collectDiscovery(ch chan<- prometheus.Metric) {
@@ -353,37 +362,40 @@ func NewMetricCollectorWithLabels(
 	}
 
 	return &metricCollector{
-		stream:               stream,
-		client:               client,
-		vBucketDiscovery:     vBucketDiscovery,
-		mutation:             desc("mutation", "total", "Mutation count", "vbId"),
-		deletion:             desc("deletion", "total", "Deletion count", "vbId"),
-		expiration:           desc("expiration", "total", "Expiration count", "vbId"),
-		agentQueueCurrent:    desc("agent_queue", "current", "Client queue current", "address", "is_dcp"),
-		agentQueueMax:        desc("agent_queue", "max", "Client queue max", "address", "is_dcp"),
-		streamRollback:       desc("stream_rollback", "total", "Total DCP stream rollbacks encountered while opening streams"),
-		currentSeqNo:         desc("seq_no", "current", "Current seq no", "vbId"),
-		startSeqNo:           desc("start_seq_no", "current", "Start seq no", "vbId"),
-		endSeqNo:             desc("end_seq_no", "current", "End seq no", "vbId"),
-		persistSeqNo:         desc("persist_seq_no", "current", "Persist seq no", "vbId"),
-		lag:                  desc("lag", "current", "Lag", "vbId"),
-		totalLag:             desc("total_lag", "current", "Total Lag"),
-		processLatency:       desc("process_latency_ms", "current", "Latest process latency ms"),
-		dcpLatency:           desc("dcp_latency_ms", "current", "Latest consumed dcp message latency ms"),
-		rebalance:            desc("rebalance", "current", "Rebalance count"),
-		rebalancing:          desc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
-		rebalanceDuration:    desc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),
-		unackedEvent:         desc("unacked_event", "current", "Current number of delivered events awaiting consumer Ack"),
-		streamEnd:            desc("stream_end", "total", "Total organic DCP stream end events by reason", "reason"),
-		osoSnapshot:          desc("oso_snapshot", "total", "Total completed OSO backfill snapshots"),
-		activeStream:         desc("active_stream", "current", "Active stream"),
-		totalMembers:         desc("total_members", "current", "Total members"),
-		memberNumber:         desc("member_number", "current", "Member number"),
-		membershipType:       desc("membership_type", "current", "Membership type", "type"),
-		vBucketCount:         desc("vbucket_count", "current", "Total bucket vBucket count"),
-		assignedVBucketCount: desc("assigned_vbucket_count", "current", "Number of vBuckets assigned to this member"),
-		vBucketRangeStart:    desc("vbucket_range_start", "current", "VBucket range start"),
-		vBucketRangeEnd:      desc("vbucket_range_end", "current", "VBucket range end"),
+		stream:                stream,
+		client:                client,
+		vBucketDiscovery:      vBucketDiscovery,
+		mutation:              desc("mutation", "total", "Mutation count", "vbId"),
+		deletion:              desc("deletion", "total", "Deletion count", "vbId"),
+		expiration:            desc("expiration", "total", "Expiration count", "vbId"),
+		agentQueueCurrent:     desc("agent_queue", "current", "Client queue current", "address", "is_dcp"),
+		agentQueueMax:         desc("agent_queue", "max", "Client queue max", "address", "is_dcp"),
+		streamRollback:        desc("stream_rollback", "total", "Total DCP stream rollbacks encountered while opening streams"),
+		currentSeqNo:          desc("seq_no", "current", "Current seq no", "vbId"),
+		startSeqNo:            desc("start_seq_no", "current", "Start seq no", "vbId"),
+		endSeqNo:              desc("end_seq_no", "current", "End seq no", "vbId"),
+		persistSeqNo:          desc("persist_seq_no", "current", "Persist seq no", "vbId"),
+		lag:                   desc("lag", "current", "Lag", "vbId"),
+		totalLag:              desc("total_lag", "current", "Total Lag"),
+		processLatency:        desc("process_latency_ms", "current", "Latest process latency ms"),
+		dcpLatency:            desc("dcp_latency_ms", "current", "Latest consumed dcp message latency ms"),
+		rebalance:             desc("rebalance", "current", "Rebalance count"),
+		rebalancing:           desc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
+		rebalanceDuration:     desc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),
+		unackedEvent:          desc("unacked_event", "current", "Current number of delivered events awaiting consumer Ack"),
+		streamEnd:             desc("stream_end", "total", "Total organic DCP stream end events by reason", "reason"),
+		osoSnapshot:           desc("oso_snapshot", "total", "Total completed OSO backfill snapshots"),
+		prefetchQueueEvents:   desc("prefetch_queue_events", "current", "Current number of events queued in the prefetch buffer"),
+		prefetchQueueBytes:    desc("prefetch_queue_bytes", "current", "Current number of bytes held in the prefetch buffer"),
+		prefetchQueueMaxBytes: desc("prefetch_queue_bytes", "max", "Configured maximum byte capacity of the prefetch buffer"),
+		activeStream:          desc("active_stream", "current", "Active stream"),
+		totalMembers:          desc("total_members", "current", "Total members"),
+		memberNumber:          desc("member_number", "current", "Member number"),
+		membershipType:        desc("membership_type", "current", "Membership type", "type"),
+		vBucketCount:          desc("vbucket_count", "current", "Total bucket vBucket count"),
+		assignedVBucketCount:  desc("assigned_vbucket_count", "current", "Number of vBuckets assigned to this member"),
+		vBucketRangeStart:     desc("vbucket_range_start", "current", "VBucket range start"),
+		vBucketRangeEnd:       desc("vbucket_range_end", "current", "VBucket range end"),
 		membershipDeadPruned: desc(
 			"membership_dead_pruned", "total", "Total dead member entries pruned from Couchbase membership",
 		),

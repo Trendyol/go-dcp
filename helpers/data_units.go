@@ -18,61 +18,63 @@ func panicResolveSizeError(err error) {
 	panic(err)
 }
 
-func resolveNumericSize(input any) (int, bool) {
+func resolveNumericSize(input any) (int, bool, error) {
 	switch value := input.(type) {
 	case int:
 		if value < 0 {
-			panicResolveSizeError(fmt.Errorf("negative size value is not allowed: %d", value))
+			return 0, true, fmt.Errorf("negative size value is not allowed: %d", value)
 		}
-		return value, true
+		return value, true, nil
 	case int64:
 		if value < 0 || value > math.MaxInt {
-			panicResolveSizeError(fmt.Errorf("size value out of range: %d", value))
+			return 0, true, fmt.Errorf("size value out of range: %d", value)
 		}
-		return int(value), true
+		return int(value), true, nil
 	case uint:
 		if uint64(value) > math.MaxInt {
-			panicResolveSizeError(fmt.Errorf("size value overflows int: %d", value))
+			return 0, true, fmt.Errorf("size value overflows int: %d", value)
 		}
-		return int(value), true
+		return int(value), true, nil
 	case uint64:
 		if value > math.MaxInt {
-			panicResolveSizeError(fmt.Errorf("size value overflows int: %d", value))
+			return 0, true, fmt.Errorf("size value overflows int: %d", value)
 		}
-		return int(value), true
+		return int(value), true, nil
 	case float64:
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value >= maxExactIntFloat64 {
-			panicResolveSizeError(fmt.Errorf("invalid float size value: %v", value))
+			return 0, true, fmt.Errorf("invalid float size value: %v", value)
 		}
-		return int(value), true
+		return int(value), true, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
-func ResolveUnionIntOrStringValue(input any) int {
-	if result, ok := resolveNumericSize(input); ok {
-		return result
+func ParseUnionIntOrStringValue(input any) (int, error) {
+	if result, ok, err := resolveNumericSize(input); ok {
+		return result, err
 	}
 
 	if value, ok := input.(string); ok {
 		intValue, err := strconv.ParseInt(value, 10, 64)
 		if err == nil {
 			if intValue < 0 || intValue > math.MaxInt {
-				panicResolveSizeError(fmt.Errorf("size value out of range: %d", intValue))
+				return 0, fmt.Errorf("size value out of range: %d", intValue)
 			}
-			return int(intValue)
+			return int(intValue), nil
 		}
 
-		result, err := convertSizeUnitToByte(value)
-		if err != nil {
-			logger.Log.Error("error while convert size unit to byte", "error", err)
-			panic(err)
-		}
-
-		return result
+		return convertSizeUnitToByte(value)
 	}
 
-	return 0
+	return 0, nil
+}
+
+func ResolveUnionIntOrStringValue(input any) int {
+	result, err := ParseUnionIntOrStringValue(input)
+	if err != nil {
+		panicResolveSizeError(err)
+	}
+	return result
 }
 
 func convertSizeUnitToByte(str string) (int, error) {

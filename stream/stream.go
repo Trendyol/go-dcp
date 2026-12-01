@@ -57,17 +57,20 @@ type persistSeqNoUUIDSetter interface {
 }
 
 type Metric struct {
-	ProcessLatency       int64
-	DcpLatency           int64
-	Rebalance            int
-	Rebalancing          bool
-	RebalanceDurationMs  int64
-	UnackedEvents        int64
-	StreamEndOk          int64
-	StreamEndClosed      int64
-	StreamEndFilterEmpty int64
-	StreamEndError       int64
-	OSOSnapshots         int64
+	ProcessLatency        int64
+	DcpLatency            int64
+	Rebalance             int
+	Rebalancing           bool
+	RebalanceDurationMs   int64
+	UnackedEvents         int64
+	StreamEndOk           int64
+	StreamEndClosed       int64
+	StreamEndFilterEmpty  int64
+	StreamEndError        int64
+	OSOSnapshots          int64
+	PrefetchQueueEvents   int64
+	PrefetchQueueBytes    int64
+	PrefetchQueueMaxBytes int64
 }
 
 type observerCounterTotals struct {
@@ -158,6 +161,7 @@ type stream struct {
 	eventHandler                 models.EventHandler
 	systemEventHandler           models.SystemEventHandler
 	systemEventDispatcher        *systemEventDispatcher
+	eventDispatcher              *eventDispatcher
 	collectionRegistry           *couchbase.CollectionRegistry
 	config                       *config.Dcp
 	rebalanceTimer               *time.Timer
@@ -986,20 +990,61 @@ func (s *stream) Open() {
 	s.openLocked()
 }
 
+func (s *stream) newEventDispatcherForVBuckets(vbCount int) *eventDispatcher {
+	if s.config == nil || !s.config.Dcp.Prefetch.Enabled || vbCount <= 0 {
+		return nil
+	}
+
+	workers := s.config.Dcp.Prefetch.Workers
+	if workers <= 0 {
+		workers = 1
+	}
+	workers = min(workers, vbCount)
+
+	maxBytes := int64(helpers.ResolveUnionIntOrStringValue(s.config.Dcp.Prefetch.BufferSize))
+	if maxBytes <= 0 {
+		maxBytes = int64(helpers.ResolveUnionIntOrStringValue(s.config.Dcp.BufferSize))
+	}
+
+	logger.Log.Info(
+		"dcp prefetch enabled",
+		"workers", workers,
+		"bufferSizeBytes", maxBytes,
+	)
+
+	return newEventDispatcher(workers, maxBytes, s.listen, s.listenEnd)
+}
+
 func (s *stream) buildObservers(
 	vBuckets int,
 	offsets *wrapper.ConcurrentSwissMap[uint16, *models.Offset],
 	rollbackDisabled bool,
 	lifecycle *streamLifecycle,
+	eventDisp *eventDispatcher,
 ) *wrapper.ConcurrentSwissMap[uint16, couchbase.Observer] {
 	observerCfg := *s.config
 	observerCfg.RollbackMitigation.Disabled = rollbackDisabled
 
+	listenFn := s.listen
+	endFn := func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) }
+	if eventDisp != nil {
+		listenFn = func(args models.ListenerArgs) { eventDisp.enqueueEvent(args) }
+		endFn = func(ctx models.DcpStreamEndContext) {
+			if s.streamEndNotSupportedData != nil && s.streamEndNotSupportedData.ending.Load() {
+				select {
+				case <-s.streamEndNotSupportedData.queue:
+				default:
+				}
+			}
+			eventDisp.enqueueEnd(ctx, lifecycle)
+		}
+	}
+
 	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](uint64(vBuckets))
 	offsets.Range(func(vbID uint16, off *models.Offset) bool {
 		obs := couchbase.NewObserver(&observerCfg,
-			vbID, off.LatestSeqNo, s.listen,
-			func(ctx models.DcpStreamEndContext) { s.listenEnd(ctx, lifecycle) },
+			vbID, off.LatestSeqNo, listenFn,
+			endFn,
 			s.collectionIDs, s.tracerComponent,
 		)
 		if setter, ok := obs.(couchbase.CollectionRegistryAware); ok && s.collectionRegistry != nil {
@@ -1072,7 +1117,8 @@ func (s *stream) openLocked() {
 		rollbackDisabled = true
 	}
 
-	observers := s.buildObservers(vBuckets, offsets, rollbackDisabled, lifecycle)
+	eventDisp := s.newEventDispatcherForVBuckets(len(vbIDs))
+	observers := s.buildObservers(vBuckets, offsets, rollbackDisabled, lifecycle, eventDisp)
 
 	if s.pendingAcks != nil {
 		s.pendingAcks.reset()
@@ -1088,6 +1134,7 @@ func (s *stream) openLocked() {
 	s.anyDirtyOffset = anyDirtyOffset
 	s.observers = observers
 	s.systemEventDispatcher = dispatcher
+	s.eventDispatcher = eventDisp
 	s.stateMu.Unlock()
 
 	if !rollbackDisabled && len(vbIDs) > 0 {
@@ -1572,10 +1619,17 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 	s.rollbackMitigation = nil
 	dispatcher := s.systemEventDispatcher
 	s.systemEventDispatcher = nil
+	eventDisp := s.eventDispatcher
+	s.eventDispatcher = nil
 	s.stateMu.Unlock()
 
 	if lifecycle != nil {
 		lifecycle.markClosing()
+	}
+	if eventDisp != nil {
+		eventDisp.abort()
+	}
+	if lifecycle != nil {
 		lifecycle.wg.Wait()
 	}
 
@@ -1603,6 +1657,10 @@ func (s *stream) closeLocked(closeWithCancel bool) {
 			observer.CloseEnd()
 			return true
 		})
+	}
+
+	if eventDisp != nil {
+		eventDisp.wait()
 	}
 
 	if s.config.Checkpoint.Type == CheckpointTypeAuto && cp != nil {
@@ -1706,18 +1764,31 @@ func (s *stream) GetMetric() (*Metric, int32) {
 	if s.pendingAcks != nil {
 		unacked = s.pendingAcks.count()
 	}
+
+	s.stateMu.RLock()
+	eventDisp := s.eventDispatcher
+	s.stateMu.RUnlock()
+
+	var prefetchEvents, prefetchBytes, prefetchMaxBytes int64
+	if eventDisp != nil {
+		prefetchEvents, prefetchBytes, prefetchMaxBytes = eventDisp.metrics()
+	}
+
 	return &Metric{
-		ProcessLatency:       s.processLatencyMs.Load(),
-		DcpLatency:           s.dcpLatencyMs.Load(),
-		Rebalance:            int(s.rebalanceCount.Load()),
-		Rebalancing:          s.rebalancing.Load(),
-		RebalanceDurationMs:  s.rebalanceDurationMs.Load(),
-		UnackedEvents:        unacked,
-		StreamEndOk:          s.streamEndOk.Load(),
-		StreamEndClosed:      s.streamEndClosed.Load(),
-		StreamEndFilterEmpty: s.streamEndFilterEmpty.Load(),
-		StreamEndError:       s.streamEndError.Load(),
-		OSOSnapshots:         s.osoSnapshots.Load(),
+		ProcessLatency:        s.processLatencyMs.Load(),
+		DcpLatency:            s.dcpLatencyMs.Load(),
+		Rebalance:             int(s.rebalanceCount.Load()),
+		Rebalancing:           s.rebalancing.Load(),
+		RebalanceDurationMs:   s.rebalanceDurationMs.Load(),
+		UnackedEvents:         unacked,
+		StreamEndOk:           s.streamEndOk.Load(),
+		StreamEndClosed:       s.streamEndClosed.Load(),
+		StreamEndFilterEmpty:  s.streamEndFilterEmpty.Load(),
+		StreamEndError:        s.streamEndError.Load(),
+		OSOSnapshots:          s.osoSnapshots.Load(),
+		PrefetchQueueEvents:   prefetchEvents,
+		PrefetchQueueBytes:    prefetchBytes,
+		PrefetchQueueMaxBytes: prefetchMaxBytes,
 	}, s.activeStreams.Load()
 }
 

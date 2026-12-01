@@ -141,7 +141,7 @@ func TestMetricCollector_NilObservers(t *testing.T) {
 		},
 		&fakeVBucketDiscovery{metric: &stream.VBucketDiscoveryMetric{Type: "static"}},
 	)
-	ch := make(chan prometheus.Metric, 32)
+	ch := make(chan prometheus.Metric, 64)
 	mc.Collect(ch)
 	close(ch)
 	// Even when observers == nil (during rebalance), stream/discovery/checkpoint metrics are still emitted.
@@ -381,6 +381,7 @@ func newRichMetricCollectorFixture() (*metricCollector, *fakeMetricClient) {
 		metric: &stream.Metric{
 			ProcessLatency: 7, DcpLatency: 12, Rebalance: 5, Rebalancing: true, RebalanceDurationMs: 350,
 			UnackedEvents: 9, StreamEndOk: 1, StreamEndClosed: 2, StreamEndFilterEmpty: 3, StreamEndError: 4, OSOSnapshots: 6,
+			PrefetchQueueEvents: 11, PrefetchQueueBytes: 4096, PrefetchQueueMaxBytes: 16384,
 		},
 		checkpointMetric: &stream.CheckpointMetric{
 			OffsetWrite: 8, OffsetWriteLatency: 15, SaveSuccess: 20, SaveError: 2, CorruptedReset: 1,
@@ -563,5 +564,24 @@ func TestNewLabeledGatherer(t *testing.T) {
 	}
 	if vals["prelabeled_gauge:bucket=custom-bucket:group=g1"] != 7 {
 		t.Fatalf("expected existing bucket label preserved and group added: %v", vals)
+	}
+}
+
+func TestMetricCollector_PrefetchMetrics(t *testing.T) {
+	mc, _ := newRichMetricCollectorFixture()
+	types, vals := gatherMetricMap(t, mc)
+
+	checks := map[string]float64{
+		"cbgo_prefetch_queue_events_current": 11,
+		"cbgo_prefetch_queue_bytes_current":  4096,
+		"cbgo_prefetch_queue_bytes_max":      16384,
+	}
+	for name, want := range checks {
+		if types[name] != dto.MetricType_GAUGE {
+			t.Errorf("%s type = %v, want GAUGE", name, types[name])
+		}
+		if vals[name] != want {
+			t.Errorf("%s = %v, want %v", name, vals[name], want)
+		}
 	}
 }

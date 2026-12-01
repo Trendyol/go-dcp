@@ -83,9 +83,16 @@ type ExternalDcpConfig struct {
 	EnableOSOBackfill    bool   `yaml:"enableOSOBackfill"`
 }
 
+type DCPPrefetch struct {
+	BufferSize any  `yaml:"bufferSize"`
+	Workers    int  `yaml:"workers"`
+	Enabled    bool `yaml:"enabled"`
+}
+
 type ExternalDcp struct {
 	BufferSize           any               `yaml:"bufferSize"`
 	ConnectionBufferSize any               `yaml:"connectionBufferSize"`
+	Prefetch             DCPPrefetch       `yaml:"prefetch"`
 	Listener             DCPListener       `yaml:"listener"`
 	Config               ExternalDcpConfig `yaml:"config"`
 	Mode                 DcpMode           `yaml:"mode"`
@@ -206,7 +213,10 @@ func (c *Dcp) IsAllCollections() bool {
 	return false
 }
 
-const MaxTotalMembers = 4096
+const (
+	MaxTotalMembers    = 4096
+	MaxPrefetchWorkers = 1024
+)
 
 func (c *Dcp) Validate() error {
 	if c.Dcp.Group.Membership.TotalMembers < 1 || c.Dcp.Group.Membership.TotalMembers > MaxTotalMembers {
@@ -226,6 +236,9 @@ func (c *Dcp) Validate() error {
 	if c.LeaderElection.RPC.Port < 0 || c.LeaderElection.RPC.Port > 65535 {
 		return fmt.Errorf("leaderElection.rpc.port must be between 0 and 65535, got %d", c.LeaderElection.RPC.Port)
 	}
+	if err := c.validatePrefetch(); err != nil {
+		return err
+	}
 	if c.IsAllScopes() && len(c.CollectionNames) > 0 {
 		for _, name := range c.CollectionNames {
 			if name != WildcardCollectionName {
@@ -237,6 +250,23 @@ func (c *Dcp) Validate() error {
 		if !isValidMetricLabelName(name) {
 			return fmt.Errorf("metric.labels contains invalid prometheus label name %q", name)
 		}
+	}
+	return nil
+}
+
+func (c *Dcp) validatePrefetch() error {
+	if c.Dcp.Prefetch.Workers < 0 || c.Dcp.Prefetch.Workers > MaxPrefetchWorkers {
+		return fmt.Errorf("dcp.prefetch.workers must be between 0 and %d, got %d", MaxPrefetchWorkers, c.Dcp.Prefetch.Workers)
+	}
+	if !c.Dcp.Prefetch.Enabled || c.Dcp.Prefetch.BufferSize == nil {
+		return nil
+	}
+	size, err := helpers.ParseUnionIntOrStringValue(c.Dcp.Prefetch.BufferSize)
+	if err != nil {
+		return fmt.Errorf("invalid dcp.prefetch.bufferSize: %w", err)
+	}
+	if size <= 0 {
+		return fmt.Errorf("dcp.prefetch.bufferSize must be greater than 0, got %d", size)
 	}
 	return nil
 }
@@ -672,6 +702,15 @@ func (c *Dcp) applyDefaultDcp() {
 
 	if c.Dcp.MaxQueueSize <= 0 {
 		c.Dcp.MaxQueueSize = 2048
+	}
+
+	if c.Dcp.Prefetch.Enabled {
+		if c.Dcp.Prefetch.BufferSize == nil {
+			c.Dcp.Prefetch.BufferSize = helpers.ResolveUnionIntOrStringValue(c.Dcp.BufferSize)
+		}
+		if c.Dcp.Prefetch.Workers == 0 {
+			c.Dcp.Prefetch.Workers = 1
+		}
 	}
 }
 

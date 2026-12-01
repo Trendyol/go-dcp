@@ -747,3 +747,83 @@ func TestConfig_MetricLabelsValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
+	// Disabled by default: prefetch stays opt-in and untouched.
+	def := &Dcp{}
+	def.ApplyDefaults()
+	if def.Dcp.Prefetch.Enabled || def.Dcp.Prefetch.Workers != 0 || def.Dcp.Prefetch.BufferSize != nil {
+		t.Fatalf("expected prefetch disabled by default, got %+v", def.Dcp.Prefetch)
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("default config failed validation: %v", err)
+	}
+
+	// Enabled without explicit bufferSize/workers inherits dcp.bufferSize and workers=1.
+	enabled := &Dcp{
+		Dcp: ExternalDcp{
+			BufferSize: "8mb",
+			Prefetch:   DCPPrefetch{Enabled: true},
+		},
+	}
+	enabled.ApplyDefaults()
+	if enabled.Dcp.Prefetch.Workers != 1 {
+		t.Fatalf("expected default prefetch workers = 1, got %d", enabled.Dcp.Prefetch.Workers)
+	}
+	if got := helpers.ResolveUnionIntOrStringValue(enabled.Dcp.Prefetch.BufferSize); got != 8*1024*1024 {
+		t.Fatalf("expected prefetch bufferSize to inherit 8mb, got %d", got)
+	}
+	if err := enabled.Validate(); err != nil {
+		t.Fatalf("enabled prefetch config failed validation: %v", err)
+	}
+
+	// Explicit custom bufferSize and workers are preserved.
+	custom := &Dcp{
+		Dcp: ExternalDcp{
+			Prefetch: DCPPrefetch{Enabled: true, BufferSize: "32mb", Workers: 8},
+		},
+	}
+	custom.ApplyDefaults()
+	if custom.Dcp.Prefetch.Workers != 8 {
+		t.Fatalf("expected prefetch workers = 8, got %d", custom.Dcp.Prefetch.Workers)
+	}
+	if err := custom.Validate(); err != nil {
+		t.Fatalf("custom prefetch config failed validation: %v", err)
+	}
+
+	// Invalid configs are rejected cleanly by Validate().
+	invalidCases := []struct {
+		name string
+		cfg  *Dcp
+	}{
+		{
+			name: "negative workers",
+			cfg:  &Dcp{Dcp: ExternalDcp{Prefetch: DCPPrefetch{Enabled: true, Workers: -1}}},
+		},
+		{
+			name: "workers above max",
+			cfg:  &Dcp{Dcp: ExternalDcp{Prefetch: DCPPrefetch{Enabled: true, Workers: MaxPrefetchWorkers + 1}}},
+		},
+		{
+			name: "zero bufferSize",
+			cfg:  &Dcp{Dcp: ExternalDcp{Prefetch: DCPPrefetch{Enabled: true, BufferSize: 0, Workers: 2}}},
+		},
+		{
+			name: "invalid bufferSize string",
+			cfg:  &Dcp{Dcp: ExternalDcp{Prefetch: DCPPrefetch{Enabled: true, BufferSize: "10tb", Workers: 2}}},
+		},
+		{
+			name: "negative bufferSize string",
+			cfg:  &Dcp{Dcp: ExternalDcp{Prefetch: DCPPrefetch{Enabled: true, BufferSize: "-4mb", Workers: 2}}},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Dcp.Group.Membership.TotalMembers = 1
+			tc.cfg.Dcp.Group.Membership.MemberNumber = 1
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

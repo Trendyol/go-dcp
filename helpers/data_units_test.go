@@ -91,6 +91,24 @@ func TestResolveUnionIntOrStringValue_PanicsOnInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestParseUnionIntOrStringValue(t *testing.T) {
+	got, err := ParseUnionIntOrStringValue("8mb")
+	if err != nil || got != 8*1024*1024 {
+		t.Fatalf("ParseUnionIntOrStringValue(\"8mb\") = (%d, %v), want (%d, nil)", got, err, 8*1024*1024)
+	}
+
+	got, err = ParseUnionIntOrStringValue(4096)
+	if err != nil || got != 4096 {
+		t.Fatalf("ParseUnionIntOrStringValue(4096) = (%d, %v), want (4096, nil)", got, err)
+	}
+
+	for _, bad := range []any{"invalid-size", "-10mb", -1, int64(-1), float64(-1.5)} {
+		if _, err := ParseUnionIntOrStringValue(bad); err == nil {
+			t.Errorf("expected error for invalid input %v", bad)
+		}
+	}
+}
+
 func TestConvertToBytes(t *testing.T) {
 	testCases := []struct {
 		input    string

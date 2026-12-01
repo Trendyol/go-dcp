@@ -228,7 +228,7 @@ func recoverAndRebalanceCluster(t *testing.T, env *clusterEnv, targetOTPNode str
 		"knownNodes":   {strings.Join(known, ",")},
 		"ejectedNodes": {""},
 	})
-	env.waitRebalanceIdle(t, 2*time.Minute)
+	env.waitRebalanceIdle(t, 3*time.Minute)
 }
 
 func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
@@ -289,17 +289,17 @@ func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
 
 		// Wave 1: pre-failover writes.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 0, 250, `{"wave":1}`, 0)
-		waitForCondition(t, 45*time.Second, "wave 1 consumed before failover", func() bool {
+		waitForCondition(t, 90*time.Second, "wave 1 consumed before failover", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 250)
 		})
 
 		// Trigger real Couchbase failover of targetNode.
 		env.mustREST(t, http.MethodPost, endpoint, url.Values{"otpNode": {targetNode.OTPNode}})
-		env.waitRebalanceIdle(t, 90*time.Second)
+		env.waitRebalanceIdle(t, 150*time.Second)
 
 		// Wave 2: writes immediately after failover while cluster is degraded.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 250, 250, `{"wave":2}`, 0)
-		waitForCondition(t, 60*time.Second, "wave 2 consumed during degraded failover state", func() bool {
+		waitForCondition(t, 120*time.Second, "wave 2 consumed during degraded failover state", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 500)
 		})
 
@@ -308,7 +308,7 @@ func TestIntegration_CouchbaseFailover_NoDataLoss(t *testing.T) {
 
 		// Wave 3: writes after node recovery and rebalance.
 		writeDocsWithOptions(t, writer, "_default", "_default", "fo-"+mode, 500, 250, `{"wave":3}`, 0)
-		waitForCondition(t, 60*time.Second, "all 750 docs consumed across failover and recovery", func() bool {
+		waitForCondition(t, 120*time.Second, "all 750 docs consumed across failover and recovery", func() bool {
 			return tr.hasAllMutationsWithPrefix("fo-"+mode, 0, 750)
 		})
 

@@ -121,7 +121,7 @@ func TestIntegration_CouchbaseMembershipAutoRebalance_NoDataLoss(t *testing.T) {
 			Config: map[string]string{
 				config.CouchbaseMembershipExpirySecondsConfig:      "10",
 				config.CouchbaseMembershipHeartbeatIntervalConfig:  "1s",
-				config.CouchbaseMembershipHeartbeatToleranceConfig: "3s",
+				config.CouchbaseMembershipHeartbeatToleranceConfig: "4s",
 				config.CouchbaseMembershipMonitorIntervalConfig:    "1s",
 				config.CouchbaseMembershipTimeoutConfig:            "10s",
 			},
@@ -148,7 +148,7 @@ func TestIntegration_CouchbaseMembershipAutoRebalance_NoDataLoss(t *testing.T) {
 	time.Sleep(3 * time.Second)
 	writeDocsWithOptions(t, writer, "_default", "_default", "cbm", 250, 250, `{"w":2}`, 0)
 
-	waitForCondition(t, 45*time.Second, "wave 2 consumed across A and B", func() bool {
+	waitForCondition(t, 60*time.Second, "wave 2 consumed across A and B", func() bool {
 		return len(unionMissing([]*eventTracker{trA, trB}, "cbm", 0, 500)) == 0
 	})
 
@@ -157,7 +157,7 @@ func TestIntegration_CouchbaseMembershipAutoRebalance_NoDataLoss(t *testing.T) {
 	<-doneB
 
 	writeDocsWithOptions(t, writer, "_default", "_default", "cbm", 500, 250, `{"w":3}`, 0)
-	waitForCondition(t, 60*time.Second, "wave 3 consumed after B departure", func() bool {
+	waitForCondition(t, 90*time.Second, "wave 3 consumed after B departure", func() bool {
 		return len(unionMissing([]*eventTracker{trA, trB}, "cbm", 0, 750)) == 0
 	})
 

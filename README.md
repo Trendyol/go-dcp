@@ -25,7 +25,6 @@ This repository contains a Go implementation of a Couchbase Database Change Prot
     + [MongoDB Connector](https://github.com/Trendyol/go-dcp-mongodb)
     + [Cassandra Connector](https://github.com/Trendyol/go-dcp-cassandra)
     + [Redis Connector](https://github.com/Trendyol/go-dcp-redis)
-    + [SQL Connector](https://github.com/Trendyol/go-dcp-sql)
     + [BigQuery Connector](https://github.com/Trendyol/go-dcp-bq)
 
 ### Example

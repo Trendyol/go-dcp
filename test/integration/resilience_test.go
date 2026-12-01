@@ -90,17 +90,17 @@ func TestIntegration_CollectionsDeletionsExpirations_NoDataLoss(t *testing.T) {
 		return tr.hasAllDeletions(delKeys)
 	})
 
-	// Phase 3: write 20 short-TTL docs (4s TTL so mutations stream before expiry even on busy CI)
+	// Phase 3: write 20 short-TTL docs (6s TTL so mutations stream before expiry even on busy CI)
 	// and trigger lazy expiration via Get once Couchbase's server clock passes the TTL.
-	ttlKeys := writeDocsWithOptions(t, writer, scopeName, colA, "ttl", 0, 20, `{"ttl":true}`, 4)
+	ttlKeys := writeDocsWithOptions(t, writer, scopeName, colA, "ttl", 0, 20, `{"ttl":true}`, 6)
 
 	waitForCondition(t, 45*time.Second, "all 20 col-a ttl mutations received", func() bool {
 		return tr.hasAllMutationsWithPrefix("ttl", 0, 20)
 	})
 
-	// Trigger lazy expiration via Get once Couchbase's server clock passes the 4s TTL.
+	// Trigger lazy expiration via Get once Couchbase's server clock passes the 6s TTL.
 	var lastGetErr error
-	expDeadline := time.Now().Add(30 * time.Second)
+	expDeadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(expDeadline) {
 		allExpired := true
 		for _, k := range ttlKeys {

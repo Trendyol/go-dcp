@@ -276,8 +276,10 @@ func (l *streamLifecycle) isClosing() bool {
 }
 
 type streamEndNotSupportedData struct {
-	queue  chan struct{}
-	ending atomic.Bool
+	queue    chan struct{}
+	closeSem chan struct{}
+	ending   atomic.Bool
+	opMu     sync.RWMutex
 }
 
 func (s *stream) isStaleOffset(
@@ -781,16 +783,64 @@ func (s *stream) onBranchInvalidated(vbID uint16, streamGen uint64, lifecycle *s
 	}()
 }
 
+func (s *stream) acquireLegacyResyncSlot(ctx context.Context) bool {
+	if s.streamEndNotSupportedData == nil || s.streamEndNotSupportedData.closeSem == nil {
+		return true
+	}
+	select {
+	case s.streamEndNotSupportedData.closeSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *stream) releaseLegacyResyncSlot() {
+	if s.streamEndNotSupportedData == nil || s.streamEndNotSupportedData.closeSem == nil {
+		return
+	}
+	<-s.streamEndNotSupportedData.closeSem
+}
+
+func (s *stream) canResyncBranch(vbID uint16, streamGen uint64, lifecycle *streamLifecycle) bool {
+	return !s.closed.Load() && !lifecycle.isClosing() && s.isObserverBranchInvalidatedAt(vbID, streamGen)
+}
+
 func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycle *streamLifecycle) {
+	if !s.canResyncBranch(vbID, streamGen, lifecycle) {
+		return
+	}
+
+	ctx, cancel := s.newOpenContext(lifecycle)
+	defer cancel()
+
+	// On Couchbase < 5.5.0, gocbcore's MB-26363 workaround reads client.opList
+	// (Find / FindOpenStream) without holding client.lock on CmdDcpCloseStream
+	// responses. Serialize CloseStream calls before acquiring vbMu so queued
+	// resyncs do not block reopenStream on other vBuckets or race with opList writes.
+	if !s.acquireLegacyResyncSlot(ctx) {
+		return
+	}
+	defer s.releaseLegacyResyncSlot()
+
+	if !s.canResyncBranch(vbID, streamGen, lifecycle) {
+		return
+	}
+
 	vbMu := lifecycle.vbLock(vbID)
 	vbMu.Lock()
 	defer vbMu.Unlock()
 
-	if s.closed.Load() || lifecycle.isClosing() {
+	if !s.canResyncBranch(vbID, streamGen, lifecycle) {
 		return
 	}
-	if !s.isObserverBranchInvalidatedAt(vbID, streamGen) {
-		return
+
+	if s.streamEndNotSupportedData != nil {
+		s.streamEndNotSupportedData.opMu.Lock()
+		defer s.streamEndNotSupportedData.opMu.Unlock()
+		if !s.canResyncBranch(vbID, streamGen, lifecycle) {
+			return
+		}
 	}
 
 	lifecycle.mu.Lock()
@@ -804,11 +854,9 @@ func (s *stream) resyncBranchInvalidated(vbID uint16, streamGen uint64, lifecycl
 	lifecycle.resyncClosing[vbID] = time.Now()
 	lifecycle.mu.Unlock()
 
-	ctx, cancel := s.newOpenContext(lifecycle)
 	closeCtx, closeCancel := context.WithTimeout(ctx, resyncCloseTimeout)
 	err := s.closeStreamWithContext(closeCtx, vbID)
 	closeCancel()
-	cancel()
 
 	if err != nil {
 		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, gocbcore.ErrAmbiguousTimeout) {
@@ -947,8 +995,11 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 	closeWithCancel := s.closeWithCancel
 	s.stateMu.RUnlock()
 
-	isTerminalErr := !isResyncClose && (errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed) ||
-		errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty))
+	// Intentional shutdowns and rebalances always mark lifecycle.closing before
+	// calling CloseStream, so any ErrDCPStreamClosed arriving here (including
+	// gocbcore's < 5.5.0 MB-26363 synthetic StreamEndClosed emitted even when
+	// CloseStream returns an error) must reopen instead of killing the vBucket.
+	isTerminalErr := errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty)
 
 	if !closeWithCancel && endContext.Err != nil {
 		switch {
@@ -956,10 +1007,8 @@ func (s *stream) listenEnd(endContext models.DcpStreamEndContext, lifecycle *str
 			logger.Log.Info("re-opening stream after failover branch change", "vbID", endContext.Event.VbID)
 		case errors.Is(endContext.Err, gocbcore.ErrDCPStreamFilterEmpty):
 			logger.Log.Warn("stream ended because subscribed collection/scope filter is empty", "vbID", endContext.Event.VbID)
-		case !errors.Is(endContext.Err, gocbcore.ErrDCPStreamClosed):
-			logger.Log.Warn("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
 		default:
-			logger.Log.Debug("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
+			logger.Log.Warn("end stream got error", "vbID", endContext.Event.VbID, "error", endContext.Err)
 		}
 	}
 
@@ -1398,6 +1447,14 @@ func (s *stream) openStream(vbID uint16) error {
 }
 
 func (s *stream) openStreamWithContext(ctx context.Context, vbID uint16) error {
+	if s.streamEndNotSupportedData != nil {
+		s.streamEndNotSupportedData.opMu.RLock()
+		defer s.streamEndNotSupportedData.opMu.RUnlock()
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+
 	s.stateMu.RLock()
 	offsets := s.offsets
 	observers := s.observers
@@ -1918,7 +1975,8 @@ func NewStream(client couchbase.Client,
 
 	if version != nil && version.Lower(couchbase.SrvVer550) {
 		st.streamEndNotSupportedData = &streamEndNotSupportedData{
-			queue: make(chan struct{}, 1),
+			queue:    make(chan struct{}, 1),
+			closeSem: make(chan struct{}, 1),
 		}
 	}
 

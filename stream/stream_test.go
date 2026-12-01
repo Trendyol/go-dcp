@@ -111,7 +111,7 @@ func TestStream_LateEndDoesNotCompleteReopenedStream(t *testing.T) {
 }
 
 func TestStream_EndCompletesConsumer(t *testing.T) {
-	for _, err := range []error{nil, gocbcore.ErrDCPStreamClosed} {
+	for _, err := range []error{nil, gocbcore.ErrDCPStreamFilterEmpty} {
 		s := newTestStream()
 		s.listenEnd(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}, Err: err}, s.lifecycle)
 		s.wait(s.lifecycle)
@@ -190,24 +190,27 @@ func TestStreamLifecycle_ConcurrentCompletionIsDeliveredOnce(t *testing.T) {
 }
 
 func TestStream_UnexpectedEndReopensStream(t *testing.T) {
-	s := newTestStream()
-	client := s.client.(*streamTestClient)
-	client.opened = make(chan uint16, 1)
-	s.listenEnd(models.DcpStreamEndContext{
-		Event: models.DcpStreamEnd{VbID: 0}, Err: gocbcore.ErrDCPStreamDisconnected,
-	}, s.lifecycle)
-	select {
-	case vbID := <-client.opened:
-		if vbID != 0 {
-			t.Fatalf("reopened wrong vbucket: %d", vbID)
+	for _, endErr := range []error{gocbcore.ErrDCPStreamDisconnected, gocbcore.ErrDCPStreamClosed} {
+		s := newTestStream()
+		client := s.client.(*streamTestClient)
+		client.opened = make(chan uint16, 1)
+		s.listenEnd(models.DcpStreamEndContext{
+			Event: models.DcpStreamEnd{VbID: 0}, Err: endErr,
+		}, s.lifecycle)
+		select {
+		case vbID := <-client.opened:
+			if vbID != 0 {
+				t.Fatalf("err=%v: reopened wrong vbucket: %d", endErr, vbID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("err=%v: unexpected end did not reopen the stream", endErr)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("unexpected end did not reopen the stream")
-	}
-	select {
-	case <-s.lifecycle.done:
-		t.Fatal("recoverable error completed the stream")
-	default:
+		select {
+		case <-s.lifecycle.done:
+			t.Fatalf("err=%v: recoverable error completed the stream", endErr)
+		default:
+		}
+		s.lifecycle.wg.Wait()
 	}
 }
 
@@ -1481,6 +1484,13 @@ func (c *resyncStreamMockClient) OpenStreamWithFilterContext(
 }
 
 func (c *resyncStreamMockClient) handleOpen(ctx context.Context, vbID uint16, off *models.Offset, obs couchbase.Observer) error {
+	c.fullStreamMockClient.mu.Lock()
+	if c.observers == nil {
+		c.observers = map[uint16]couchbase.Observer{}
+	}
+	c.observers[vbID] = obs
+	c.fullStreamMockClient.mu.Unlock()
+
 	c.mu.Lock()
 	c.openCount++
 	fn := c.onOpen
@@ -1669,5 +1679,224 @@ func TestStream_BranchInvalidationResyncSkipsAlreadyReopenedAndRetriesOnCloseErr
 	}
 	if closeAttempts.Load() != 2 {
 		t.Fatalf("expected 2 CloseStream attempts, got %d", closeAttempts.Load())
+	}
+}
+
+func TestStream_LegacyBranchResyncSyntheticClosedAfterCloseErrorReopens(t *testing.T) {
+	// Simulates Couchbase < 5.5.0 (gocbcore MB-26363): CloseStream returns ErrDocumentNotFound
+	// (e.g. after NotMyVbucket requeue or already-dead vBucket) BEFORE dcpBufferQ delivers the
+	// synthesized StreamEndClosed (ErrDCPStreamClosed). Even though resyncClosing was cleared on
+	// the CloseStream error, listenEnd must still reopen the vBucket instead of killing it.
+	st, baseClient, _ := newFullTestStream(&couchbase.Version{Major: 5, Minor: 0}, &couchbase.BucketInfo{})
+	st.reopenRetryDelay = time.Millisecond
+
+	var (
+		mu          sync.Mutex
+		delivered   []string
+		obsByVb     = make(map[uint16]couchbase.Observer)
+		openSeq     = make(map[uint16]int)
+		reopenedCh  = make(chan uint16, 4)
+		closeErrCh  = make(chan struct{}, 1)
+		deliverEndC = make(chan struct{})
+	)
+	st.consumer = &asyncTestConsumer{
+		onEvent: func(ctx *models.ListenerContext) {
+			if m, ok := ctx.Event.(models.DcpMutation); ok {
+				mu.Lock()
+				delivered = append(delivered, string(m.Key))
+				mu.Unlock()
+			}
+			ctx.Ack()
+		},
+	}
+
+	mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+	mockClient.onOpen = func(_ context.Context, vbID uint16, _ *models.Offset, obs couchbase.Observer) error {
+		mu.Lock()
+		obsByVb[vbID] = obs
+		openSeq[vbID]++
+		n := openSeq[vbID]
+		mu.Unlock()
+		if vbID == 0 && n > 1 {
+			obs.SetVbUUID(200)
+			reopenedCh <- vbID
+		} else {
+			obs.SetVbUUID(100)
+		}
+		return nil
+	}
+	mockClient.onClose = func(_ context.Context, vbID uint16) error {
+		mu.Lock()
+		obs := obsByVb[vbID]
+		mu.Unlock()
+		go func() {
+			<-deliverEndC
+			if obs != nil {
+				obs.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+			}
+		}()
+		select {
+		case closeErrCh <- struct{}{}:
+		default:
+		}
+		return gocbcore.ErrDocumentNotFound
+	}
+	st.client = mockClient
+	st.Open()
+	defer st.Close(true)
+
+	obs0, _ := st.observers.Load(0)
+	obs0.SetPersistSeqNo(1)
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 0, EndSeqNo: 1})
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("doc-w1"), Cas: uint64(time.Now().UnixNano())})
+
+	st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 200, SeqNo: 2})
+	select {
+	case <-closeErrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for resync CloseStream error")
+	}
+	// Wait until resyncBranchInvalidated exits and deletes lifecycle.resyncClosing[0].
+	st.lifecycle.wg.Wait()
+
+	// Now deliver the delayed synthetic StreamEndClosed from dcpBufferQ.
+	close(deliverEndC)
+
+	select {
+	case <-reopenedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for vb 0 to reopen after delayed synthetic ErrDCPStreamClosed")
+	}
+
+	if got := st.activeStreams.Load(); got != 2 {
+		t.Fatalf("activeStreams = %d, want 2 after synthetic ErrDCPStreamClosed reopen", got)
+	}
+	select {
+	case <-st.stopCh:
+		t.Fatal("delayed synthetic ErrDCPStreamClosed unexpectedly stopped consumer")
+	default:
+	}
+
+	obs0.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 2, EndSeqNo: 2})
+	obs0.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 2, Key: []byte("doc-w2"), Cas: uint64(time.Now().UnixNano())})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delivered) != 2 || delivered[0] != "doc-w1" || delivered[1] != "doc-w2" {
+		t.Fatalf("unexpected delivered docs: %v", delivered)
+	}
+}
+
+func TestStream_LegacyBranchResyncSerializesCloseStream(t *testing.T) {
+	const numVBs = 16
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{Type: config.MetadataTypeNoop},
+		Checkpoint: config.Checkpoint{
+			Type:      "manual",
+			AutoReset: "earliest",
+		},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+	}
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+	for vb := range uint16(numVBs) {
+		seqNos.Store(vb, 10)
+	}
+	baseClient := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+	consumer := &recordingConsumer{ack: true}
+	vbd := NewVBucketDiscovery(baseClient, cfg, numVBs, EventBus.New())
+	meta := metadata.NewNoopMetadata(cfg, numVBs)
+
+	st := NewStream(
+		baseClient, meta, cfg, &couchbase.Version{Major: 5, Minor: 0}, &couchbase.BucketInfo{},
+		vbd, consumer, map[uint32]string{}, make(chan struct{}),
+		&models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+	).(*stream)
+	st.reopenRetryDelay = time.Millisecond
+
+	var (
+		mu              sync.Mutex
+		obsByVb         = make(map[uint16]couchbase.Observer, numVBs)
+		openSeq         = make(map[uint16]int, numVBs)
+		inFlightClose   atomic.Int32
+		inFlightOpen    atomic.Int32
+		maxConcClose    atomic.Int32
+		overlapDetected atomic.Bool
+		reopenedCount   atomic.Int32
+		allReopenedCh   = make(chan struct{})
+		allReopenOnce   sync.Once
+	)
+
+	mockClient := &resyncStreamMockClient{fullStreamMockClient: baseClient}
+	mockClient.onOpen = func(_ context.Context, vbID uint16, _ *models.Offset, obs couchbase.Observer) error {
+		inFlightOpen.Add(1)
+		defer inFlightOpen.Add(-1)
+		if inFlightClose.Load() > 0 {
+			overlapDetected.Store(true)
+		}
+		time.Sleep(time.Millisecond)
+
+		mu.Lock()
+		obsByVb[vbID] = obs
+		openSeq[vbID]++
+		n := openSeq[vbID]
+		mu.Unlock()
+		if n > 1 {
+			obs.SetVbUUID(200)
+			if reopenedCount.Add(1) == numVBs {
+				allReopenOnce.Do(func() { close(allReopenedCh) })
+			}
+		} else {
+			obs.SetVbUUID(100)
+		}
+		return nil
+	}
+	mockClient.onClose = func(_ context.Context, vbID uint16) error {
+		cur := inFlightClose.Add(1)
+		defer inFlightClose.Add(-1)
+		for {
+			prev := maxConcClose.Load()
+			if cur <= prev || maxConcClose.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if inFlightOpen.Load() > 0 {
+			overlapDetected.Store(true)
+		}
+		time.Sleep(2 * time.Millisecond)
+
+		mu.Lock()
+		obs := obsByVb[vbID]
+		mu.Unlock()
+		if obs != nil {
+			go obs.End(models.DcpStreamEnd{VbID: vbID}, gocbcore.ErrDCPStreamClosed)
+		}
+		return nil
+	}
+	st.client = mockClient
+	st.Open()
+	defer st.Close(true)
+
+	for vb := range uint16(numVBs) {
+		st.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: vb, VbUUID: 200, SeqNo: 5})
+	}
+
+	select {
+	case <-allReopenedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for all %d vbuckets to reopen (got %d)", numVBs, reopenedCount.Load())
+	}
+
+	if got := maxConcClose.Load(); got > 1 {
+		t.Fatalf("expected legacy CloseStream calls to be serialized (max concurrency 1), got %d", got)
+	}
+	if overlapDetected.Load() {
+		t.Fatal("detected concurrent CloseStream and OpenStream overlap in legacy < 5.5.0 mode")
+	}
+	if got := st.activeStreams.Load(); got != numVBs {
+		t.Fatalf("activeStreams = %d, want %d", got, numVBs)
 	}
 }

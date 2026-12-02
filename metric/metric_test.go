@@ -749,6 +749,72 @@ func TestRegisterer_UnhashableAndNilCollectors(t *testing.T) {
 	}
 }
 
+type interfaceWrappingValueCollector struct {
+	prometheus.Collector
+	tag string
+}
+
+func TestRegisterer_WrapperInterfaceAndFactoryClosures(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	wrapped := WrapWithRegisterer(reg)
+
+	// 1. Value-type struct containing an interface field holding an uncomparable collector
+	// has reflect.Type.Comparable() == true, so Unregister must not panic.
+	wrapper1 := interfaceWrappingValueCollector{
+		Collector: unhashableValueCollector{
+			tags: []string{"x"},
+			desc: prometheus.NewDesc("test_iface_wrap_1", "h", nil, nil),
+		},
+		tag: "one",
+	}
+	wrapper2 := interfaceWrappingValueCollector{
+		Collector: unhashableValueCollector{
+			tags: []string{"y"},
+			desc: prometheus.NewDesc("test_iface_wrap_2", "h", nil, nil),
+		},
+		tag: "two",
+	}
+	if err := wrapped.Register(wrapper1); err != nil {
+		t.Fatalf("register wrapper1 failed: %v", err)
+	}
+	if err := wrapped.Register(wrapper2); err != nil {
+		t.Fatalf("register wrapper2 failed: %v", err)
+	}
+	if !wrapped.Unregister(wrapper2) {
+		t.Fatal("expected Unregister(wrapper2) to succeed without panic")
+	}
+
+	// 2. Two CollectorFunc closures from the same factory share the same function PC;
+	// unregistering fn2 must untrack fn2 (not fn1), so UnregisterAll cleans up fn1 cleanly.
+	makeFuncCollector := func(name string) prometheus.Collector {
+		desc := prometheus.NewDesc(name, "h", nil, nil)
+		return prometheus.CollectorFunc(func(ch chan<- prometheus.Metric) {
+			ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1)
+		})
+	}
+	fn1 := makeFuncCollector("test_factory_fn_1")
+	fn2 := makeFuncCollector("test_factory_fn_2")
+	if err := wrapped.Register(fn1); err != nil {
+		t.Fatalf("register fn1 failed: %v", err)
+	}
+	if err := wrapped.Register(fn2); err != nil {
+		t.Fatalf("register fn2 failed: %v", err)
+	}
+	if !wrapped.Unregister(fn2) {
+		t.Fatal("expected Unregister(fn2) to succeed")
+	}
+	if !wrapped.UnregisterAll() {
+		t.Fatal("expected UnregisterAll to unregister remaining wrapper1 and fn1 without leak")
+	}
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather failed: %v", err)
+	}
+	if len(fams) != 0 {
+		t.Fatalf("expected empty registry after UnregisterAll, got %d families", len(fams))
+	}
+}
+
 type blockingSeqNoClient struct {
 	fakeMetricClient
 	calledWithCtx bool

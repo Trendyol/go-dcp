@@ -3,6 +3,7 @@ package metric
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,6 +21,22 @@ func WrapWithRegisterer(reg prometheus.Registerer) *Registerer {
 	}
 }
 
+func collectorDescFingerprint(c prometheus.Collector) []string {
+	ch := make(chan *prometheus.Desc, 16)
+	go func() {
+		defer close(ch)
+		c.Describe(ch)
+	}()
+	var descs []string
+	for d := range ch {
+		if d != nil {
+			descs = append(descs, d.String())
+		}
+	}
+	slices.Sort(descs)
+	return descs
+}
+
 func sameCollector(a, b prometheus.Collector) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -28,11 +45,15 @@ func sameCollector(a, b prometheus.Collector) bool {
 	if ta != tb {
 		return false
 	}
-	if ta.Comparable() {
-		return a == b
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Comparable() && vb.Comparable() {
+		return va.Equal(vb)
+	}
+	if da, db := collectorDescFingerprint(a), collectorDescFingerprint(b); len(da) > 0 || len(db) > 0 {
+		return slices.Equal(da, db)
 	}
 	if ta.Kind() == reflect.Func {
-		return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+		return va.Pointer() == vb.Pointer()
 	}
 	return reflect.DeepEqual(a, b)
 }

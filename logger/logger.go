@@ -27,9 +27,10 @@ const (
 )
 
 type Logger struct {
-	s      *slog.Logger
-	mu     sync.RWMutex
-	custom bool
+	s        *slog.Logger
+	mu       sync.RWMutex
+	custom   bool
+	explicit bool
 }
 
 var Log = &Logger{s: newDefaultSlog(os.Stdout, slog.LevelInfo)}
@@ -106,13 +107,11 @@ func IsCustom() bool {
 }
 
 var (
-	gocbcoreLoggerOnce    sync.Once
-	gocbcoreLoggerInst    = &goCbCoreLogger{}
-	defaultLoggerExplicit atomic.Bool
+	gocbcoreLoggerOnce sync.Once
+	gocbcoreLoggerInst = &goCbCoreLogger{}
 )
 
-func syncGoCbCoreLoggerLevel(level gocbcore.LogLevel) {
-	gocbcoreLoggerInst.setMaxLevel(level)
+func ensureGoCbCoreLoggerRegistered() {
 	gocbcoreLoggerOnce.Do(func() {
 		gocbcore.SetLogger(gocbcoreLoggerInst)
 	})
@@ -125,11 +124,14 @@ func Set(l *slog.Logger) {
 	if l == nil {
 		l = slog.Default()
 	}
+	coreLevel := slogToCore(l)
 	Log.mu.Lock()
 	Log.s = l
 	Log.custom = true
+	Log.explicit = true
+	gocbcoreLoggerInst.setMaxLevel(coreLevel)
 	Log.mu.Unlock()
-	syncGoCbCoreLoggerLevel(slogToCore(l))
+	ensureGoCbCoreLoggerRegistered()
 }
 
 func InitDefaultLogger(logLevel string) {
@@ -140,33 +142,56 @@ func InitDefaultLogger(logLevel string) {
 	}
 
 	s := newDefaultSlog(os.Stdout, level)
+	coreLevel := slogToCore(s)
 	Log.mu.Lock()
 	Log.s = s
 	Log.custom = false
+	Log.explicit = true
+	gocbcoreLoggerInst.setMaxLevel(coreLevel)
 	Log.mu.Unlock()
-	defaultLoggerExplicit.Store(true)
-	syncGoCbCoreLoggerLevel(slogToCore(s))
+	ensureGoCbCoreLoggerRegistered()
+}
+
+// InitDefaultLoggerIfNotCustom initializes the default logger atomically only
+// if no custom *slog.Logger has been installed via Set.
+func InitDefaultLoggerIfNotCustom(logLevel string) {
+	level, err := ParseLevel(logLevel)
+	if err != nil {
+		return
+	}
+
+	s := newDefaultSlog(os.Stdout, level)
+	coreLevel := slogToCore(s)
+	Log.mu.Lock()
+	if Log.custom {
+		Log.mu.Unlock()
+		return
+	}
+	Log.s = s
+	Log.explicit = true
+	gocbcoreLoggerInst.setMaxLevel(coreLevel)
+	Log.mu.Unlock()
+	ensureGoCbCoreLoggerRegistered()
 }
 
 // InitDefaultLoggerIfUnset initializes the default logger only if no custom or
 // explicit default log level has been configured yet.
 func InitDefaultLoggerIfUnset(logLevel string) {
-	if IsCustom() || defaultLoggerExplicit.Load() {
-		return
-	}
 	level, err := ParseLevel(logLevel)
 	if err != nil {
 		return
 	}
+	s := newDefaultSlog(os.Stdout, level)
+	coreLevel := slogToCore(s)
 	Log.mu.Lock()
-	if Log.custom || defaultLoggerExplicit.Load() {
+	if Log.custom || Log.explicit {
 		Log.mu.Unlock()
 		return
 	}
-	s := newDefaultSlog(os.Stdout, level)
 	Log.s = s
+	gocbcoreLoggerInst.setMaxLevel(coreLevel)
 	Log.mu.Unlock()
-	syncGoCbCoreLoggerLevel(slogToCore(s))
+	ensureGoCbCoreLoggerRegistered()
 }
 
 // ParseLevel converts a go-dcp log level string ("error", "warn", "warning",

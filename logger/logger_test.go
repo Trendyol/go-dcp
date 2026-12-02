@@ -290,6 +290,39 @@ func TestInitDefaultLoggerIfUnset_PreservesExplicitLevel(t *testing.T) {
 	if !Log.getBackend().Enabled(context.Background(), slog.LevelDebug) {
 		t.Fatal("expected InitDefaultLoggerIfUnset(INFO) not to clobber explicit DEBUG level")
 	}
+
+	// Custom logger must not be clobbered by InitDefaultLoggerIfNotCustom or concurrent InitDefaultLoggerIfUnset.
+	var customBuf syncBuffer
+	custom := slog.New(slog.NewJSONHandler(&customBuf, &slog.HandlerOptions{Level: slog.LevelError}))
+	Set(custom)
+	InitDefaultLoggerIfNotCustom(DEBUG)
+	InitDefaultLoggerIfUnset(TRACE)
+	if !IsCustom() {
+		t.Fatal("expected IsCustom() to remain true after InitDefaultLoggerIfNotCustom")
+	}
+	if Log.getBackend().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("expected custom ERROR logger level not to be overwritten to DEBUG")
+	}
+	if gocbcoreLoggerInst.maxLevel.Load() != int32(gocbcore.LogError) {
+		t.Fatalf("expected gocbcore maxLevel=%d, got %d", gocbcore.LogError, gocbcoreLoggerInst.maxLevel.Load())
+	}
+
+	// Concurrent Set / InitDefaultLoggerIfNotCustom / InitDefaultLoggerIfUnset must be race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				InitDefaultLoggerIfNotCustom(DEBUG)
+				InitDefaultLoggerIfUnset(INFO)
+			}
+		}()
+	}
+	wg.Wait()
+	if !IsCustom() {
+		t.Fatal("expected custom logger to survive concurrent default-init calls")
+	}
 }
 
 type syncBuffer struct {

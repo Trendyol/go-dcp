@@ -930,5 +930,5 @@ func (c *Dcp) applyLogging() {
 		return
 	}
 
-	logger.InitDefaultLogger(c.Logging.Level)
+	logger.InitDefaultLoggerIfNotCustom(c.Logging.Level)
 }

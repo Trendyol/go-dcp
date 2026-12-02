@@ -26,6 +26,7 @@ const (
 	serverKeepaliveTimeout    = 10 * time.Second
 	serverKeepaliveMinTime    = 5 * time.Second
 	defaultStreamClientTimout = 5 * time.Second
+	errNotLeaderMsg           = "not leader"
 )
 
 var errServerShutdown = errors.New("grpc rpc server shutting down")
@@ -226,7 +227,7 @@ func (s *server) handleRegisterRequest(
 			Kind:  messageKindRegisterResponse,
 			From:  s.handler.myIdentity,
 			OK:    false,
-			Error: "not leader",
+			Error: errNotLeaderMsg,
 		}
 	}
 
@@ -249,13 +250,31 @@ func (s *server) handleRegisterRequest(
 		sc := newStreamClient(sess, s.handler.myIdentity, req.Identity)
 		svc := NewService(sc, req.Identity.Name, req.Identity.ClusterJoinTime)
 		svc.AssignmentStrategy = req.AssignmentStrategy
-		*registeredService = svc
 		if s.handler.serviceDiscovery != nil {
 			if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
-				replaced = sd.addFromSessionReturningReplaced(svc, existing)
+				var accepted bool
+				replaced, accepted = sd.addFromSessionIfLeader(svc, existing)
+				if !accepted {
+					stateMu.Unlock()
+					return &sessionMessage{
+						Kind:  messageKindRegisterResponse,
+						From:  s.handler.myIdentity,
+						OK:    false,
+						Error: errNotLeaderMsg,
+					}
+				}
 			} else {
 				s.handler.serviceDiscovery.Add(svc)
 			}
+		}
+		*registeredService = svc
+	} else if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok && !sd.amILeader.Load() {
+		stateMu.Unlock()
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: errNotLeaderMsg,
 		}
 	}
 	stateMu.Unlock()
@@ -282,7 +301,14 @@ func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
 		}
 	}
 	if s.handler.serviceDiscovery != nil {
-		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); !ok || !sd.amILeader.Load() {
+		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
+			if !sd.amILeader.Load() {
+				leader := sd.getLeader()
+				if leader == nil || req.From == nil || req.From.Name == "" || leader.Name == req.From.Name {
+					applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+				}
+			}
+		} else {
 			applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
 		}
 	}

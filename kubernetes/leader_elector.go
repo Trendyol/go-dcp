@@ -40,12 +40,12 @@ type leaderElector struct {
 func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.LeaderCallbacks {
 	return leaderelection.LeaderCallbacks{
 		OnStartedLeading: func(leaseCtx context.Context) {
-			seq := le.roleSeq.Add(1)
 			le.roleMu.Lock()
-			if leaseCtx.Err() != nil || runCtx.Err() != nil || le.roleSeq.Load() != seq {
+			if leaseCtx.Err() != nil || runCtx.Err() != nil {
 				le.roleMu.Unlock()
 				return
 			}
+			seq := le.roleSeq.Add(1)
 			le.leading = true
 			logger.Log.Debug("granted to leader")
 			le.handler.OnBecomeLeader()
@@ -56,8 +56,8 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 			}
 		},
 		OnStoppedLeading: func() {
-			seq := le.roleSeq.Add(1)
 			le.roleMu.Lock()
+			seq := le.roleSeq.Add(1)
 			le.leading = false
 			logger.Log.Debug("revoked from leader")
 			le.handler.OnResignLeader()
@@ -85,12 +85,12 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 				return
 			}
 
-			seq := le.roleSeq.Add(1)
 			le.roleMu.Lock()
-			if runCtx.Err() != nil || le.leading || le.roleSeq.Load() != seq {
+			if runCtx.Err() != nil || le.leading {
 				le.roleMu.Unlock()
 				return
 			}
+			seq := le.roleSeq.Add(1)
 			le.roleMu.Unlock()
 
 			logger.Log.Debug("granted to follower", "leader", leaderIdentity.Name)

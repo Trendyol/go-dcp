@@ -71,6 +71,7 @@ type cbMembership struct {
 	barrierCh              chan struct{}
 	barrierInstances       []Instance
 	barrierMemberIDs       []string
+	barrierDepartureAt     time.Time
 	barrierEpoch           uint64
 	barrierHasDeparture    bool
 	metricDeadPruned       atomic.Int64
@@ -259,6 +260,15 @@ func pruneDeadPaths(
 	return firstErr
 }
 
+func (h *cbMembership) setInfo(model *membership.Model) {
+	h.infoMu.Lock()
+	h.info = model
+	h.infoMu.Unlock()
+	h.infoOnce.Do(func() {
+		close(h.infoChan)
+	})
+}
+
 func (h *cbMembership) getInfo() *membership.Model {
 	h.infoMu.RLock()
 	info := h.info
@@ -374,7 +384,21 @@ func (h *cbMembership) updateBarrierState(instances []Instance, memberIDs []stri
 	copied := slices.Clone(instances)
 	h.barrierMu.Lock()
 	if h.barrierEpoch != epoch {
-		h.barrierHasDeparture = membership.HasDepartedMember(h.barrierMemberIDs, memberIDs)
+		departed := membership.HasDepartedMember(h.barrierMemberIDs, memberIDs)
+		if departed {
+			h.barrierHasDeparture = true
+			h.barrierDepartureAt = time.Now()
+		} else if h.barrierHasDeparture {
+			// Preserve an active departure safety window across rapid replacement
+			// joins until RebalanceDelay has elapsed.
+			var depWindow time.Duration
+			if h.config != nil {
+				depWindow = h.config.Dcp.Group.Membership.RebalanceDelay
+			}
+			if depWindow <= 0 || time.Since(h.barrierDepartureAt) >= depWindow {
+				h.barrierHasDeparture = false
+			}
+		}
 		h.barrierMemberIDs = slices.Clone(memberIDs)
 		h.barrierEpoch = epoch
 	}
@@ -416,6 +440,15 @@ func (h *cbMembership) checkBarrierState(epoch uint64) (allReleased bool, topolo
 
 func (h *cbMembership) MarkReleased(ctx context.Context, epoch uint64) error {
 	if epoch == 0 || h.client == nil {
+		return nil
+	}
+	// Suppress releasedEpoch publication during an active departure safety window
+	// (or for a superseded epoch) so newly joined replacement pods cannot observe
+	// all peers released early while a departed peer may still be streaming.
+	h.barrierMu.Lock()
+	skip := h.barrierHasDeparture || (h.barrierEpoch != 0 && h.barrierEpoch != epoch)
+	h.barrierMu.Unlock()
+	if skip {
 		return nil
 	}
 	if ctx == nil {
@@ -501,12 +534,7 @@ func (h *cbMembership) Close() {
 }
 
 func (h *cbMembership) membershipChangedListener(model *membership.Model) {
-	h.infoMu.Lock()
-	h.info = model
-	h.infoMu.Unlock()
-	h.infoOnce.Do(func() {
-		close(h.infoChan)
-	})
+	h.setInfo(model)
 }
 
 func (h *cbMembership) startHeartbeat() {
@@ -759,13 +787,15 @@ func (h *cbMembership) monitor() {
 	effectiveStrategy := negotiateCBAssignmentStrategy(filteredInstances, fallbackStrategy)
 	memberIDs := sortedInstanceIDs(filteredInstances)
 	epoch := computeCBTopologyEpoch(effectiveStrategy, filteredInstances)
-	h.updateBarrierState(filteredInstances, memberIDs, epoch)
 
 	if h.isClusterChanged(filteredInstances) || h.getInfo() == nil || h.forceRebalance.Load() {
 		if h.rebalance(filteredInstances) {
+			h.updateBarrierState(filteredInstances, memberIDs, epoch)
 			h.lastIndexCas = 0
 		}
+		return
 	}
+	h.updateBarrierState(filteredInstances, memberIDs, epoch)
 }
 
 func (h *cbMembership) rebalance(instances []Instance) bool {
@@ -813,7 +843,14 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 	}
 
 	forced := h.forceRebalance.Swap(false)
-	if forced || newInfo.IsChanged(h.getInfo()) {
+	changed := forced || newInfo.IsChanged(h.getInfo())
+	if changed {
+		// Publish info BEFORE waking barrier waiters so any goroutine woken from
+		// WaitAllReleased(oldEpoch) observes the new epoch via GetInfo() immediately.
+		h.setInfo(newInfo)
+	}
+	h.updateBarrierState(instances, memberIDs, epoch)
+	if changed {
 		logger.Log.Debug(
 			"new info arrived for member",
 			"memberNumber", newInfo.MemberNumber,

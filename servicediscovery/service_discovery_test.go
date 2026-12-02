@@ -1013,3 +1013,205 @@ func TestServiceDiscovery_DepartureWindowPreservedAcrossRapidScaleUp(t *testing.
 	}
 	leaderSD.RemoveAll()
 }
+
+func TestServiceDiscovery_ReconnectRegisterErrorClosesStream(t *testing.T) {
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	cli := &mockRPCClient{
+		connected:   true,
+		pingErr:     errors.New("broken stream"),
+		registerErr: errors.New("not leader"),
+	}
+	sd.AssignLeader(NewService(cli, "pod-leader", 1))
+
+	sd.checkLeaderAndServices()
+
+	cli.mu.Lock()
+	closed := cli.closed
+	reconnects := cli.reconnectCalls
+	registers := cli.registerCalls
+	cli.mu.Unlock()
+	if reconnects != 1 || registers != 1 || !closed {
+		t.Fatalf("expected Reconnect=1 Register=1 Close=true after Register failure, got reconnect=%d register=%d closed=%v",
+			reconnects, registers, closed)
+	}
+	if sd.getLeader() == nil {
+		t.Fatal("expected leaderService retained for next heartbeat retry")
+	}
+}
+
+func TestServiceDiscovery_StaleLeaderAndDeposedMonitorFencing(t *testing.T) {
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 8)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelsCh <- m
+	})
+	sd := NewServiceDiscovery(&config.Dcp{}, bus).(*serviceDiscovery)
+
+	cli1 := &mockRPCClient{connected: true}
+	cli2 := &mockRPCClient{connected: true}
+	sd.AssignLeader(NewService(cli1, "leader-1", 1))
+	sd.AssignLeader(NewService(cli2, "leader-2", 2))
+
+	// Active leader2 pushes epoch 200.
+	sd.setFollowerTopologyInfo(cli2, &membership.Model{
+		MemberNumber:       2,
+		TotalMembers:       2,
+		MemberID:           "pod-f1",
+		MemberIDs:          []string{"leader-2", "pod-f1"},
+		Epoch:              200,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	m := <-modelsCh
+	if m.Epoch != 200 {
+		t.Fatalf("expected epoch 200 from active leader2, got %d", m.Epoch)
+	}
+
+	// Late RebalanceRequest and BarrierReady from superseded leader1 must be ignored.
+	sd.setFollowerTopologyInfo(cli1, &membership.Model{
+		MemberNumber:       2,
+		TotalMembers:       2,
+		MemberID:           "pod-f1",
+		MemberIDs:          []string{"leader-1", "pod-f1"},
+		Epoch:              100,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	sd.onClientBarrierReady(cli1, 200)
+	select {
+	case stale := <-modelsCh:
+		t.Fatalf("stale leader1 client overwrote topology: %+v", stale)
+	case <-time.After(30 * time.Millisecond):
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if sd.WaitAllReleased(ctx, 200) {
+		t.Fatal("stale leader1 BarrierReady must not satisfy active leader2 barrier")
+	}
+
+	// Deposed leader's updateLeaderTopology and setLeaderTopologyInfo with old term must be ignored.
+	sd.BeLeader()
+	oldTerm := sd.leaderTerm.Load()
+	sd.DontBeLeader()
+	sd.AssignLeader(NewService(cli2, "leader-2", 2))
+	if _, applied := sd.updateLeaderTopology(oldTerm, 999, []string{"pod-f1"}, nil, false); applied {
+		t.Fatal("deposed leader updateLeaderTopology must be rejected")
+	}
+	if sd.setLeaderTopologyInfo(oldTerm, 1, 1, "pod-f1", []string{"pod-f1"}, 999, config.VBucketAssignmentConsistent) {
+		t.Fatal("deposed leader setLeaderTopologyInfo must be rejected")
+	}
+
+	// Atomic leader-only registration rejects inserts when not leader.
+	if _, accepted := sd.addFromSessionIfLeader(NewService(&mockRPCClient{}, "late-f", 10), nil); accepted {
+		t.Fatal("addFromSessionIfLeader must reject follower registration when not leader")
+	}
+	if len(sd.GetAll()) != 0 {
+		t.Fatalf("expected no services registered on non-leader, got %v", sd.GetAll())
+	}
+}
+
+func TestServiceDiscovery_FollowerReconnectNonABAEpochAndBarrierOrder(t *testing.T) {
+	// 1. Evicted follower re-registering with identical Name + ClusterJoinTime gets distinct non-ABA epoch.
+	leaderBus := EventBus.New()
+	leaderModels := make(chan *membership.Model, 8)
+	_ = leaderBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		leaderModels <- m
+	})
+	leaderSD := NewServiceDiscovery(&config.Dcp{}, leaderBus).(*serviceDiscovery)
+	leaderSD.SetSelfIdentity("pod-leader")
+	leaderSD.BeLeader()
+
+	svc1 := NewService(&mockRPCClient{connected: true}, "pod-f1", 100)
+	svc1.AssignmentStrategy = config.VBucketAssignmentConsistent
+	leaderSD.Add(svc1)
+	leaderSD.monitorStep()
+	m1 := <-leaderModels
+
+	leaderSD.Remove("pod-f1")
+	svc2 := NewService(&mockRPCClient{connected: true}, "pod-f1", 100)
+	svc2.AssignmentStrategy = config.VBucketAssignmentConsistent
+	leaderSD.Add(svc2)
+	leaderSD.monitorStep()
+	m2 := <-leaderModels
+	if m2.Epoch == m1.Epoch {
+		t.Fatalf("expected distinct non-ABA epoch after follower re-registration, got identical %d", m2.Epoch)
+	}
+
+	// 2. Late out-of-order onPeerReleased(E1) and MarkReleased(E1) must NOT clobber E2 barrier!
+	leaderSD.onPeerReleased("pod-f1", m2.Epoch)
+	leaderSD.onPeerReleased("pod-f1", m1.Epoch) // stale E1 arrives after E2
+	_ = leaderSD.MarkReleased(context.Background(), m2.Epoch)
+	_ = leaderSD.MarkReleased(context.Background(), m1.Epoch) // stale E1 arrives after E2
+
+	leaderSD.barrierMu.Lock()
+	peerEp := leaderSD.peerReleasedEpochs["pod-f1"]
+	selfEp := leaderSD.selfReleasedEpoch
+	readyEp := leaderSD.barrierReadyEpoch
+	leaderSD.barrierMu.Unlock()
+	if peerEp != m2.Epoch || selfEp != m2.Epoch || readyEp != m2.Epoch {
+		t.Fatalf("stale E1 release report clobbered E2 state: peer=%d self=%d ready=%d want=%d",
+			peerEp, selfEp, readyEp, m2.Epoch)
+	}
+
+	// 3. WaitAllReleased(E1) waking on transition to E2 must observe E2 already published to subscriber!
+	fBus := EventBus.New()
+	var publishedEpoch atomic.Uint64
+	_ = fBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		publishedEpoch.Store(m.Epoch)
+	})
+	fSD := NewServiceDiscovery(&config.Dcp{}, fBus).(*serviceDiscovery)
+	leaderCli := &mockRPCClient{connected: true, pingErr: errors.New("drop")}
+	fSD.AssignLeader(NewService(leaderCli, "pod-leader", 1))
+	fSD.setFollowerTopologyInfo(leaderCli, &membership.Model{
+		MemberNumber:       2,
+		TotalMembers:       2,
+		MemberID:           "pod-f1",
+		MemberIDs:          []string{"pod-f1", "pod-leader"},
+		Epoch:              1000,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+
+	// Reconnect resets stale barrierReadyEpoch from prior session.
+	fSD.onClientBarrierReady(leaderCli, 1000)
+	fSD.checkLeaderAndServices()
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	if fSD.WaitAllReleased(shortCtx, 1000) {
+		shortCancel()
+		t.Fatal("stale barrierReadyEpoch survived follower reconnect")
+	}
+	shortCancel()
+
+	// Verify publication ordering: WaitAllReleased(1000) wakes only AFTER bus.Publish updated publishedEpoch to 2000.
+	fSD.setFollowerTopologyInfo(leaderCli, &membership.Model{
+		MemberNumber:       2,
+		TotalMembers:       2,
+		MemberID:           "pod-f1",
+		MemberIDs:          []string{"pod-f1", "pod-leader"},
+		Epoch:              1000,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	wokeEpoch := make(chan uint64, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = fSD.WaitAllReleased(ctx, 1000)
+		wokeEpoch <- publishedEpoch.Load()
+	}()
+	time.Sleep(20 * time.Millisecond)
+	fSD.setFollowerTopologyInfo(leaderCli, &membership.Model{
+		MemberNumber:       2,
+		TotalMembers:       3,
+		MemberID:           "pod-f1",
+		MemberIDs:          []string{"pod-f1", "pod-f2", "pod-leader"},
+		Epoch:              2000,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+
+	select {
+	case seen := <-wokeEpoch:
+		if seen != 2000 {
+			t.Fatalf("WaitAllReleased(1000) woke before MembershipChanged(2000) was published: saw epoch %d", seen)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitAllReleased(1000) did not wake on epoch 2000 transition")
+	}
+	leaderSD.RemoveAll()
+}

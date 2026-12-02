@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
-	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
 	"google.golang.org/grpc"
@@ -71,6 +70,14 @@ func WithClientAssignmentStrategy(strategy string) ClientOption {
 	}
 }
 
+// WithClientDialContext binds the initial dial/connect lifecycle in NewClient
+// to ctx so role changes or shutdown can abort unreachable-leader dials promptly.
+func WithClientDialContext(ctx context.Context) ClientOption {
+	return func(c *client) {
+		c.dialCtx = ctx
+	}
+}
+
 type client struct {
 	conn               *grpc.ClientConn
 	session            *bidiSession
@@ -78,6 +85,7 @@ type client struct {
 	myIdentity         *models.Identity
 	targetIdentity     *models.Identity
 	tlsConfig          *tls.Config
+	dialCtx            context.Context
 	tlsOpts            config.RPCTLS
 	assignmentStrategy string
 	port               int
@@ -146,9 +154,7 @@ func (c *client) handleIncomingRequest(_ *bidiSession, req *sessionMessage) *ses
 			}
 		}
 		if c.serviceDiscovery != nil {
-			if sd, ok := c.serviceDiscovery.(*serviceDiscovery); !ok || !sd.amILeader.Load() {
-				applyIncomingRebalance(c.serviceDiscovery, c.myIdentity, req)
-			}
+			applyIncomingRebalanceFromClient(c.serviceDiscovery, c, c.myIdentity, req)
 		}
 		return &sessionMessage{
 			Kind: messageKindRebalanceResponse,
@@ -157,10 +163,9 @@ func (c *client) handleIncomingRequest(_ *bidiSession, req *sessionMessage) *ses
 		}
 	case messageKindBarrierReady:
 		if req.Epoch != 0 && c.serviceDiscovery != nil {
-			if sd, ok := c.serviceDiscovery.(*serviceDiscovery); ok && sd.amILeader.Load() {
-				return nil
-			}
-			if notifier, ok := c.serviceDiscovery.(barrierReadyNotifier); ok {
+			if notifier, ok := c.serviceDiscovery.(clientBarrierReadyNotifier); ok {
+				notifier.onClientBarrierReady(c, req.Epoch)
+			} else if notifier, ok := c.serviceDiscovery.(barrierReadyNotifier); ok {
 				notifier.onBarrierReady(req.Epoch)
 			}
 		}
@@ -183,9 +188,13 @@ func (c *client) onSessionClosed(sess *bidiSession) {
 }
 
 func (c *client) dialAndOpenStream(
+	baseCtx context.Context,
 	creds credentials.TransportCredentials,
 	dialTimeout time.Duration,
 ) (*grpc.ClientConn, *bidiSession, error) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	connectAddress := net.JoinHostPort(c.targetIdentity.IP, strconv.Itoa(c.port))
 	conn, err := grpc.NewClient(
 		"passthrough:///"+connectAddress,
@@ -201,10 +210,14 @@ func (c *client) dialAndOpenStream(
 		return nil, nil, err
 	}
 
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialTimeout)
+	dialCtx, dialCancel := context.WithTimeout(baseCtx, dialTimeout)
 	err = waitForConnReady(dialCtx, conn)
 	dialCancel()
 	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	if err := baseCtx.Err(); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
@@ -223,8 +236,15 @@ func (c *client) dialAndOpenStream(
 }
 
 func (c *client) connect() error {
+	return c.connectWithContext(c.dialCtx)
+}
+
+func (c *client) connectWithContext(baseCtx context.Context) error {
 	if c.targetIdentity == nil || c.targetIdentity.IP == "" {
 		return errors.New("target identity IP is empty")
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
 
 	creds, err := c.resolveTransportCredentials()
@@ -241,48 +261,66 @@ func (c *client) connect() error {
 		dialTimeout = defaultRPCDialTimeout
 	}
 
-	return helpers.Retry(
-		func() error {
-			c.mu.Lock()
-			if c.closed {
-				c.mu.Unlock()
-				return errors.New("rpc client is closed")
+	var lastErr error
+	for attempt := range 3 {
+		if err := baseCtx.Err(); err != nil {
+			return err
+		}
+		if attempt > 0 {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-baseCtx.Done():
+				timer.Stop()
+				return baseCtx.Err()
+			case <-timer.C:
 			}
+		}
+
+		c.mu.Lock()
+		if c.closed {
 			c.mu.Unlock()
+			return errors.New("rpc client is closed")
+		}
+		c.mu.Unlock()
 
-			conn, sess, dialErr := c.dialAndOpenStream(creds, dialTimeout)
-			if dialErr != nil {
-				return dialErr
+		conn, sess, dialErr := c.dialAndOpenStream(baseCtx, creds, dialTimeout)
+		if dialErr != nil {
+			lastErr = dialErr
+			if baseCtx.Err() != nil {
+				return baseCtx.Err()
 			}
+			continue
+		}
 
-			c.mu.Lock()
-			if c.closed {
-				c.mu.Unlock()
-				sess.close(errors.New("rpc client is closed"))
-				_ = conn.Close()
-				return errors.New("rpc client is closed")
-			}
-			oldConn := c.conn
-			oldSess := c.session
-			c.conn = conn
-			c.session = sess
-			c.connected = true
+		c.mu.Lock()
+		if c.closed || baseCtx.Err() != nil {
 			c.mu.Unlock()
-
-			if oldSess != nil {
-				oldSess.closeWithNotify(errSessionClosed)
+			sess.close(errors.New("rpc client is closed"))
+			_ = conn.Close()
+			if err := baseCtx.Err(); err != nil {
+				return err
 			}
-			if oldConn != nil {
-				_ = oldConn.Close()
-			}
+			return errors.New("rpc client is closed")
+		}
+		oldConn := c.conn
+		oldSess := c.session
+		c.conn = conn
+		c.session = sess
+		c.connected = true
+		c.mu.Unlock()
 
-			logger.Log.Debug("connected as grpc bidi stream", "client", c.targetIdentity.Name)
+		if oldSess != nil {
+			oldSess.closeWithNotify(errSessionClosed)
+		}
+		if oldConn != nil {
+			_ = oldConn.Close()
+		}
 
-			return nil
-		},
-		3,
-		retryDelay,
-	)
+		logger.Log.Debug("connected as grpc bidi stream", "client", c.targetIdentity.Name)
+
+		return nil
+	}
+	return lastErr
 }
 
 func (c *client) closeConn(markClosed bool) error {
@@ -331,7 +369,7 @@ func (c *client) Reconnect() error {
 	c.mu.Lock()
 	c.closed = false
 	c.mu.Unlock()
-	return c.connect()
+	return c.connectWithContext(context.Background())
 }
 
 func (c *client) callOnce(reqFactory func() *sessionMessage, opName string, timeout time.Duration) error {

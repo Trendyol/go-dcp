@@ -30,6 +30,7 @@ type Service struct {
 	Name               string
 	AssignmentStrategy string
 	ClusterJoinTime    int64
+	RegistrationSeq    uint64
 }
 
 type ServiceBy func(s1, s2 *Service) bool

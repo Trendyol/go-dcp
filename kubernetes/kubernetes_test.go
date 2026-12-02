@@ -610,3 +610,78 @@ func TestLeaderElector_MembershipLabelConflatesWithoutBlockingPublish(t *testing
 	fc.mu.Unlock()
 	t.Fatalf("expected conflated member label 2_4, got %q (patches=%d)", got, patchCount.Load())
 }
+
+func TestLeaderElector_ConcurrentOnNewLeaderCannotAbortOnStartedLeading(t *testing.T) {
+	myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	otherID := &models.Identity{IP: "10.0.0.2", Name: "pod-1", ClusterJoinTime: 2}
+
+	for iter := range 30 {
+		fc := &fakeK8sClient{
+			cs:     fake.NewSimpleClientset(),
+			id:     myID,
+			labels: map[string]string{},
+		}
+		var leaderCalls atomic.Int32
+		handler := &fakeLeaderHandler{
+			becameLeader:   make(chan struct{}, 2),
+			resignedLeader: make(chan struct{}, 2),
+			becameFollower: make(chan *models.Identity, 2),
+		}
+		cfg := &config.Dcp{
+			LeaderElection: config.LeaderElection{
+				Config: map[string]string{
+					config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+					config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				},
+			},
+		}
+		le := NewLeaderElector(fc, cfg, myID, handler, EventBus.New()).(*leaderElector)
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		leaseCtx, leaseCancel := context.WithCancel(runCtx)
+		callbacks := le.buildCallbacks(runCtx)
+
+		// Race OnStartedLeading against multiple concurrent stale OnNewLeader callbacks.
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			callbacks.OnStartedLeading(leaseCtx)
+			leaderCalls.Add(1)
+		}()
+		for range 2 {
+			go func() {
+				defer wg.Done()
+				<-start
+				callbacks.OnNewLeader(otherID.String())
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		select {
+		case <-handler.becameLeader:
+		default:
+			leaseCancel()
+			runCancel()
+			le.Close()
+			t.Fatalf("iter %d: concurrent OnNewLeader aborted OnStartedLeading (zero-leader deadlock)", iter)
+		}
+
+		le.roleMu.Lock()
+		leading := le.leading
+		le.roleMu.Unlock()
+		if !leading {
+			leaseCancel()
+			runCancel()
+			le.Close()
+			t.Fatalf("iter %d: expected le.leading == true after OnStartedLeading", iter)
+		}
+
+		leaseCancel()
+		runCancel()
+		le.Close()
+	}
+}

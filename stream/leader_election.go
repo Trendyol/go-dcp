@@ -82,8 +82,39 @@ func (l *leaderElection) OnResignLeader() {
 	l.serviceDiscovery.RemoveAll()
 }
 
-func (l *leaderElection) connectAndRegisterFollower(leaderIdentity *models.Identity, gen uint64) bool {
-	if l.stopped.Load() || l.generation.Load() != gen {
+func (l *leaderElection) isFollowerAttemptCanceled(ctx context.Context, gen uint64) bool {
+	return l.stopped.Load() || l.generation.Load() != gen || ctx.Err() != nil
+}
+
+func (l *leaderElection) registerAssignedLeader(
+	ctx context.Context,
+	leaderClient servicediscovery.Client,
+	leaderIdentity *models.Identity,
+	gen uint64,
+) bool {
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = leaderClient.Close()
+	})
+	err := leaderClient.Register()
+	canceledDuringRegister := !stopClose()
+	if err == nil && !canceledDuringRegister && !l.isFollowerAttemptCanceled(ctx, gen) {
+		return true
+	}
+
+	if err != nil && !canceledDuringRegister && ctx.Err() == nil {
+		logger.Log.Error("error while registering leader client", "leader", leaderIdentity.Name, "error", err)
+	}
+	_ = leaderClient.Close()
+	l.newLeaderLock.Lock()
+	if l.generation.Load() == gen {
+		l.serviceDiscovery.RemoveLeader()
+	}
+	l.newLeaderLock.Unlock()
+	return canceledDuringRegister || l.isFollowerAttemptCanceled(ctx, gen)
+}
+
+func (l *leaderElection) connectAndRegisterFollower(ctx context.Context, leaderIdentity *models.Identity, gen uint64) bool {
+	if l.isFollowerAttemptCanceled(ctx, gen) {
 		return true
 	}
 
@@ -94,13 +125,16 @@ func (l *leaderElection) connectAndRegisterFollower(leaderIdentity *models.Ident
 		servicediscovery.WithClientTLS(l.config.LeaderElection.RPC.TLS),
 		servicediscovery.WithClientServiceDiscovery(l.serviceDiscovery),
 		servicediscovery.WithClientAssignmentStrategy(l.config.EffectiveAssignmentStrategy()),
+		servicediscovery.WithClientDialContext(ctx),
 	)
 	if err != nil {
-		logger.Log.Error("error while connecting to leader rpc", "leader", leaderIdentity.Name, "error", err)
-		return false
+		if ctx.Err() == nil {
+			logger.Log.Error("error while connecting to leader rpc", "leader", leaderIdentity.Name, "error", err)
+		}
+		return l.isFollowerAttemptCanceled(ctx, gen)
 	}
 
-	if l.stopped.Load() || l.generation.Load() != gen {
+	if l.isFollowerAttemptCanceled(ctx, gen) {
 		_ = leaderClient.Close()
 		return true
 	}
@@ -108,7 +142,7 @@ func (l *leaderElection) connectAndRegisterFollower(leaderIdentity *models.Ident
 	leaderService := servicediscovery.NewService(leaderClient, leaderIdentity.Name, leaderIdentity.ClusterJoinTime)
 
 	l.newLeaderLock.Lock()
-	if l.stopped.Load() || l.generation.Load() != gen {
+	if l.isFollowerAttemptCanceled(ctx, gen) {
 		l.newLeaderLock.Unlock()
 		_ = leaderClient.Close()
 		return true
@@ -116,17 +150,7 @@ func (l *leaderElection) connectAndRegisterFollower(leaderIdentity *models.Ident
 	l.serviceDiscovery.AssignLeader(leaderService)
 	l.newLeaderLock.Unlock()
 
-	err = leaderClient.Register()
-	if err != nil {
-		logger.Log.Error("error while registering leader client", "leader", leaderIdentity.Name, "error", err)
-		l.newLeaderLock.Lock()
-		if l.generation.Load() == gen {
-			l.serviceDiscovery.RemoveLeader()
-		}
-		l.newLeaderLock.Unlock()
-		return false
-	}
-	return true
+	return l.registerAssignedLeader(ctx, leaderClient, leaderIdentity, gen)
 }
 
 func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
@@ -147,13 +171,9 @@ func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
 	l.serviceDiscovery.RemoveLeader()
 	l.newLeaderLock.Unlock()
 
-	if l.connectAndRegisterFollower(leaderIdentity, gen) {
-		return
-	}
-
-	// Retry transient leader connect/register failures in the background while this
-	// follower generation remains current so OnNewLeader firing only once per leader
-	// change never leaves a follower permanently orphaned.
+	// Run follower dial/register asynchronously on a cancellable context so
+	// OnBecomeFollower never holds the leader-elector role mutex across network
+	// timeouts and Stop()/OnBecomeLeader() abort unreachable-leader dials promptly.
 	retryCtx, retryCancel := context.WithCancel(context.Background())
 	l.retryCancelMu.Lock()
 	if l.stopped.Load() || l.generation.Load() != gen {
@@ -175,18 +195,18 @@ func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {
 		defer retryCancel()
 		curDelay := delay
 		for {
+			if l.stopped.Load() || l.generation.Load() != gen || retryCtx.Err() != nil {
+				return
+			}
+			if l.connectAndRegisterFollower(retryCtx, leaderIdentity, gen) {
+				return
+			}
 			timer := time.NewTimer(curDelay)
 			select {
 			case <-retryCtx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
-			}
-			if l.stopped.Load() || l.generation.Load() != gen {
-				return
-			}
-			if l.connectAndRegisterFollower(leaderIdentity, gen) {
-				return
 			}
 			curDelay = min(curDelay*2, followerRetryMaxDelay)
 		}

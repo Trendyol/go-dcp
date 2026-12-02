@@ -46,12 +46,20 @@ type topologyInfoSetter interface {
 	setTopologyInfo(memberNumber int, totalMembers int, memberID string, memberIDs []string, epoch uint64, strategy string)
 }
 
+type clientTopologyInfoSetter interface {
+	setFollowerTopologyInfo(src Client, newInfo *membership.Model)
+}
+
 type peerReleasedReporter interface {
 	onPeerReleased(peerName string, epoch uint64)
 }
 
 type barrierReadyNotifier interface {
 	onBarrierReady(epoch uint64)
+}
+
+type clientBarrierReadyNotifier interface {
+	onClientBarrierReady(src Client, epoch uint64)
 }
 
 type topologyRebalanceClient interface {
@@ -66,10 +74,7 @@ type releaseReportClient interface {
 	ReportReleased(epoch uint64) error
 }
 
-func applyIncomingRebalance(sd ServiceDiscovery, myIdentity *models.Identity, req *sessionMessage) {
-	if sd == nil || req == nil {
-		return
-	}
+func resolveRebalanceStrategyAndSelf(myIdentity *models.Identity, req *sessionMessage) (string, string) {
 	strategy := req.AssignmentStrategy
 	if strategy == "" {
 		// Backward compatibility: legacy leaders omit assignment_strategy and always run range.
@@ -79,6 +84,14 @@ func applyIncomingRebalance(sd ServiceDiscovery, myIdentity *models.Identity, re
 	if myIdentity != nil {
 		selfID = myIdentity.Name
 	}
+	return strategy, selfID
+}
+
+func applyIncomingRebalance(sd ServiceDiscovery, myIdentity *models.Identity, req *sessionMessage) {
+	if sd == nil || req == nil {
+		return
+	}
+	strategy, selfID := resolveRebalanceStrategyAndSelf(myIdentity, req)
 	if setter, ok := sd.(topologyInfoSetter); ok {
 		setter.setTopologyInfo(
 			int(req.MemberNumber),
@@ -91,6 +104,26 @@ func applyIncomingRebalance(sd ServiceDiscovery, myIdentity *models.Identity, re
 		return
 	}
 	sd.SetInfo(int(req.MemberNumber), int(req.TotalMembers))
+}
+
+func applyIncomingRebalanceFromClient(sd ServiceDiscovery, src Client, myIdentity *models.Identity, req *sessionMessage) {
+	if sd == nil || req == nil {
+		return
+	}
+	strategy, selfID := resolveRebalanceStrategyAndSelf(myIdentity, req)
+	if setter, ok := sd.(clientTopologyInfoSetter); ok {
+		newInfo, _ := buildTopologyModel(
+			int(req.MemberNumber),
+			int(req.TotalMembers),
+			selfID,
+			req.MemberIDs,
+			req.Epoch,
+			strategy,
+		)
+		setter.setFollowerTopologyInfo(src, newInfo)
+		return
+	}
+	applyIncomingRebalance(sd, myIdentity, req)
 }
 
 type serviceDiscovery struct {
@@ -107,6 +140,7 @@ type serviceDiscovery struct {
 	heartbeatInterval    time.Duration
 	monitorInterval      time.Duration
 	mu                   sync.RWMutex
+	regMu                sync.RWMutex
 	infoMu               sync.Mutex
 	barrierMu            sync.Mutex
 	barrierCh            chan struct{}
@@ -114,11 +148,14 @@ type serviceDiscovery struct {
 	barrierExpectedPeers []string
 	peerReleasedEpochs   map[string]uint64
 	barrierEpoch         uint64
+	publishedEpoch       uint64
 	barrierReadyEpoch    uint64
 	selfReleasedEpoch    uint64
 	barrierDepartureAt   time.Time
+	leaderEverAssigned   bool
 	barrierHasLegacy     bool
 	barrierHasDeparture  bool
+	regSeq               atomic.Uint64
 	leaderTerm           atomic.Uint64
 	leaderGraceUntilNano atomic.Int64
 	amILeader            atomic.Bool
@@ -151,6 +188,9 @@ func (s *serviceDiscovery) addFromSessionReturningReplaced(service *Service, sam
 	if service == nil {
 		return nil
 	}
+	if service.RegistrationSeq == 0 {
+		service.RegistrationSeq = s.regSeq.Add(1)
+	}
 
 	var replaced *Service
 	s.services.StoreIf(service.Name, func(prev *Service, found bool) (*Service, bool) {
@@ -161,6 +201,15 @@ func (s *serviceDiscovery) addFromSessionReturningReplaced(service *Service, sam
 	})
 
 	return replaced
+}
+
+func (s *serviceDiscovery) addFromSessionIfLeader(service *Service, sameSessionPrev *Service) (*Service, bool) {
+	s.regMu.RLock()
+	defer s.regMu.RUnlock()
+	if !s.amILeader.Load() {
+		return nil, false
+	}
+	return s.addFromSessionReturningReplaced(service, sameSessionPrev), true
 }
 
 func (s *serviceDiscovery) Remove(name string) {
@@ -224,8 +273,10 @@ func (s *serviceDiscovery) promotionGracePeriod() time.Duration {
 }
 
 func (s *serviceDiscovery) BeLeader() {
+	s.regMu.Lock()
 	s.leaderTerm.Add(1)
 	s.amILeader.Store(true)
+	s.regMu.Unlock()
 	// Give existing followers a brief window to reconnect/register after failover
 	// before StartMonitor publishes a partial/solo topology.
 	if grace := s.promotionGracePeriod(); grace > 0 {
@@ -238,8 +289,10 @@ func (s *serviceDiscovery) BeLeader() {
 }
 
 func (s *serviceDiscovery) DontBeLeader() {
+	s.regMu.Lock()
 	s.leaderTerm.Add(1)
 	s.amILeader.Store(false)
+	s.regMu.Unlock()
 	s.leaderGraceUntilNano.Store(0)
 	s.resetRoleBarrierState()
 }
@@ -248,11 +301,28 @@ func (s *serviceDiscovery) AssignLeader(leaderService *Service) {
 	s.mu.Lock()
 	oldLeader := s.leaderService
 	s.leaderService = leaderService
+	if leaderService != nil {
+		s.leaderEverAssigned = true
+	}
 	s.mu.Unlock()
 
 	if oldLeader != nil && oldLeader != leaderService && oldLeader.Client != nil {
 		_ = oldLeader.Client.Close()
 	}
+}
+
+func (s *serviceDiscovery) isActiveLeaderClient(src Client) bool {
+	if s.amILeader.Load() {
+		return false
+	}
+	s.mu.RLock()
+	leader := s.leaderService
+	assigned := s.leaderEverAssigned
+	s.mu.RUnlock()
+	if leader != nil {
+		return leader.Client == src
+	}
+	return !assigned
 }
 
 func (s *serviceDiscovery) getLeader() *Service {
@@ -281,13 +351,24 @@ func (s *serviceDiscovery) reassignLeaderService(leader *Service) error {
 	if leader == nil || leader.Client == nil {
 		return errors.New("leader is not assigned")
 	}
-
-	err := leader.Client.Reconnect()
-	if err == nil {
-		err = leader.Client.Register()
+	if s.getLeader() != leader || s.amILeader.Load() {
+		return errors.New("leader assignment changed")
 	}
 
-	return err
+	if err := leader.Client.Reconnect(); err != nil {
+		return err
+	}
+	if s.getLeader() != leader || s.amILeader.Load() {
+		_ = leader.Client.Close()
+		return errors.New("leader assignment changed")
+	}
+	if err := leader.Client.Register(); err != nil {
+		// Never leave a live unregistered gRPC stream open: subsequent Ping()
+		// calls would succeed while the leader has no record of this follower.
+		_ = leader.Client.Close()
+		return err
+	}
+	return nil
 }
 
 func (s *serviceDiscovery) ReassignLeader() error {
@@ -312,10 +393,18 @@ func (s *serviceDiscovery) checkLeaderAndServices() {
 					_ = leader.Client.Close()
 				} else {
 					// Force the next topology rebalance pushed by the leader to apply even if
-					// member IDs match, so any checkpoints advanced during eviction are reloaded.
+					// member IDs match, and clear stale barrier state from the prior session.
 					s.infoMu.Lock()
 					s.info = nil
 					s.infoMu.Unlock()
+
+					s.barrierMu.Lock()
+					s.barrierEpoch = 0
+					s.publishedEpoch = 0
+					s.barrierReadyEpoch = 0
+					s.barrierMemberIDs = nil
+					s.notifyBarrierWaitersLocked()
+					s.barrierMu.Unlock()
 				}
 			}
 		}
@@ -457,8 +546,18 @@ func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
 	}
 }
 
-func (s *serviceDiscovery) updateLeaderTopology(epoch uint64, memberIDs, expectedFollowers []string, hasLegacy bool) bool {
+func (s *serviceDiscovery) updateLeaderTopology(
+	term uint64,
+	epoch uint64,
+	memberIDs []string,
+	expectedFollowers []string,
+	hasLegacy bool,
+) (satisfied bool, applied bool) {
 	s.barrierMu.Lock()
+	if !s.isLeaderTermCurrent(term) {
+		s.barrierMu.Unlock()
+		return false, false
+	}
 	if s.barrierEpoch != epoch {
 		departed := membership.HasDepartedMember(s.barrierMemberIDs, memberIDs)
 		if departed {
@@ -480,13 +579,12 @@ func (s *serviceDiscovery) updateLeaderTopology(epoch uint64, memberIDs, expecte
 		s.barrierReadyEpoch = 0
 		s.selfReleasedEpoch = 0
 		clear(s.peerReleasedEpochs)
-		s.notifyBarrierWaitersLocked()
 	}
 	s.barrierExpectedPeers = expectedFollowers
 	s.barrierHasLegacy = hasLegacy
-	satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
+	satisfied = s.maybeSatisfyLeaderBarrierLocked(epoch)
 	s.barrierMu.Unlock()
-	return satisfied
+	return satisfied, true
 }
 
 func (s *serviceDiscovery) onPeerReleased(peerName string, epoch uint64) {
@@ -494,6 +592,10 @@ func (s *serviceDiscovery) onPeerReleased(peerName string, epoch uint64) {
 		return
 	}
 	s.barrierMu.Lock()
+	if !s.amILeader.Load() || s.barrierEpoch != epoch {
+		s.barrierMu.Unlock()
+		return
+	}
 	if s.peerReleasedEpochs == nil {
 		s.peerReleasedEpochs = make(map[string]uint64)
 	}
@@ -507,10 +609,26 @@ func (s *serviceDiscovery) onPeerReleased(peerName string, epoch uint64) {
 }
 
 func (s *serviceDiscovery) onBarrierReady(epoch uint64) {
+	if epoch == 0 || s.amILeader.Load() {
+		return
+	}
+	s.barrierMu.Lock()
+	if !s.amILeader.Load() && (s.barrierEpoch == 0 || s.barrierEpoch == epoch) {
+		s.barrierReadyEpoch = epoch
+		s.notifyBarrierWaitersLocked()
+	}
+	s.barrierMu.Unlock()
+}
+
+func (s *serviceDiscovery) onClientBarrierReady(src Client, epoch uint64) {
 	if epoch == 0 {
 		return
 	}
 	s.barrierMu.Lock()
+	if !s.isActiveLeaderClient(src) {
+		s.barrierMu.Unlock()
+		return
+	}
 	if s.barrierEpoch == 0 || s.barrierEpoch == epoch {
 		s.barrierReadyEpoch = epoch
 		s.notifyBarrierWaitersLocked()
@@ -524,6 +642,10 @@ func (s *serviceDiscovery) MarkReleased(_ context.Context, epoch uint64) error {
 	}
 	if s.amILeader.Load() {
 		s.barrierMu.Lock()
+		if !s.amILeader.Load() || s.barrierEpoch != epoch {
+			s.barrierMu.Unlock()
+			return nil
+		}
 		s.selfReleasedEpoch = epoch
 		satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
 		s.barrierMu.Unlock()
@@ -558,7 +680,7 @@ func (s *serviceDiscovery) WaitAllReleased(ctx context.Context, epoch uint64) bo
 			s.barrierMu.Unlock()
 			return true
 		}
-		if s.barrierEpoch != 0 && s.barrierEpoch != epoch {
+		if s.barrierEpoch != 0 && s.barrierEpoch != epoch && s.publishedEpoch == s.barrierEpoch {
 			s.barrierMu.Unlock()
 			return false
 		}
@@ -586,7 +708,7 @@ func (s *serviceDiscovery) buildLeaderTopologyKeys(selfName string, term uint64,
 	expectedFollowers := make([]string, 0, len(svcs))
 	for _, svc := range svcs {
 		memberIDs = append(memberIDs, svc.Name)
-		epochKeys = append(epochKeys, fmt.Sprintf("%s@%d", svc.Name, svc.ClusterJoinTime))
+		epochKeys = append(epochKeys, fmt.Sprintf("%s@%d#%d", svc.Name, svc.ClusterJoinTime, svc.RegistrationSeq))
 		expectedFollowers = append(expectedFollowers, svc.Name)
 	}
 	slices.Sort(memberIDs)
@@ -636,7 +758,9 @@ func (s *serviceDiscovery) monitorStep() {
 	selfName := s.getSelfName()
 
 	if selfName == "" {
-		s.SetInfo(1, totalMembers)
+		if !s.setLeaderTopologyInfo(term, 1, totalMembers, "", nil, 0, "") {
+			return
+		}
 		s.broadcastTopologyRebalance(term, svcs, totalMembers, nil, 0, "")
 		return
 	}
@@ -648,12 +772,14 @@ func (s *serviceDiscovery) monitorStep() {
 
 	effectiveStrategy, hasLegacy := s.negotiateStrategy(svcs)
 	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, epochKeys)
-	satisfied := s.updateLeaderTopology(epoch, memberIDs, expectedFollowers, hasLegacy)
-	if !s.isLeaderTermCurrent(term) {
+	satisfied, applied := s.updateLeaderTopology(term, epoch, memberIDs, expectedFollowers, hasLegacy)
+	if !applied || !s.isLeaderTermCurrent(term) {
 		return
 	}
 
-	s.setTopologyInfo(1, totalMembers, selfName, memberIDs, epoch, effectiveStrategy)
+	if !s.setLeaderTopologyInfo(term, 1, totalMembers, selfName, memberIDs, epoch, effectiveStrategy) {
+		return
+	}
 	s.broadcastTopologyRebalance(term, svcs, totalMembers, memberIDs, epoch, effectiveStrategy)
 
 	if satisfied && s.isLeaderTermCurrent(term) {
@@ -730,6 +856,137 @@ func (s *serviceDiscovery) SetInfo(memberNumber int, totalMembers int) {
 	s.setTopologyInfo(memberNumber, totalMembers, "", nil, 0, "")
 }
 
+func buildTopologyModel(
+	memberNumber int,
+	totalMembers int,
+	memberID string,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) (*membership.Model, []string) {
+	var sortedIDs []string
+	if len(memberIDs) > 0 {
+		sortedIDs = slices.Clone(memberIDs)
+		slices.Sort(sortedIDs)
+	}
+	return &membership.Model{
+		MemberNumber:       memberNumber,
+		TotalMembers:       totalMembers,
+		MemberID:           memberID,
+		MemberIDs:          sortedIDs,
+		Epoch:              epoch,
+		AssignmentStrategy: strategy,
+	}, sortedIDs
+}
+
+func (s *serviceDiscovery) stageFollowerBarrierLocked(sortedIDs []string, epoch uint64) {
+	if epoch == 0 {
+		s.barrierEpoch = 0
+		s.publishedEpoch = 0
+		s.barrierReadyEpoch = 0
+		s.barrierMemberIDs = nil
+		return
+	}
+	if s.barrierEpoch != epoch {
+		s.barrierEpoch = epoch
+		s.barrierMemberIDs = slices.Clone(sortedIDs)
+		if s.barrierReadyEpoch != epoch {
+			s.barrierReadyEpoch = 0
+		}
+	}
+}
+
+func (s *serviceDiscovery) publishModelIfChangedLocked(newInfo *membership.Model) {
+	if newInfo.IsChanged(s.info) {
+		s.info = newInfo
+
+		logger.Log.Debug(
+			"new info arrived for member",
+			"memberNumber", newInfo.MemberNumber,
+			"totalMembers", newInfo.TotalMembers,
+			"strategy", newInfo.AssignmentStrategy,
+			"epoch", newInfo.Epoch,
+		)
+
+		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
+	}
+}
+
+func (s *serviceDiscovery) markEpochPublishedLocked(epoch uint64) {
+	if epoch == 0 {
+		s.notifyBarrierWaitersLocked()
+		return
+	}
+	if s.barrierEpoch == epoch && s.publishedEpoch != epoch {
+		s.publishedEpoch = epoch
+		s.notifyBarrierWaitersLocked()
+	}
+}
+
+func (s *serviceDiscovery) setLeaderTopologyInfo(
+	term uint64,
+	memberNumber int,
+	totalMembers int,
+	memberID string,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) bool {
+	newInfo, _ := buildTopologyModel(memberNumber, totalMembers, memberID, memberIDs, epoch, strategy)
+
+	s.infoMu.Lock()
+	if !s.isLeaderTermCurrent(term) {
+		s.infoMu.Unlock()
+		return false
+	}
+	s.publishModelIfChangedLocked(newInfo)
+	s.infoMu.Unlock()
+
+	s.barrierMu.Lock()
+	if s.isLeaderTermCurrent(term) {
+		s.markEpochPublishedLocked(epoch)
+	}
+	s.barrierMu.Unlock()
+	return true
+}
+
+func (s *serviceDiscovery) setFollowerTopologyInfo(src Client, newInfo *membership.Model) {
+	if newInfo == nil {
+		return
+	}
+	model, sortedIDs := buildTopologyModel(
+		newInfo.MemberNumber,
+		newInfo.TotalMembers,
+		newInfo.MemberID,
+		newInfo.MemberIDs,
+		newInfo.Epoch,
+		newInfo.AssignmentStrategy,
+	)
+	epoch := model.Epoch
+
+	s.barrierMu.Lock()
+	if !s.isActiveLeaderClient(src) {
+		s.barrierMu.Unlock()
+		return
+	}
+	s.stageFollowerBarrierLocked(sortedIDs, epoch)
+	s.barrierMu.Unlock()
+
+	s.infoMu.Lock()
+	if !s.isActiveLeaderClient(src) {
+		s.infoMu.Unlock()
+		return
+	}
+	s.publishModelIfChangedLocked(model)
+	s.infoMu.Unlock()
+
+	s.barrierMu.Lock()
+	if s.isActiveLeaderClient(src) {
+		s.markEpochPublishedLocked(epoch)
+	}
+	s.barrierMu.Unlock()
+}
+
 func (s *serviceDiscovery) setTopologyInfo(
 	memberNumber int,
 	totalMembers int,
@@ -738,55 +995,21 @@ func (s *serviceDiscovery) setTopologyInfo(
 	epoch uint64,
 	strategy string,
 ) {
-	var sortedIDs []string
-	if len(memberIDs) > 0 {
-		sortedIDs = slices.Clone(memberIDs)
-		slices.Sort(sortedIDs)
-	}
+	newInfo, sortedIDs := buildTopologyModel(memberNumber, totalMembers, memberID, memberIDs, epoch, strategy)
 
 	if !s.amILeader.Load() {
 		s.barrierMu.Lock()
-		if epoch == 0 {
-			s.barrierEpoch = 0
-			s.barrierReadyEpoch = 0
-			s.barrierMemberIDs = nil
-			s.notifyBarrierWaitersLocked()
-		} else if s.barrierEpoch != epoch {
-			s.barrierEpoch = epoch
-			s.barrierMemberIDs = slices.Clone(sortedIDs)
-			if s.barrierReadyEpoch != epoch {
-				s.barrierReadyEpoch = 0
-			}
-			s.notifyBarrierWaitersLocked()
-		}
+		s.stageFollowerBarrierLocked(sortedIDs, epoch)
 		s.barrierMu.Unlock()
 	}
 
-	newInfo := &membership.Model{
-		MemberNumber:       memberNumber,
-		TotalMembers:       totalMembers,
-		MemberID:           memberID,
-		MemberIDs:          sortedIDs,
-		Epoch:              epoch,
-		AssignmentStrategy: strategy,
-	}
-
 	s.infoMu.Lock()
-	defer s.infoMu.Unlock()
+	s.publishModelIfChangedLocked(newInfo)
+	s.infoMu.Unlock()
 
-	if newInfo.IsChanged(s.info) {
-		s.info = newInfo
-
-		logger.Log.Debug(
-			"new info arrived for member",
-			"memberNumber", memberNumber,
-			"totalMembers", totalMembers,
-			"strategy", strategy,
-			"epoch", epoch,
-		)
-
-		s.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
-	}
+	s.barrierMu.Lock()
+	s.markEpochPublishedLocked(epoch)
+	s.barrierMu.Unlock()
 }
 
 func NewServiceDiscovery(config *config.Dcp, bus EventBus.Bus) ServiceDiscovery {

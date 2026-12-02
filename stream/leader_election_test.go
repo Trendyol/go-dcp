@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 type fakeSD struct {
 	servicediscovery.ServiceDiscovery
+	mu                sync.Mutex
 	beLeaderCalls     atomic.Int32
 	dontBeLeaderCalls atomic.Int32
 	removeLeaderCalls atomic.Int32
@@ -28,8 +30,16 @@ func (f *fakeSD) DontBeLeader() { f.dontBeLeaderCalls.Add(1) }
 func (f *fakeSD) RemoveLeader() { f.removeLeaderCalls.Add(1) }
 func (f *fakeSD) RemoveAll()    { f.removeAllCalls.Add(1) }
 func (f *fakeSD) AssignLeader(s *servicediscovery.Service) {
-	f.assignLeaderCalls.Add(1)
+	f.mu.Lock()
 	f.assignedLeader = s
+	f.mu.Unlock()
+	f.assignLeaderCalls.Add(1)
+}
+
+func (f *fakeSD) getAssignedLeader() *servicediscovery.Service {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.assignedLeader
 }
 
 type fakeElector struct {
@@ -84,13 +94,18 @@ func TestLeaderElection_CallbacksAndStop(t *testing.T) {
 	defer srv.Shutdown()
 
 	le.OnBecomeFollower(leaderID)
-	if sd.assignLeaderCalls.Load() != 1 || sd.assignedLeader == nil {
+	assignDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(assignDeadline) && sd.assignLeaderCalls.Load() < 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	assigned := sd.getAssignedLeader()
+	if sd.assignLeaderCalls.Load() != 1 || assigned == nil {
 		t.Fatal("OnBecomeFollower did not assign leader")
 	}
-	_ = sd.assignedLeader.Client.Close()
+	_ = assigned.Client.Close()
 	leaderSD.RemoveAll()
 
-	// Unreachable leader returns early without assigning a leader.
+	// Unreachable leader returns immediately without blocking and does not assign a leader.
 	unreachablePort := func() int {
 		l, e := net.Listen("tcp", "127.0.0.1:0")
 		if e != nil {
@@ -178,8 +193,72 @@ func TestLeaderElection_FollowerBackgroundRetryAndCleanStop(t *testing.T) {
 	}
 
 	le.Stop()
-	if sd.assignedLeader != nil && sd.assignedLeader.Client != nil {
-		_ = sd.assignedLeader.Client.Close()
+	if assigned := sd.getAssignedLeader(); assigned != nil && assigned.Client != nil {
+		_ = assigned.Client.Close()
 	}
 	leaderSD.RemoveAll()
+}
+
+func TestLeaderElection_HungLeaderDialDoesNotBlockCallbackOrStop(t *testing.T) {
+	// Raw TCP listener accepts connections and never speaks HTTP/2 (simulates dead/blackholed leader).
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawLn.Close() }()
+
+	accepted := make(chan net.Conn, 8)
+	go func() {
+		for {
+			conn, aErr := rawLn.Accept()
+			if aErr != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+
+	port := rawLn.Addr().(*net.TCPAddr).Port
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Type: KubernetesLeaderElectionType,
+			RPC:  config.RPC{Port: port},
+		},
+	}
+
+	sd := &fakeSD{}
+	le := NewLeaderElection(cfg, sd, EventBus.New()).(*leaderElection)
+	le.myIdentity = &models.Identity{IP: "127.0.0.1", Name: "me", ClusterJoinTime: 2}
+	le.retryBaseDelay = 20 * time.Millisecond
+
+	start := time.Now()
+	le.OnBecomeFollower(&models.Identity{IP: "127.0.0.1", Name: "hung-leader", ClusterJoinTime: 1})
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("OnBecomeFollower blocked on hung leader dial for %s", elapsed)
+	}
+
+	// Wait until the dial has actually reached the hung TCP listener.
+	select {
+	case c := <-accepted:
+		accepted <- c
+	case <-time.After(time.Second):
+		t.Fatal("expected background follower retry to dial hung leader")
+	}
+
+	// Stop must cancel the in-flight dial context immediately instead of waiting for 17s dial retries.
+	stopStart := time.Now()
+	le.Stop()
+	if elapsed := time.Since(stopStart); elapsed > time.Second {
+		t.Fatalf("Stop blocked on hung leader dial for %s", elapsed)
+	}
 }

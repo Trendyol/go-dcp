@@ -599,6 +599,10 @@ func TestCBMembership_RollingUpgradeNegotiationAndBarrier(t *testing.T) {
 		t.Fatalf("unexpected upgraded model: %+v", upgradedModel)
 	}
 
+	// Allow the departure safety window (RebalanceDelay=10ms) from removing
+	// legacy-peer to elapse so the next step is a pure scale-up -> 3 members.
+	time.Sleep(20 * time.Millisecond)
+
 	// 3. Scale-up [self, new-peer] -> [self, new-peer, third-peer]: no departures, barrier clears fast!
 	store.mu.Lock()
 	store.allMap["third-peer"] = Instance{
@@ -751,5 +755,104 @@ func TestCBMembership_NeverPrunesSelfAndForcesRebalanceAfterEviction(t *testing.
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected rebalance MembershipChanged event after self-eviction re-registration")
+	}
+}
+
+func TestCBMembership_DepartureWindowPreservedAndInfoUpdatedBeforeBarrierWake(t *testing.T) {
+	restoreDocOps(t)
+	store := setupCBMembershipDocOps(t)
+
+	cfg := newFastMembershipConfig()
+	cfg.Dcp.Group.Membership.RebalanceDelay = 300 * time.Millisecond
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 8)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelsCh <- m
+	})
+
+	cbm := newTestCBMembership(cfg, bus)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
+
+	if err := cbm.registerSelf(); err != nil {
+		t.Fatalf("registerSelf failed: %v", err)
+	}
+	now := time.Now().UnixNano()
+	store.mu.Lock()
+	delete(store.allMap, "dead-peer")
+	store.allMap["peer-b"] = Instance{
+		Type:               _type,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		HeartbeatTime:      now,
+		ClusterJoinTime:    now - int64(time.Second),
+	}
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	cbm.monitor()
+	m1 := <-modelsCh
+
+	// 1. Verify WaitAllReleased(m1) waking on transition to m2 ALREADY sees cbm.GetInfo().Epoch == m2.Epoch.
+	seenEpochOnWake := make(chan uint64, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = cbm.WaitAllReleased(ctx, m1.Epoch)
+		seenEpochOnWake <- cbm.GetInfo().Epoch
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// peer-b departs -> opens 300ms departure safety window.
+	store.mu.Lock()
+	delete(store.allMap, "peer-b")
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	cbm.monitor()
+	m2 := <-modelsCh
+
+	select {
+	case gotEpoch := <-seenEpochOnWake:
+		if gotEpoch != m2.Epoch {
+			t.Fatalf("WaitAllReleased(m1) woke before GetInfo() reflected m2: got %d want %d", gotEpoch, m2.Epoch)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitAllReleased(m1) did not wake on transition to m2")
+	}
+
+	// 2. Replacement peer-c joins immediately (within 300ms departure window):
+	// self must preserve barrierHasDeparture AND suppress MarkReleased so peer-c cannot clear early!
+	store.mu.Lock()
+	store.allMap["peer-c"] = Instance{
+		Type:               _type,
+		AssignmentStrategy: config.VBucketAssignmentConsistent,
+		HeartbeatTime:      time.Now().UnixNano(),
+		ClusterJoinTime:    time.Now().UnixNano(),
+	}
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	cbm.monitor()
+	m3 := <-modelsCh
+
+	if err := cbm.MarkReleased(context.Background(), m3.Epoch); err != nil {
+		t.Fatalf("MarkReleased returned error: %v", err)
+	}
+	store.mu.Lock()
+	selfReleased := store.allMap[string(cbm.id)].ReleasedEpoch
+	peerC := store.allMap["peer-c"]
+	peerC.ReleasedEpoch = m3.Epoch
+	store.allMap["peer-c"] = peerC
+	store.cas.Add(1)
+	store.mu.Unlock()
+
+	if selfReleased == m3.Epoch {
+		t.Fatalf("expected self MarkReleased suppressed during active departure window, but ReleasedEpoch=%d was written", selfReleased)
+	}
+
+	cbm.monitor()
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer shortCancel()
+	if cbm.WaitAllReleased(shortCtx, m3.Epoch) {
+		t.Fatal("barrier cleared early across replacement join while departure window was still active")
 	}
 }

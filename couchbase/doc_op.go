@@ -14,7 +14,7 @@ const defaultDocOpTimeout = 30 * time.Second
 var (
 	errNilAgent      = errors.New("couchbase agent is nil")
 	createDocumentFn = CreateDocument
-	createXattrsFn   = CreateXattrs
+	addDocumentFn    = AddDocument
 	updateDocumentFn = UpdateDocument
 	deleteDocumentFn = DeleteDocument
 	upsertXattrsFn   = UpsertXattrs
@@ -47,15 +47,16 @@ func extractMutateInErr(result *gocbcore.MutateInResult, err error) error {
 	return nil
 }
 
-// CreateXattrs atomically creates a new empty-body document with the given XATTR
-// using SubdocDocFlagAddDoc so concurrent writers can never wipe existing XATTRs.
-func CreateXattrs(ctx context.Context,
+// AddDocument atomically creates a new document only if the key does not exist
+// (CmdAdd), so concurrent creators receive ErrDocumentExists instead of
+// overwriting an existing document or wiping its XATTRs.
+func AddDocument(ctx context.Context,
 	agent *gocbcore.Agent,
 	scopeName string,
 	collectionName string,
 	id []byte,
-	path string,
 	value []byte,
+	flags uint32,
 	expiry uint32,
 ) error {
 	if agent == nil {
@@ -66,28 +67,17 @@ func CreateXattrs(ctx context.Context,
 	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan error, 1)
 
-	op, err := agent.MutateIn(gocbcore.MutateInOptions{
-		Key:   id,
-		Flags: memd.SubdocDocFlagAddDoc,
-		Ops: []gocbcore.SubDocOp{
-			{
-				Op:    memd.SubDocOpDictSet,
-				Flags: memd.SubdocFlagXattrPath,
-				Path:  path,
-				Value: value,
-			},
-			{
-				Op:    memd.SubDocOpSetDoc,
-				Value: []byte{},
-			},
-		},
-		Expiry:         expiry,
+	op, err := agent.Add(gocbcore.AddOptions{
+		Key:            id,
+		Value:          value,
+		Flags:          flags,
 		Deadline:       deadline,
+		Expiry:         expiry,
 		ScopeName:      scopeName,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(result *gocbcore.MutateInResult, err error) {
-		ch <- extractMutateInErr(result, err)
+	}, func(_ *gocbcore.StoreResult, err error) {
+		ch <- err
 		opm.Resolve()
 	})
 

@@ -104,8 +104,8 @@ func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, che
 		agent := s.client.GetMetaAgent()
 		err = upsertXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 		if err != nil && isDocumentNotFoundErr(err) {
-			err = createXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
-			if err != nil && isDocumentExistsErr(err) {
+			err = addDocumentFn(ctx, agent, s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
+			if err == nil || isDocumentExistsErr(err) {
 				err = upsertXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 			}
 		}

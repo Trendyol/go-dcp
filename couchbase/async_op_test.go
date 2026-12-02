@@ -125,8 +125,8 @@ func TestAsyncOp_ResolveIdempotentAndDocOpHelpers(t *testing.T) {
 	if err := nilCtxOp.Wait(nil, nil); err != nil {
 		t.Fatalf("NewAsyncOp(nil) failed: %v", err)
 	}
-	if err := CreateXattrs(nilCtx, nil, "", "", nil, "", nil, 0); !errors.Is(err, errNilAgent) {
-		t.Fatalf("CreateXattrs nil agent = %v", err)
+	if err := AddDocument(nilCtx, nil, "", "", nil, nil, 0, 0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("AddDocument nil agent = %v", err)
 	}
 	subErr := errors.New("subdoc err")
 	if err := extractMutateInErr(&gocbcore.MutateInResult{Ops: []gocbcore.SubDocResult{{}, {Err: subErr}}}, nil); !errors.Is(err, subErr) {

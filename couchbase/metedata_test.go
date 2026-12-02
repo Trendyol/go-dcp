@@ -19,7 +19,7 @@ import (
 func restoreDocOps(t *testing.T) {
 	t.Helper()
 	origCreate := createDocumentFn
-	origCreateX := createXattrsFn
+	origAdd := addDocumentFn
 	origUpdate := updateDocumentFn
 	origDelete := deleteDocumentFn
 	origUpsertX := upsertXattrsFn
@@ -29,7 +29,7 @@ func restoreDocOps(t *testing.T) {
 	origDeletePath := deletePathFn
 	t.Cleanup(func() {
 		createDocumentFn = origCreate
-		createXattrsFn = origCreateX
+		addDocumentFn = origAdd
 		updateDocumentFn = origUpdate
 		deleteDocumentFn = origDelete
 		upsertXattrsFn = origUpsertX
@@ -78,14 +78,13 @@ func setupCBMetadataStore(t *testing.T) map[string][]byte {
 		createdDocs[string(id)] = true
 		return nil
 	}
-	createXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string, value []byte, _ uint32) error {
+	addDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ []byte, _ uint32, _ uint32) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if createdDocs[string(id)] {
 			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyExists}
 		}
 		createdDocs[string(id)] = true
-		store[string(id)] = append([]byte(nil), value...)
 		return nil
 	}
 	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string) ([]byte, error) {
@@ -327,8 +326,8 @@ func TestCBMetadata_SaveDoesNotAbortHealthyVBucketsAndUsesAtomicCreate(t *testin
 		t.Fatalf("expected healthy vb 1 & 2 to persist despite vb 0 failure: vb1=%v vb2=%v", vb1Saved, vb2Saved)
 	}
 
-	// 2. KeyNotFound falls back to atomic createXattrsFn; StatusKeyExists races cleanly back to upsertXattrsFn.
-	var upsertCalls, createXCalls, legacyCreateCalls atomic.Int32
+	// 2. KeyNotFound falls back to atomic addDocumentFn (CmdAdd); StatusKeyExists races cleanly back to upsertXattrsFn.
+	var upsertCalls, addCalls, legacyCreateCalls atomic.Int32
 	createDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []byte, _ uint32, _ uint32) error {
 		legacyCreateCalls.Add(1)
 		return nil
@@ -339,16 +338,31 @@ func TestCBMetadata_SaveDoesNotAbortHealthyVBucketsAndUsesAtomicCreate(t *testin
 		}
 		return nil
 	}
-	createXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string, _ []byte, _ uint32) error {
-		createXCalls.Add(1)
+	addDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []byte, _ uint32, _ uint32) error {
+		addCalls.Add(1)
 		return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyExists}
 	}
 
 	if err := meta.Save(map[uint16]*models.CheckpointDocument{0: models.NewEmptyCheckpointDocument("b1")}, map[uint16]bool{0: true}, "b1"); err != nil {
-		t.Fatalf("expected atomic create->exists->upsert retry to succeed, got %v", err)
+		t.Fatalf("expected atomic add->exists->upsert retry to succeed, got %v", err)
 	}
-	if legacyCreateCalls.Load() != 0 || createXCalls.Load() != 1 || upsertCalls.Load() != 2 {
-		t.Fatalf("unexpected doc op counts: legacyCreate=%d createX=%d upsert=%d",
-			legacyCreateCalls.Load(), createXCalls.Load(), upsertCalls.Load())
+	if legacyCreateCalls.Load() != 0 || addCalls.Load() != 1 || upsertCalls.Load() != 2 {
+		t.Fatalf("unexpected doc op counts: legacyCreate=%d add=%d upsert=%d",
+			legacyCreateCalls.Load(), addCalls.Load(), upsertCalls.Load())
+	}
+
+	// 3. Real non-Exists error from addDocumentFn is returned without retrying upsert.
+	upsertCalls.Store(0)
+	addCalls.Store(0)
+	addErr := errors.New("add timeout")
+	addDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []byte, _ uint32, _ uint32) error {
+		addCalls.Add(1)
+		return addErr
+	}
+	if err := meta.Save(map[uint16]*models.CheckpointDocument{0: models.NewEmptyCheckpointDocument("b1")}, map[uint16]bool{0: true}, "b1"); !errors.Is(err, addErr) {
+		t.Fatalf("expected add error to propagate, got %v", err)
+	}
+	if addCalls.Load() != 1 || upsertCalls.Load() != 1 {
+		t.Fatalf("expected 1 add + 1 upsert on add failure, got add=%d upsert=%d", addCalls.Load(), upsertCalls.Load())
 	}
 }

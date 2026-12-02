@@ -863,3 +863,64 @@ func TestMetricCollector_FetchSeqNosRespectsContextTimeout(t *testing.T) {
 		t.Fatal("expected non-lag offset metrics even when seqNo fetch times out")
 	}
 }
+
+type silentUnhashableCollector struct {
+	tags []string
+}
+
+func (silentUnhashableCollector) Describe(chan<- *prometheus.Desc) {}
+func (silentUnhashableCollector) Collect(chan<- prometheus.Metric) {}
+
+type errGatherer struct{}
+
+func (errGatherer) Gather() ([]*dto.MetricFamily, error) {
+	return nil, errors.New("gather boom")
+}
+
+func TestMetric_EdgeAndErrorBranches(t *testing.T) {
+	ch := make(chan prometheus.Metric, 8)
+	descWithLabel := prometheus.NewDesc("test_bad_labels", "h", []string{"lbl"}, nil)
+	// Mismatched label count logs and returns without emitting.
+	emitConstMetric(ch, descWithLabel, prometheus.GaugeValue, 1)
+	emitConstHistogram(ch, descWithLabel, nil)
+	emitConstHistogram(ch, descWithLabel, &stream.HistogramSnapshot{Count: 1, Sum: 0.1, Buckets: map[float64]uint64{1: 1}}, "a", "b")
+	if len(ch) != 0 {
+		t.Fatalf("expected 0 emitted metrics on invalid labels/nil histogram, got %d", len(ch))
+	}
+
+	// Nil stream, nil client, nil vbd, and nil queue element are handled safely.
+	nilMC := NewMetricCollector(nil, nil, nil)
+	nilMC.Collect(ch)
+	if nilMC.effectiveSeqNoTimeout() != defaultMetricSeqNoTimeout {
+		t.Fatalf("expected default seqNo timeout %v, got %v", defaultMetricSeqNoTimeout, nilMC.effectiveSeqNoTimeout())
+	}
+
+	withNilQueue := NewMetricCollector(
+		&fakeMetricClient{queues: []*models.AgentQueue{nil}},
+		&fakeMetricStream{},
+		nil,
+	)
+	withNilQueue.Collect(ch)
+
+	// sameCollector nil, empty-desc CollectorFunc pointer, and DeepEqual fallback branches.
+	if !sameCollector(nil, nil) || sameCollector(nil, silentUnhashableCollector{}) {
+		t.Fatal("unexpected nil sameCollector result")
+	}
+	noopFn1 := prometheus.CollectorFunc(func(chan<- prometheus.Metric) {})
+	noopFn2 := prometheus.CollectorFunc(func(chan<- prometheus.Metric) {})
+	if !sameCollector(noopFn1, noopFn1) || sameCollector(noopFn1, noopFn2) {
+		t.Fatal("unexpected CollectorFunc pointer comparison in sameCollector")
+	}
+	s1 := silentUnhashableCollector{tags: []string{"a"}}
+	s2 := silentUnhashableCollector{tags: []string{"a"}}
+	s3 := silentUnhashableCollector{tags: []string{"b"}}
+	if !sameCollector(s1, s2) || sameCollector(s1, s3) {
+		t.Fatal("unexpected DeepEqual comparison in sameCollector")
+	}
+
+	// labeledGatherer propagates inner Gather errors.
+	lg := NewLabeledGatherer(errGatherer{}, prometheus.Labels{"bucket": "b"})
+	if _, err := lg.Gather(); err == nil {
+		t.Fatal("expected labeledGatherer to propagate error")
+	}
+}

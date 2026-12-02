@@ -3221,3 +3221,161 @@ func TestStream_FilterEmptyOpenZeroVBsAndPanicRebalanceNoDeadlock(t *testing.T) 
 		}
 	})
 }
+
+type coverageTypedConsumer struct {
+	muts   atomic.Int32
+	dels   atomic.Int32
+	exps   atomic.Int32
+	tracks atomic.Int32
+	ack    models.EventAcknowledger
+}
+
+func (c *coverageTypedConsumer) SetAcknowledger(a models.EventAcknowledger) { c.ack = a }
+func (c *coverageTypedConsumer) TrackOffset(uint16, models.EventOffset)     { c.tracks.Add(1) }
+func (c *coverageTypedConsumer) OnMutation(*models.MutationEvent) bool      { c.muts.Add(1); return true }
+
+func (c *coverageTypedConsumer) OnDeletion(*models.DeletionEvent) bool { c.dels.Add(1); return true }
+
+func (c *coverageTypedConsumer) OnExpiration(*models.ExpirationEvent) bool {
+	c.exps.Add(1)
+	return true
+}
+
+type coverageTypedAdapter struct {
+	c models.TypedConsumer
+}
+
+func (a *coverageTypedAdapter) ConsumeEvent(*models.ListenerContext)      {}
+func (a *coverageTypedAdapter) TrackOffset(uint16, *models.Offset)        {}
+func (a *coverageTypedAdapter) UnwrapTypedConsumer() models.TypedConsumer { return a.c }
+
+func TestStream_TypedPrefetchAbortWaitDelayAndPendingAckGrowth(t *testing.T) {
+	// 1. Typed consumer + prefetch enabled exercises buildTypedEventHandlers, handleTypedDeletion, handleTypedExpiration.
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: config.CheckpointAutoResetEarliest},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp: config.ExternalDcp{
+			Prefetch: config.DCPPrefetch{Enabled: true, BufferSize: "64kb", Workers: 2},
+			Group:    config.DCPGroup{Membership: config.DCPGroupMembership{Type: "static", MemberNumber: 1, TotalMembers: 1}},
+		},
+	}
+	cfg.ApplyDefaults()
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	fc := &fullStreamMockClient{numVBuckets: 2, seqNos: seqNos}
+	tc := &coverageTypedConsumer{}
+	vbd := &staticTestVBD{vbIDs: []uint16{0, 1}}
+	st := NewStream(
+		fc, metadata.NewNoopMetadata(cfg, 2), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+		vbd, &coverageTypedAdapter{c: tc}, map[uint32]string{}, make(chan struct{}), nil, tracing.NewTracerComponent(),
+	).(*stream)
+	st.SetSystemEventHandler(nil) // nil defaults safely
+
+	st.Open()
+	obs, ok := st.GetObservers().Load(0)
+	if !ok {
+		t.Fatal("missing observer for vb 0")
+	}
+	obs.SetVbUUID(11)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 10})
+	nowCas := uint64(time.Now().UnixNano())
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("k1"), Value: []byte("v1"), Cas: nowCas})
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 0, SeqNo: 2, Key: []byte("k2"), Cas: nowCas})
+	obs.Expiration(gocbcore.DcpExpiration{VbID: 0, SeqNo: 3, Key: []byte("k3"), Cas: nowCas})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (tc.muts.Load() < 1 || tc.dels.Load() < 1 || tc.exps.Load() < 1) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tc.muts.Load() != 1 || tc.dels.Load() != 1 || tc.exps.Load() != 1 {
+		t.Fatalf("typed prefetch counts = mut:%d del:%d exp:%d", tc.muts.Load(), tc.dels.Load(), tc.exps.Load())
+	}
+
+	// 2. waitDelayOrClosed (<=0, timer, closed), waitBeforeStateChangedReopen, closeForFollowUpRebalance, Abort.
+	if !st.waitDelayOrClosed(0) {
+		t.Fatal("expected waitDelayOrClosed(0) true while open")
+	}
+	if !st.waitDelayOrClosed(5 * time.Millisecond) {
+		t.Fatal("expected waitDelayOrClosed(5ms) true while open")
+	}
+	if !st.waitBeforeStateChangedReopen(context.Background(), gocbcore.ErrDCPStreamStateChanged, 0) {
+		t.Fatal("expected waitBeforeStateChangedReopen true with active context")
+	}
+	cxlCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if st.waitBeforeStateChangedReopen(cxlCtx, gocbcore.ErrDCPStreamStateChanged, 0) {
+		t.Fatal("expected waitBeforeStateChangedReopen false with canceled context")
+	}
+	_ = st.closeForFollowUpRebalance()
+	st.Abort()
+	st.StopPermanently(true)
+	if st.waitDelayOrClosed(time.Second) {
+		t.Fatal("expected waitDelayOrClosed false after StopPermanently")
+	}
+
+	// 3. pendingAckState overflow map beyond default 1024 slots.
+	pa := newPendingAckState()
+	slot := pa.slotFor(1500)
+	if slot == nil || pa.slotFor(1500) != slot {
+		t.Fatalf("expected pendingAckState overflow slot for vbID 1500")
+	}
+	pa.addUnackedValue(1500, models.EventOffset{VbUUID: 1, SeqNo: 5}, false)
+	pa.reset()
+	if pa.count() != 0 {
+		t.Fatalf("expected 0 unacked after reset, got %d", pa.count())
+	}
+
+	// 4. pendingAckState.slotDeferredCoords (empty, defOffset, defValue) & completeEventAckValue nil-pendingAcks branch.
+	slot0 := pa.slotFor(0)
+	if u, s := pa.slotDeferredCoords(slot0); u != 0 || s != 0 {
+		t.Fatalf("expected (0,0) for empty slot, got (%d,%d)", u, s)
+	}
+	slot0.defOffset = &models.Offset{VbUUID: 9, SeqNo: 42}
+	if u, s := pa.slotDeferredCoords(slot0); u != 9 || s != 42 {
+		t.Fatalf("expected (9,42) for defOffset slot, got (%d,%d)", u, s)
+	}
+	slot0.defIsValue = true
+	slot0.defValue = models.EventOffset{VbUUID: 7, SeqNo: 99}
+	if u, s := pa.slotDeferredCoords(slot0); u != 7 || s != 99 {
+		t.Fatalf("expected (7,99) for defValue slot, got (%d,%d)", u, s)
+	}
+
+	// completeEventAckValue with nil pendingAcks updates offsetTable directly when not in OSO snapshot.
+	stNilPA := &stream{
+		vbIDRange:    &models.VbIDRange{Start: 0, End: 1},
+		offsetTable:  make([]vbOffsetSlot, 2),
+		assignedVBs:  []bool{true, false},
+		dirtyOffsets: wrapper.CreateConcurrentSwissMap[uint16, bool](2),
+	}
+	stNilPA.completeEventAckValue(0, models.EventOffset{VbUUID: 5, SeqNo: 12}, true)
+	stNilPA.completeEventAckValue(0, models.EventOffset{VbUUID: 5, SeqNo: 13}, false)
+	if !stNilPA.offsetTable[0].set || stNilPA.offsetTable[0].offset.SeqNo != 13 {
+		t.Fatalf("expected offsetTable[0] seqno=13, got set=%v seqno=%d",
+			stNilPA.offsetTable[0].set, stNilPA.offsetTable[0].offset.SeqNo)
+	}
+
+	// dispatchPersistSeqNo with nil payload, nil observers, missing vb, and valid observer.
+	stNilPA.dispatchPersistSeqNo(nil)
+	stNilPA.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 1, SeqNo: 100})
+	obsMap := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](2)
+	obsMap.Store(0, obs)
+	stNilPA.observers = obsMap
+	stNilPA.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 1, VbUUID: 1, SeqNo: 50})
+	stNilPA.dispatchPersistSeqNo(&models.PersistSeqNo{VbID: 0, VbUUID: 1, SeqNo: 100})
+
+	// checkpoint shareSaveLockWith(nil), effectiveSaveLock, effectiveSaveSeq, and currentBucketUUID fallback.
+	parentCP := &checkpoint{saveLock: &sync.Mutex{}, bucketUUID: "bucket-uuid-1"}
+	childCP := &checkpoint{saveLock: &sync.Mutex{}}
+	childCP.shareSaveLockWith(nil)
+	if childCP.effectiveSaveLock() != childCP.saveLock {
+		t.Fatal("expected childCP to keep its own saveLock after shareSaveLockWith(nil)")
+	}
+	childCP.shareSaveLockWith(parentCP)
+	if childCP.effectiveSaveLock() != parentCP.saveLock || childCP.effectiveSaveSeq() != &parentCP.saveSeq {
+		t.Fatal("expected childCP to share parentCP saveLock and saveSeq")
+	}
+	if got := parentCP.currentBucketUUID(); got != "bucket-uuid-1" {
+		t.Fatalf("currentBucketUUID() = %q, want bucket-uuid-1", got)
+	}
+}

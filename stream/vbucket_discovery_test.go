@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/couchbase"
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/membership"
 	"github.com/asaskevich/EventBus"
@@ -348,4 +349,56 @@ func TestVBucketDiscovery_HasPendingMembershipChange_NoSpuriousRebalanceOnEmptyS
 			t.Fatal("expected pending membership change when negotiated AssignmentStrategy changed consistent -> range")
 		}
 	})
+}
+
+type metricProviderMembership struct {
+	membership.Membership
+	m *couchbase.MembershipMetric
+}
+
+func (m *metricProviderMembership) GetMetric() *couchbase.MembershipMetric { return m.m }
+
+func TestVBucketDiscovery_HasAppliedAssignmentMetricsAndUnknownType(t *testing.T) {
+	cfg := &config.Dcp{}
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 2
+
+	vbd := NewVBucketDiscovery(nil, cfg, 8, EventBus.New()).(*vBucketDiscovery)
+	defer vbd.Close()
+
+	if vbd.HasAppliedAssignment() {
+		t.Fatal("expected HasAppliedAssignment=false before Get()")
+	}
+	if vbd.AppliedEpoch() != 0 || vbd.AppliedTotalMembers() != 0 {
+		t.Fatal("expected zero AppliedEpoch/AppliedTotalMembers before Get()")
+	}
+	if vbd.normalizeModel(nil) != nil {
+		t.Fatal("expected normalizeModel(nil) == nil")
+	}
+	if vbd.GetMembershipMetric() != nil {
+		t.Fatal("expected nil GetMembershipMetric for static membership")
+	}
+
+	_ = vbd.Get()
+	if !vbd.HasAppliedAssignment() {
+		t.Fatal("expected HasAppliedAssignment=true after Get()")
+	}
+
+	// MembershipMetricProvider delegation.
+	wantMetric := &couchbase.MembershipMetric{DeadPruned: 3}
+	vbd.membership = &metricProviderMembership{Membership: vbd.membership, m: wantMetric}
+	if got := vbd.GetMembershipMetric(); got == nil || got.DeadPruned != 3 {
+		t.Fatalf("GetMembershipMetric() = %+v, want DeadPruned=3", got)
+	}
+
+	// Unknown membership type panics.
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on unknown membership type")
+		}
+	}()
+	badCfg := &config.Dcp{}
+	badCfg.Dcp.Group.Membership.Type = "unknown-type"
+	NewVBucketDiscovery(nil, badCfg, 8, EventBus.New())
 }

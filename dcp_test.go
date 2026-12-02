@@ -1015,3 +1015,79 @@ func TestDcp_SetEventHandlerNilAndCloseDuringOpenAbortsCleanly(t *testing.T) {
 		t.Fatal("dcp.Start hung after Close() during st.Open()")
 	}
 }
+
+type manifestDcpClient struct {
+	fakeDcpClient
+	manifest    *gocbcore.Manifest
+	manifestErr error
+}
+
+func (m *manifestDcpClient) GetCollectionManifest() (*gocbcore.Manifest, error) {
+	return m.manifest, m.manifestErr
+}
+
+func TestDcp_SystemEventHandlerConsumersManifestAndSanitizeBranches(t *testing.T) {
+	// 1. SetSystemEventHandler (nil & non-nil), simplifiedConsumer.TrackOffset, typedConsumerAdapter stubs.
+	d := newUnitDcp(&config.Dcp{}, &fakeDcpClient{numVBuckets: 1})
+	d.SetSystemEventHandler(nil)
+	if d.systemEventHandler != models.DefaultSystemEventHandler {
+		t.Fatal("expected SetSystemEventHandler(nil) to default to DefaultSystemEventHandler")
+	}
+	customSys := &models.EmptySystemEventHandler{}
+	d.SetSystemEventHandler(customSys)
+	if d.systemEventHandler != customSys {
+		t.Fatal("expected custom systemEventHandler installed")
+	}
+
+	sc := NewSimpleConsumer(func(*models.ListenerContext) {})
+	sc.TrackOffset(0, &models.Offset{})
+
+	tca := &typedConsumerAdapter{}
+	tca.ConsumeEvent(&models.ListenerContext{})
+	tca.TrackOffset(0, &models.Offset{})
+
+	// 2. initCollectionRegistry with ManifestClient (success + error panic).
+	mc := &manifestDcpClient{
+		fakeDcpClient: fakeDcpClient{numVBuckets: 1},
+		manifest: &gocbcore.Manifest{
+			UID: 3,
+			Scopes: []gocbcore.ManifestScope{
+				{UID: 0, Name: "_default", Collections: []gocbcore.ManifestCollection{{UID: 0, Name: "_default"}}},
+			},
+		},
+	}
+	cfg := &config.Dcp{ScopeName: "_default", CollectionNames: []string{"_default"}}
+	dMan := newUnitDcp(cfg, mc)
+	reg, colIDs := dMan.initCollectionRegistry()
+	if reg == nil || colIDs[0] != "_default" {
+		t.Fatalf("unexpected manifest registry init: reg=%v colIDs=%v", reg, colIDs)
+	}
+
+	mcErr := &manifestDcpClient{manifestErr: errors.New("manifest fail")}
+	dManErr := newUnitDcp(cfg, mcErr)
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic on GetCollectionManifest error")
+			}
+		}()
+		dManErr.initCollectionRegistry()
+	}()
+
+	// 3. cancelOpenInFlight with nil VBD and non-discoveryWaitCanceler VBD.
+	cancelOpenInFlight(nil, nil)
+	var mu sync.Mutex
+	var order []string
+	cancelOpenInFlight(nil, &orderRecordingVBD{mu: &mu, order: &order})
+	if len(order) != 1 || order[0] != "vbd.Close" {
+		t.Fatalf("expected fallback vbd.Close in cancelOpenInFlight, got %v", order)
+	}
+
+	// 4. sanitizeHostURL credentials masking and invalid URL handling.
+	if got := sanitizeHostURL("couchbase://admin:s3cr3t@cb1.local:11210/bucket"); strings.Contains(got, "s3cr3t") || !strings.Contains(got, "cb1.local") {
+		t.Fatalf("sanitizeHostURL leaked password or broke host: %q", got)
+	}
+	if got := sanitizeHostURL("http://[::1:bad"); got == "" {
+		t.Fatal("expected non-empty fallback for malformed URL")
+	}
+}

@@ -248,3 +248,39 @@ func TestTracerComponent_IsNoopAndZeroAllocFastPath(t *testing.T) {
 		t.Fatal("expected active TracerComponent to report IsNoop=false")
 	}
 }
+
+func TestTracer_NilAndNoopEdgeBranches(t *testing.T) {
+	t.Cleanup(resetGlobalTracer)
+
+	// Nil global tracer returns defaultNoopTracerComponent.
+	tracerCtx.mu.Lock()
+	tracerCtx.tracer = nil
+	tracerCtx.mu.Unlock()
+	tc := NewTracerComponent()
+	if !tc.IsNoop() {
+		t.Fatal("expected noop component when global tracer is nil")
+	}
+
+	// Nil TracerComponent.getTracer falls back to defaultNoopTracer.
+	var nilTC *TracerComponent
+	if got := nilTC.getTracer(); got != defaultNoopTracer {
+		t.Fatalf("expected defaultNoopTracer, got %T", got)
+	}
+	if got := (&TracerComponent{}).getTracer(); got != defaultNoopTracer {
+		t.Fatalf("expected defaultNoopTracer for empty component, got %T", got)
+	}
+
+	// Exercise noopSpan methods directly.
+	var ns noopSpan
+	ns.SetAttribute("k", "v")
+	ns.AddEvent("ev", time.Now())
+	ns.End()
+	_ = ns.Context()
+
+	// Exercise nil opTracer.RootContext and ResponseValueRecord.
+	var nilOp *opTracer
+	if got := nilOp.RootContext(); got != (RequestSpanContext{}) {
+		t.Fatalf("expected empty context from nil opTracer, got %+v", got)
+	}
+	tc.ResponseValueRecord("svc", "op", time.Now())
+}

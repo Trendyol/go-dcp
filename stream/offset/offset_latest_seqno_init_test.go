@@ -93,4 +93,24 @@ func TestOffsetLatestSeqNoInit_InitializeLatestSeqNo(t *testing.T) {
 			t.Fatalf("got %d, want %d", got, helpers.MaxIntValue)
 		}
 	})
+
+	t.Run("NewOffsetLatestSeqNoInitAt pins reference time for past and future endTime", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		future := fixedNow.Add(time.Minute)
+		past := fixedNow.Add(-time.Minute)
+
+		futureInit := NewOffsetLatestSeqNoInitAt(&config.Dcp{
+			Dcp: config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &future},
+		}, fixedNow)
+		if got := futureInit.InitializeLatestSeqNo(77); got != helpers.MaxIntValue {
+			t.Fatalf("future pinned init = %d, want %d", got, helpers.MaxIntValue)
+		}
+
+		pastInit := NewOffsetLatestSeqNoInitAt(&config.Dcp{
+			Dcp: config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &past},
+		}, fixedNow)
+		if got := pastInit.InitializeLatestSeqNo(77); got != 77 {
+			t.Fatalf("past pinned init = %d, want 77", got)
+		}
+	})
 }

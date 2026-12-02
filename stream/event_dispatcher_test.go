@@ -800,3 +800,96 @@ func TestEventDispatcher_BlockAndPurgeUnblocksStalledProducerAndRejectsLateEnque
 		t.Fatalf("expected re-acquired vb0 seq 200 delivered, got %v", seenVB0)
 	}
 }
+
+func TestEventDispatcher_InspectAllEventTypesTypedPathsAndNilGuards(t *testing.T) {
+	// 1. Inspect every control & data event type (both valid and nil-pointer forms).
+	validEvents := []models.ListenerArgs{
+		{Event: models.DcpDeletion{DcpDeletion: &gocbcore.DcpDeletion{VbID: 1, Key: []byte("k"), Value: []byte("v")}, Xattrs: map[string][]byte{"_sync": []byte("{}")}}},
+		{Event: models.DcpExpiration{DcpExpiration: &gocbcore.DcpExpiration{VbID: 2, Key: []byte("k")}}},
+		{Event: models.DcpSeqNoAdvanced{DcpSeqNoAdvanced: &gocbcore.DcpSeqNoAdvanced{VbID: 3}}},
+		{Event: models.InternalDcpOSOSnapshot{DcpOSOSnapshot: &gocbcore.DcpOSOSnapshot{VbID: 4}}},
+		{Event: models.DcpCollectionCreation{DcpCollectionCreation: &gocbcore.DcpCollectionCreation{VbID: 5}}},
+		{Event: models.DcpCollectionDeletion{DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{VbID: 6}}},
+		{Event: models.DcpCollectionFlush{DcpCollectionFlush: &gocbcore.DcpCollectionFlush{VbID: 7}}},
+		{Event: models.DcpScopeCreation{DcpScopeCreation: &gocbcore.DcpScopeCreation{VbID: 8}}},
+		{Event: models.DcpScopeDeletion{DcpScopeDeletion: &gocbcore.DcpScopeDeletion{VbID: 9}}},
+		{Event: models.DcpCollectionModification{DcpCollectionModification: &gocbcore.DcpCollectionModification{VbID: 10}}},
+	}
+	for i, args := range validEvents {
+		vbID, _, ok := inspectListenerArgs(args)
+		if !ok || int(vbID) != i+1 {
+			t.Fatalf("case %d: inspectListenerArgs = (vb=%d, ok=%v), want (%d, true)", i, vbID, ok, i+1)
+		}
+	}
+
+	nilEvents := []models.ListenerArgs{
+		{Event: models.DcpDeletion{}},
+		{Event: models.DcpExpiration{}},
+		{Event: models.DcpSeqNoAdvanced{}},
+		{Event: models.InternalDcpOSOSnapshot{}},
+		{Event: models.DcpCollectionCreation{}},
+		{Event: models.DcpCollectionDeletion{}},
+		{Event: models.DcpCollectionFlush{}},
+		{Event: models.DcpScopeCreation{}},
+		{Event: models.DcpScopeDeletion{}},
+		{Event: models.DcpCollectionModification{}},
+	}
+	for i, args := range nilEvents {
+		if _, _, ok := inspectListenerArgs(args); ok {
+			t.Fatalf("nil case %d: expected ok=false", i)
+		}
+	}
+
+	// 2. Nil eventDispatcher receiver guards.
+	var nilDisp *eventDispatcher
+	nilDisp.setTypedHandlers(nil, nil, nil)
+	if nilDisp.enqueueEvent(validEvents[0]) || nilDisp.enqueueEnd(models.DcpStreamEndContext{}, nil) {
+		t.Fatal("nil eventDispatcher enqueue must return false")
+	}
+	nilDisp.enqueueTypedMutation(nil, false, nil)
+	nilDisp.enqueueTypedDeletion(nil, false, nil)
+	nilDisp.enqueueTypedExpiration(nil, false)
+	nilDisp.purgeAndDrainVBuckets(map[uint16]bool{0: true})
+	nilDisp.wait()
+	if q, b, m := nilDisp.metrics(); q != 0 || b != 0 || m != 0 {
+		t.Fatalf("nil metrics = (%d, %d, %d)", q, b, m)
+	}
+
+	// 3. Typed dispatcher enqueue & delivery for mutation, deletion (with pooled snappy buf), and expiration.
+	var muts, dels, exps atomic.Int32
+	disp := newEventDispatcherWithTyped(
+		2, 64*1024,
+		func(models.ListenerArgs) {},
+		func(models.DcpStreamEndContext, *streamLifecycle) {},
+		func(_ *models.MutationEvent, _ bool) { muts.Add(1) },
+		func(_ *models.DeletionEvent, _ bool) { dels.Add(1) },
+		func(_ *models.ExpirationEvent, _ bool) { exps.Add(1) },
+	)
+	defer func() {
+		disp.abort()
+		disp.wait()
+	}()
+
+	disp.enqueueTypedMutation(nil, false, couchbase.AcquireSnappyBuffer())
+	disp.enqueueTypedDeletion(nil, false, couchbase.AcquireSnappyBuffer())
+	disp.enqueueTypedExpiration(nil, false)
+
+	disp.enqueueTypedMutation(&models.MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("m")}}, false, couchbase.AcquireSnappyBuffer())
+	disp.enqueueTypedDeletion(&models.DeletionEvent{DcpDeletion: gocbcore.DcpDeletion{VbID: 0, SeqNo: 2, Key: []byte("d")}}, false, couchbase.AcquireSnappyBuffer())
+	disp.enqueueTypedExpiration(&models.ExpirationEvent{DcpExpiration: gocbcore.DcpExpiration{VbID: 0, SeqNo: 3, Key: []byte("e")}}, false)
+	disp.drainAll()
+
+	if muts.Load() != 1 || dels.Load() != 1 || exps.Load() != 1 {
+		t.Fatalf("typed dispatch counts = mut:%d del:%d exp:%d, want 1/1/1", muts.Load(), dels.Load(), exps.Load())
+	}
+
+	// Blocked VB drops typed enqueues cleanly and releases snappy buffers.
+	disp.blockAndPurgeVBuckets(map[uint16]bool{0: true})
+	disp.enqueueTypedMutation(&models.MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 4}}, false, couchbase.AcquireSnappyBuffer())
+	disp.enqueueTypedDeletion(&models.DeletionEvent{DcpDeletion: gocbcore.DcpDeletion{VbID: 0, SeqNo: 5}}, false, couchbase.AcquireSnappyBuffer())
+	disp.enqueueTypedExpiration(&models.ExpirationEvent{DcpExpiration: gocbcore.DcpExpiration{VbID: 0, SeqNo: 6}}, false)
+	disp.drainAll()
+	if muts.Load() != 1 || dels.Load() != 1 || exps.Load() != 1 {
+		t.Fatalf("blocked vb typed enqueues leaked: mut:%d del:%d exp:%d", muts.Load(), dels.Load(), exps.Load())
+	}
+}

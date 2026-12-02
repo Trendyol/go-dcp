@@ -179,3 +179,26 @@ func TestConcurrentSwissMap_EarlyRangeStopNoDeadlockAndZeroValueUnmarshal(t *tes
 		t.Fatalf("expected replacement count=1, got %d", zero.Count())
 	}
 }
+
+func TestConcurrentSwissMap_DeleteIfAndPreallocation(t *testing.T) {
+	// Size >= 32 exercises the perShard > 0 pre-allocation path.
+	m := CreateConcurrentSwissMap[string, int](128)
+	m.Store("k1", 10)
+	m.Store("k2", 20)
+
+	if v, ok := m.DeleteIf("missing", func(int) bool { return true }); ok || v != 0 {
+		t.Fatalf("DeleteIf(missing) = (%d, %v), want (0, false)", v, ok)
+	}
+	if v, ok := m.DeleteIf("k1", func(cur int) bool { return cur == 99 }); ok || v != 0 {
+		t.Fatalf("DeleteIf(predicate false) = (%d, %v), want (0, false)", v, ok)
+	}
+	if cur, ok := m.Load("k1"); !ok || cur != 10 {
+		t.Fatalf("k1 should remain after false DeleteIf, got (%d, %v)", cur, ok)
+	}
+	if v, ok := m.DeleteIf("k1", func(cur int) bool { return cur == 10 }); !ok || v != 10 {
+		t.Fatalf("DeleteIf(predicate true) = (%d, %v), want (10, true)", v, ok)
+	}
+	if _, ok := m.Load("k1"); ok {
+		t.Fatal("expected k1 to be removed after DeleteIf")
+	}
+}

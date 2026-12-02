@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -260,5 +261,80 @@ func TestLeaderElection_HungLeaderDialDoesNotBlockCallbackOrStop(t *testing.T) {
 	le.Stop()
 	if elapsed := time.Since(stopStart); elapsed > time.Second {
 		t.Fatalf("Stop blocked on hung leader dial for %s", elapsed)
+	}
+}
+
+type failingSDClient struct {
+	registerErr error
+	registerFn  func() error
+	closed      atomic.Bool
+}
+
+func (f *failingSDClient) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func (f *failingSDClient) Ping() error { return nil }
+func (f *failingSDClient) Register() error {
+	if f.registerFn != nil {
+		return f.registerFn()
+	}
+	return f.registerErr
+}
+func (f *failingSDClient) IsConnected() bool        { return !f.closed.Load() }
+func (f *failingSDClient) Reconnect() error         { return nil }
+func (f *failingSDClient) Rebalance(int, int) error { return nil }
+
+func TestLeaderElection_GuardAndRegisterErrorBranches(t *testing.T) {
+	sd := &fakeSD{}
+	le := NewLeaderElection(&config.Dcp{}, sd, EventBus.New()).(*leaderElection)
+	le.myIdentity = &models.Identity{IP: "127.0.0.1", Name: "me", ClusterJoinTime: 1}
+
+	// Nil leader identity is a no-op.
+	le.OnBecomeFollower(nil)
+	if sd.dontBeLeaderCalls.Load() != 0 {
+		t.Fatal("expected OnBecomeFollower(nil) to be ignored")
+	}
+
+	// connectAndRegisterFollower with pre-canceled context returns true immediately.
+	cxlCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !le.connectAndRegisterFollower(cxlCtx, &models.Identity{IP: "127.0.0.1", Name: "l"}, le.generation.Load()) {
+		t.Fatal("expected canceled connectAndRegisterFollower to return true")
+	}
+
+	// registerAssignedLeader: error from Register() logs, closes client, and removes leader for matching gen.
+	gen := le.generation.Load()
+	failCli := &failingSDClient{registerErr: errors.New("register refused")}
+	if le.registerAssignedLeader(context.Background(), failCli, &models.Identity{Name: "l"}, gen) {
+		t.Fatal("expected registerAssignedLeader to return false on non-canceled Register error")
+	}
+	if !failCli.closed.Load() || sd.removeLeaderCalls.Load() != 1 {
+		t.Fatalf("expected failed register client closed & RemoveLeader called, closed=%v removes=%d",
+			failCli.closed.Load(), sd.removeLeaderCalls.Load())
+	}
+
+	// registerAssignedLeader: canceled during Register() closes client and returns true.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cxlCli := &failingSDClient{
+		registerFn: func() error {
+			cancel2()
+			return errors.New("canceled")
+		},
+	}
+	if !le.registerAssignedLeader(ctx2, cxlCli, &models.Identity{Name: "l"}, gen) {
+		t.Fatal("expected registerAssignedLeader to return true when canceled during Register")
+	}
+	if !cxlCli.closed.Load() {
+		t.Fatal("expected canceled register client to be closed")
+	}
+
+	// Once stopped, OnBecomeLeader and OnBecomeFollower are ignored.
+	le.Stop()
+	le.OnBecomeLeader()
+	le.OnBecomeFollower(&models.Identity{IP: "127.0.0.1", Name: "l"})
+	if sd.beLeaderCalls.Load() != 0 || sd.dontBeLeaderCalls.Load() != 0 {
+		t.Fatal("expected OnBecomeLeader/OnBecomeFollower to be no-ops after Stop")
 	}
 }

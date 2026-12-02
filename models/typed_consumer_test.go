@@ -148,12 +148,34 @@ func TestTypedEvents_XattrsAndAckToken(t *testing.T) {
 	}
 	del.SetRawXattrs(raw)
 	del.SetInOSOSnapshot(false)
-	if !del.HasXattrs() || del.RawXattrsLen() != len(raw) || len(del.XattrsMap()) != 2 {
+	if !del.HasXattrs() || del.RawXattrsLen() != len(raw) || !bytes.Equal(del.RawXattrs(), raw) || len(del.XattrsMap()) != 2 {
 		t.Fatal("deletion xattrs helpers failed")
+	}
+	var delSeen []string
+	del.ForEachXattr(func(k, v []byte) bool {
+		delSeen = append(delSeen, string(k)+"="+string(v))
+		return true
+	})
+	if len(delSeen) != 2 || delSeen[0] != `_sync={"rev":"1-a"}` {
+		t.Fatalf("DeletionEvent.ForEachXattr = %v", delSeen)
 	}
 	delTok := del.AckToken()
 	if vb, off, inOSO, ok := delTok.Consume(); !ok || vb != 4 || off.SeqNo != 12 || inOSO {
 		t.Fatalf("unexpected deletion AckToken: vb=%d off=%+v inOSO=%v ok=%v", vb, off, inOSO, ok)
+	}
+
+	// Malformed raw xattr sections terminate safely and materializeRawXattrs returns nil.
+	malformedSections := [][]byte{
+		{0x01, 0x02},                              // truncated pair length (< 4 bytes)
+		{0x00, 0x00, 0x00, 0x00},                  // zero pair length
+		{0x00, 0x00, 0x00, 0x10, 0x61},            // pair length exceeds remaining bytes
+		{0x00, 0x00, 0x00, 0x03, 0x00, 'v', 0x00}, // empty key (keyEnd == 0)
+		{0x00, 0x00, 0x00, 0x03, 'k', 0x00, 'v'},  // value missing trailing NUL
+	}
+	for i, bad := range malformedSections {
+		if m := materializeRawXattrs(bad); m != nil {
+			t.Fatalf("case %d: expected nil map for malformed xattrs, got %v", i, m)
+		}
 	}
 
 	exp := ExpirationEvent{

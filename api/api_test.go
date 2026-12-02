@@ -836,3 +836,135 @@ func TestAPI_SharedServerListenerUnexpectedExitCleansUp(t *testing.T) {
 	a2.Shutdown()
 	<-listenDone2
 }
+
+type nilOffsetsStream struct {
+	fakeAPIStream
+}
+
+func (*nilOffsetsStream) GetOffsets() (
+	*wrapper.ConcurrentSwissMap[uint16, *models.Offset],
+	*wrapper.ConcurrentSwissMap[uint16, bool],
+	bool,
+) {
+	return nil, nil, false
+}
+
+func TestAPI_EdgeAndSharedServerFallbackBranches(t *testing.T) {
+	// Helper normalization edge cases.
+	if got := canonicalMetricPath("///"); got != "/" {
+		t.Fatalf("canonicalMetricPath(///) = %q, want /", got)
+	}
+	if got := normalizeMetricPath(nil); got != "/metrics" {
+		t.Fatalf("normalizeMetricPath(nil) = %q, want /metrics", got)
+	}
+	if got := resolveMetricLabels(nil); len(got) != 0 {
+		t.Fatalf("resolveMetricLabels(nil) = %v, want empty", got)
+	}
+	if got := labelsFingerprint(nil); got != "" {
+		t.Fatalf("labelsFingerprint(nil) = %q, want empty", got)
+	}
+	if got := baseInstanceID(prometheus.Labels{"bucket": "only-b"}); got != "only-b" {
+		t.Fatalf("baseInstanceID(bucket) = %q", got)
+	}
+	if got := baseInstanceID(prometheus.Labels{"group": "only-g"}); got != "only-g" {
+		t.Fatalf("baseInstanceID(group) = %q", got)
+	}
+	if got := baseInstanceID(prometheus.Labels{}); got != "default" {
+		t.Fatalf("baseInstanceID(empty) = %q", got)
+	}
+
+	// Nil config & nil stream / nil offsets guards on api.
+	nilAPI := &api{}
+	if nilAPI.groupName() != "" || nilAPI.bucketName() != "" {
+		t.Fatal("expected empty group/bucket for nil config")
+	}
+	if open, _, _ := nilAPI.activeStreamStatus(); open {
+		t.Fatal("expected closed status for nil stream")
+	}
+	nilOffAPI := &api{stream: &nilOffsetsStream{fakeAPIStream: fakeAPIStream{open: true}}}
+	if open, _, _ := nilOffAPI.activeStreamStatus(); open {
+		t.Fatal("expected closed status for nil offsets map")
+	}
+
+	// Pre-existing dcp_instance label triggers suffixed disambiguator, plus multi-instance 404/closed/nil-SD/bad-JSON paths.
+	port := allocateFreePort(t)
+	cfgA := &config.Dcp{
+		BucketName: "bA",
+		Debug:      true,
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics", Labels: map[string]string{"dcp_instance": "custom"}},
+		Dcp: config.ExternalDcp{Group: config.DCPGroup{
+			Name:       "gA",
+			Membership: config.DCPGroupMembership{Type: membership.DynamicMembershipType},
+		}},
+	}
+	cfgB := &config.Dcp{
+		BucketName: "bA",
+		Debug:      true,
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics", Labels: map[string]string{"dcp_instance": "custom"}},
+		Dcp: config.ExternalDcp{Group: config.DCPGroup{
+			Name:       "gA",
+			Membership: config.DCPGroupMembership{Type: membership.DynamicMembershipType},
+		}},
+	}
+	a1 := NewAPI(cfgA, &fakeAPIClient{}, &fakeAPIStream{open: false}, nil, nil, EventBus.New()).(*api)
+	a2 := NewAPI(cfgB, &fakeAPIClient{}, &fakeAPIStream{open: false}, nil, nil, EventBus.New()).(*api)
+
+	if !strings.HasPrefix(a2.metricLabels[disambiguatorLabelName], "custom-") {
+		t.Fatalf("expected suffixed disambiguator, got %q", a2.metricLabels[disambiguatorLabelName])
+	}
+
+	// Filtered 404s across shared handlers.
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/status?group=nope"},
+		{http.MethodGet, "/rebalance?group=nope"},
+		{http.MethodGet, "/states/offset?group=nope"},
+		{http.MethodGet, "/states/followers?group=nope"},
+		{http.MethodPut, "/membership/info?group=nope"},
+	} {
+		code, _ := doRequest(t, a1, ep.method, ep.path, nil)
+		if code != http.StatusNotFound {
+			t.Fatalf("%s %s = %d, want 404", ep.method, ep.path, code)
+		}
+	}
+
+	// Multi-instance rebalance skipped when all streams closed; offset closed string; followers nil SD string.
+	code, body := doRequest(t, a1, http.MethodGet, "/rebalance", nil)
+	if code != http.StatusOK || !strings.Contains(body, "skipped") {
+		t.Fatalf("multi closed /rebalance = %d %q", code, body)
+	}
+	code, body = doRequest(t, a1, http.MethodGet, "/states/offset", nil)
+	if code != http.StatusOK || !strings.Contains(body, "stream is not open") {
+		t.Fatalf("multi closed /states/offset = %d %q", code, body)
+	}
+	code, body = doRequest(t, a1, http.MethodGet, "/states/followers", nil)
+	if code != http.StatusOK || !strings.Contains(body, "service discovery is not enabled") {
+		t.Fatalf("multi nil-SD /states/followers = %d %q", code, body)
+	}
+	code, _ = doRequest(t, a1, http.MethodPut, "/membership/info", []byte(`{bad-json`))
+	if code != http.StatusBadRequest {
+		t.Fatalf("multi bad JSON /membership/info = %d, want 400", code)
+	}
+	code, _ = doRequest(t, a1, http.MethodPut, "/membership/info", []byte(`{"memberNumber":5,"totalMembers":2}`))
+	if code != http.StatusBadRequest {
+		t.Fatalf("multi invalid range /membership/info = %d, want 400", code)
+	}
+
+	// Listen error when port is already bound.
+	blocker, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1.Listen() // returns immediately because port is occupied
+	_ = blocker.Close()
+
+	// Detach already-detached instance and ensureListening on detached/stopped server.
+	srv := a1.server
+	a1.Shutdown()
+	srv.detach(a1) // second detach hits idx == -1
+	if srv.ensureListening(a1) {
+		t.Fatal("expected ensureListening false for detached instance")
+	}
+	a2.Shutdown()
+}

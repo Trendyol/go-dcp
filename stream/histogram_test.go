@@ -130,4 +130,15 @@ func TestLatencyHistogram_NoUint64OverflowOnBackfill(t *testing.T) {
 	if diff > 1.0 {
 		t.Fatalf("Sum = %f, want ~%f (overflowed?)", snap.Sum, wantSeconds)
 	}
+
+	// EmptyHistogramSnapshot and nil latencyHistogram safety.
+	empty := EmptyHistogramSnapshot(ProcessLatencyBucketsSeconds)
+	if empty.Count != 0 || empty.Sum != 0 || len(empty.Buckets) != len(ProcessLatencyBucketsSeconds) {
+		t.Fatalf("unexpected EmptyHistogramSnapshot: %+v", empty)
+	}
+	var nilHist *latencyHistogram
+	nilHist.observe(time.Millisecond)
+	if nilHist.snapshot() != nil {
+		t.Fatal("expected nil snapshot from nil latencyHistogram")
+	}
 }

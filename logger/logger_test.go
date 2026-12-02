@@ -323,6 +323,36 @@ func TestInitDefaultLoggerIfUnset_PreservesExplicitLevel(t *testing.T) {
 	if !IsCustom() {
 		t.Fatal("expected custom logger to survive concurrent default-init calls")
 	}
+
+	// Invalid levels return early without panicking or mutating state.
+	InitDefaultLoggerIfNotCustom("not-a-level")
+	InitDefaultLoggerIfUnset("not-a-level")
+
+	// Non-custom InitDefaultLoggerIfNotCustom updates level and sets explicit=true.
+	Log.mu.Lock()
+	Log.custom = false
+	Log.explicit = false
+	Log.mu.Unlock()
+	InitDefaultLoggerIfUnset(WARN)
+	if !Log.getBackend().Enabled(context.Background(), slog.LevelWarn) || Log.getBackend().Enabled(context.Background(), slog.LevelInfo) {
+		t.Fatal("expected InitDefaultLoggerIfUnset(WARN) to apply when unset")
+	}
+	InitDefaultLoggerIfNotCustom(DEBUG)
+	if !Log.getBackend().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("expected InitDefaultLoggerIfNotCustom(DEBUG) to apply when not custom")
+	}
+
+	// goCbCoreLogger.Log skips when slog backend rejects a level that passed maxLevel.
+	var errOnlyBuf syncBuffer
+	Set(slog.New(slog.NewJSONHandler(&errOnlyBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	cb := &goCbCoreLogger{}
+	cb.setMaxLevel(gocbcore.LogDebug)
+	if err := cb.Log(gocbcore.LogInfo, 0, "dropped by slog backend"); err != nil {
+		t.Fatal(err)
+	}
+	if errOnlyBuf.buf.Len() != 0 {
+		t.Fatalf("expected backend-filtered gocbcore log to produce no output, got %q", errOnlyBuf.buf.String())
+	}
 }
 
 type syncBuffer struct {

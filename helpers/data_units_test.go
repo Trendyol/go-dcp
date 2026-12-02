@@ -1,6 +1,9 @@
 package helpers
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestDcp_ResolveConnectionBufferSize(t *testing.T) {
 	tests := []struct {
@@ -113,6 +116,12 @@ func TestParseUnionIntOrStringValue(t *testing.T) {
 	}
 	if got, err := ParseUnionIntOrStringValue(" 2048 "); err != nil || got != 2048 {
 		t.Fatalf("ParseUnionIntOrStringValue(\" 2048 \") = %d, %v", got, err)
+	}
+
+	for _, overflow := range []any{uint(math.MaxUint), uint64(math.MaxUint64), "1e30 GB"} {
+		if _, err := ParseUnionIntOrStringValue(overflow); err == nil {
+			t.Errorf("expected overflow error for %v", overflow)
+		}
 	}
 }
 

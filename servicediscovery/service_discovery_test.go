@@ -2,6 +2,7 @@ package servicediscovery
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"slices"
@@ -17,6 +18,8 @@ import (
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/asaskevich/EventBus"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/mem"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type mockRPCClient struct {
@@ -1214,4 +1217,294 @@ func TestServiceDiscovery_FollowerReconnectNonABAEpochAndBarrierOrder(t *testing
 		t.Fatal("WaitAllReleased(1000) did not wake on epoch 2000 transition")
 	}
 	leaderSD.RemoveAll()
+}
+
+type minimalSetInfoSD struct {
+	ServiceDiscovery
+	memberNum int
+	totalMem  int
+}
+
+func (m *minimalSetInfoSD) SetInfo(memberNumber, totalMembers int) {
+	m.memberNum = memberNumber
+	m.totalMem = totalMembers
+}
+
+func TestServiceDiscovery_CodecSessionRPCAndTLSConfigBranches(t *testing.T) {
+	// 1. grpc_codec.go edge & error branches.
+	if messageKind(999).isResponse() {
+		t.Fatal("unknown messageKind must not be a response")
+	}
+	if err := sessionStreamHandler("not-a-server", nil); err == nil {
+		t.Fatal("expected error from sessionStreamHandler for invalid server type")
+	}
+	if marshalSessionMessage(nil) != nil {
+		t.Fatal("expected nil bytes from marshalSessionMessage(nil)")
+	}
+	var codec sessionCodec
+	if _, err := codec.Marshal("wrong-type"); err == nil {
+		t.Fatal("expected Marshal error for wrong type")
+	}
+	if err := codec.Unmarshal(mem.BufferSlice{}, "wrong-type"); err == nil {
+		t.Fatal("expected Unmarshal error for wrong type")
+	}
+	// unmarshalIdentityProto error branches: bad tag, wrong wire type for fields 1/2/3, unknown field skip.
+	badIDCases := [][]byte{
+		{0xff}, // truncated tag
+		protowire.AppendTag(nil, 1, protowire.VarintType),                   // field 1 wrong wire type
+		protowire.AppendTag(nil, 2, protowire.VarintType),                   // field 2 wrong wire type
+		protowire.AppendTag(nil, 3, protowire.BytesType),                    // field 3 wrong wire type
+		append(protowire.AppendTag(nil, 1, protowire.BytesType), 0x10, 'a'), // field 1 truncated string
+		append(protowire.AppendTag(nil, 2, protowire.BytesType), 0x10, 'a'), // field 2 truncated string
+		append(protowire.AppendTag(nil, 3, protowire.VarintType), 0xff),     // field 3 truncated varint
+		append(protowire.AppendTag(nil, 99, protowire.BytesType), 0x10),     // unknown field truncated
+	}
+	for i, raw := range badIDCases {
+		if _, err := unmarshalIdentityProto(raw); err == nil {
+			t.Fatalf("case %d: expected unmarshalIdentityProto error", i)
+		}
+	}
+	// Unknown valid identity field is skipped cleanly.
+	withUnknown := protowire.AppendTag(nil, 99, protowire.VarintType)
+	withUnknown = protowire.AppendVarint(withUnknown, 42)
+	if id, err := unmarshalIdentityProto(withUnknown); err != nil || id == nil {
+		t.Fatalf("expected unknown identity field skipped cleanly, got (%+v, %v)", id, err)
+	}
+	// Unknown valid session field is skipped cleanly; invalid session bytes return error.
+	var dstMsg sessionMessage
+	if err := unmarshalSessionMessage(withUnknown, &dstMsg); err != nil {
+		t.Fatalf("expected unknown session field skipped cleanly, got %v", err)
+	}
+	if err := unmarshalSessionMessage([]byte{0xff}, &dstMsg); err == nil {
+		t.Fatal("expected unmarshalSessionMessage error for truncated tag")
+	}
+	badFrom := append(protowire.AppendTag(nil, 3, protowire.BytesType), 0x01, 0xff)
+	if err := unmarshalSessionMessage(badFrom, &dstMsg); err == nil {
+		t.Fatal("expected unmarshalSessionMessage error for invalid embedded identity")
+	}
+
+	// 2. stream_session.go: getCloseErr default/custom, closed request/send, canceled ctx, streamClient unsupported ops.
+	sess := newBidiSession(nil, nil, nil, nil)
+	if !errors.Is(sess.getCloseErr(), errSessionClosed) {
+		t.Fatalf("expected default errSessionClosed, got %v", sess.getCloseErr())
+	}
+	customErr := errors.New("custom close")
+	sess.close(customErr)
+	if !errors.Is(sess.getCloseErr(), customErr) {
+		t.Fatalf("expected custom close err, got %v", sess.getCloseErr())
+	}
+	if err := sess.send(&sessionMessage{}); !errors.Is(err, customErr) {
+		t.Fatalf("expected send on closed session to return customErr, got %v", err)
+	}
+	if _, err := sess.request(context.Background(), &sessionMessage{}, "Ping"); !errors.Is(err, customErr) {
+		t.Fatalf("expected request on closed session to return customErr, got %v", err)
+	}
+	sess.closeWithNotify(nil) // already closed -> safe no-op
+
+	sc := newStreamClient(sess, &models.Identity{Name: "l"}, &models.Identity{Name: "f"})
+	if err := sc.Register(); err == nil {
+		t.Fatal("expected streamClient.Register unsupported error")
+	}
+	if err := sc.Reconnect(); err == nil {
+		t.Fatal("expected streamClient.Reconnect unsupported error")
+	}
+	if err := sc.NotifyBarrierReady(1); !errors.Is(err, errSessionClosed) {
+		t.Fatalf("expected errSessionClosed from NotifyBarrierReady on closed streamClient, got %v", err)
+	}
+	if err := sc.Ping(); !errors.Is(err, errSessionClosed) {
+		t.Fatalf("expected errSessionClosed from Ping on closed streamClient, got %v", err)
+	}
+
+	// 3. Handler.Ping, Handler.Rebalance, applyIncomingRebalance fallback, onBarrierReady, and WithClientDialContext.
+	h := &Handler{myIdentity: &models.Identity{Name: "leader", IP: "127.0.0.1"}, serviceDiscovery: &minimalSetInfoSD{}}
+	var pong Pong
+	if err := h.Ping(Ping{}, &pong); err != nil || pong.From.Name != "leader" {
+		t.Fatalf("Handler.Ping = (%+v, %v)", pong, err)
+	}
+	var rebalReply bool
+	if err := h.Rebalance(Rebalance{MemberNumber: 1, TotalMembers: 2}, &rebalReply); err != nil || !rebalReply {
+		t.Fatalf("Handler.Rebalance = (%v, %v)", rebalReply, err)
+	}
+	minSD := &minimalSetInfoSD{}
+	applyIncomingRebalanceFromClient(minSD, nil, nil, &sessionMessage{MemberNumber: 2, TotalMembers: 3})
+	if minSD.memberNum != 2 || minSD.totalMem != 3 {
+		t.Fatalf("minimalSetInfoSD fallback failed: %+v", minSD)
+	}
+	applyIncomingRebalance(nil, nil, nil)
+	applyIncomingRebalanceFromClient(nil, nil, nil, nil)
+
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	sd.onBarrierReady(0)
+	sd.onBarrierReady(55)
+	if !sd.WaitAllReleased(context.Background(), 55) {
+		t.Fatal("expected onBarrierReady(55) to satisfy WaitAllReleased(55)")
+	}
+	sd.BeLeader()
+	sd.onBarrierReady(56) // leader ignores onBarrierReady
+
+	// WithClientDialContext with pre-canceled context fails immediately without dialing.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NewClient(
+		getFreePort(t),
+		&models.Identity{IP: "127.0.0.1", Name: "f"},
+		&models.Identity{IP: "127.0.0.1", Name: "l"},
+		WithClientDialContext(canceledCtx),
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from WithClientDialContext, got %v", err)
+	}
+
+	// 4. WithServerTLSConfig, WithClientTLSConfig, and client.RebalanceTopology over real TLS gRPC server.
+	pki := generateTestPKI(t)
+	srvCert, err := tls.LoadX509KeyPair(pki.serverCertPath, pki.serverKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsPort := getFreePort(t)
+	leaderSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	leaderID := &models.Identity{IP: "127.0.0.1", Name: "tls-leader", ClusterJoinTime: 1}
+	followerID := &models.Identity{IP: "127.0.0.1", Name: "tls-follower", ClusterJoinTime: 2}
+
+	srv := NewServer(tlsPort, leaderID, leaderSD, WithServerTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{srvCert},
+	}))
+	srv.Listen()
+	defer srv.Shutdown()
+
+	cli, err := NewClient(
+		tlsPort, followerID, leaderID,
+		WithClientTLSConfig(&tls.Config{InsecureSkipVerify: true}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient with WithClientTLSConfig failed: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	if err := cli.(*client).RebalanceTopology(1, 2, []string{"tls-follower", "tls-leader"}, 77, config.VBucketAssignmentConsistent); err != nil {
+		t.Fatalf("client.RebalanceTopology failed: %v", err)
+	}
+}
+
+type plainBarrierSD struct {
+	ServiceDiscovery
+	lastEpoch atomic.Uint64
+}
+
+func (p *plainBarrierSD) onBarrierReady(epoch uint64) {
+	p.lastEpoch.Store(epoch)
+}
+
+func TestRPCServerAndClient_EdgeHandlerAndGuardBranches(t *testing.T) {
+	myID := &models.Identity{IP: "127.0.0.1", Name: "node-a", ClusterJoinTime: 1}
+	otherID := &models.Identity{IP: "127.0.0.1", Name: "node-b", ClusterJoinTime: 2}
+
+	// 1. server.trackSession when stopping and when at maxRPCConnections.
+	s := &server{handler: &Handler{myIdentity: myID}}
+	s.stopping.Store(true)
+	if s.trackSession(&bidiSession{}) {
+		t.Fatal("expected trackSession false while stopping")
+	}
+	s.stopping.Store(false)
+	s.sessions = make(map[*bidiSession]struct{}, maxRPCConnections)
+	for range maxRPCConnections {
+		s.sessions[&bidiSession{}] = struct{}{}
+	}
+	if s.trackSession(&bidiSession{}) {
+		t.Fatal("expected trackSession false at maxRPCConnections")
+	}
+
+	// 2. server.handleStreamRequest switch branches: ping, invalid rebalance, non-leader register, closed session, unknown kinds.
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	s.handler.serviceDiscovery = sd
+	var stateMu sync.Mutex
+	var regSvc *Service
+	sess := newBidiSession(nil, nil, nil, nil)
+
+	if resp := s.handleStreamRequest(sess, &sessionMessage{Kind: messageKindPingRequest}, &stateMu, &regSvc); resp == nil || !resp.OK {
+		t.Fatalf("expected OK ping response, got %+v", resp)
+	}
+	if resp := s.handleStreamRequest(
+		sess, &sessionMessage{Kind: messageKindRebalanceRequest, MemberNumber: 0, TotalMembers: 0}, &stateMu, &regSvc,
+	); resp == nil || resp.OK {
+		t.Fatalf("expected invalid rebalance error response, got %+v", resp)
+	}
+	if resp := s.handleStreamRequest(
+		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+	); resp == nil || resp.OK || resp.Error != errNotLeaderMsg {
+		t.Fatalf("expected not leader error when not leader, got %+v", resp)
+	}
+	if resp := s.handleStreamRequest(sess, &sessionMessage{Kind: messageKindPingResponse}, &stateMu, &regSvc); resp != nil {
+		t.Fatalf("expected nil response for non-request kind, got %+v", resp)
+	}
+	if resp := s.handleStreamRequest(sess, &sessionMessage{Kind: 99}, &stateMu, &regSvc); resp != nil {
+		t.Fatalf("expected nil response for unknown kind, got %+v", resp)
+	}
+
+	// Register when leader, then re-register same identity while leader, then closed session rejection.
+	sd.BeLeader()
+	if resp := s.handleStreamRequest(
+		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+	); resp == nil || !resp.OK {
+		t.Fatalf("expected OK register while leader, got %+v", resp)
+	}
+	// Duplicate identical register while still leader keeps existing registration.
+	if resp := s.handleStreamRequest(
+		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+	); resp == nil || !resp.OK {
+		t.Fatalf("expected OK idempotent register while leader, got %+v", resp)
+	}
+	sess.close(errors.New("closed"))
+	if resp := s.handleStreamRequest(
+		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+	); resp == nil || resp.OK {
+		t.Fatalf("expected closed session register failure, got %+v", resp)
+	}
+
+	// Non-concrete ServiceDiscovery branch in handleRegisterRequest.
+	pSD := &plainBarrierSD{ServiceDiscovery: NewServiceDiscovery(&config.Dcp{}, EventBus.New())}
+	s2 := &server{handler: &Handler{myIdentity: myID, serviceDiscovery: pSD}}
+	var regSvc2 *Service
+	sess2 := newBidiSession(nil, nil, nil, nil)
+	if resp := s2.handleRegisterRequest(sess2, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc2); resp == nil || !resp.OK {
+		t.Fatalf("expected OK register with non-concrete SD, got %+v", resp)
+	}
+
+	// 3. client.handleIncomingRequest & connectWithContext/TLS error branches.
+	c := &client{myIdentity: myID, serviceDiscovery: pSD}
+	if resp := c.handleIncomingRequest(nil, &sessionMessage{Kind: messageKindPingRequest}); resp == nil || !resp.OK {
+		t.Fatalf("expected OK ping from client handler, got %+v", resp)
+	}
+	if resp := c.handleIncomingRequest(
+		nil, &sessionMessage{Kind: messageKindRebalanceRequest, MemberNumber: 5, TotalMembers: 2},
+	); resp == nil || resp.OK {
+		t.Fatalf("expected invalid rebalance error from client handler, got %+v", resp)
+	}
+	if resp := c.handleIncomingRequest(nil, &sessionMessage{Kind: messageKindBarrierReady, Epoch: 42}); resp != nil {
+		t.Fatalf("expected nil response for barrier ready, got %+v", resp)
+	}
+	if pSD.lastEpoch.Load() != 42 {
+		t.Fatalf("expected plainBarrierSD.onBarrierReady(42), got %d", pSD.lastEpoch.Load())
+	}
+	if resp := c.handleIncomingRequest(nil, &sessionMessage{Kind: messageKindClose}); resp != nil {
+		t.Fatalf("expected nil for close kind, got %+v", resp)
+	}
+	if resp := c.handleIncomingRequest(nil, &sessionMessage{Kind: 99}); resp != nil {
+		t.Fatalf("expected nil for unknown kind, got %+v", resp)
+	}
+
+	// Empty target IP, bad TLS config, and closed client errors.
+	if err := (&client{}).connectWithContext(context.Background()); err == nil {
+		t.Fatal("expected error for empty target identity IP")
+	}
+	badTLSC := &client{
+		targetIdentity: otherID,
+		tlsOpts:        config.RPCTLS{Enabled: true, CertPath: "/nonexistent/cert.pem", KeyPath: "/nonexistent/key.pem"},
+	}
+	if err := badTLSC.connectWithContext(context.Background()); err == nil {
+		t.Fatal("expected error for invalid client TLS files")
+	}
+	closedC := &client{targetIdentity: otherID, closed: true}
+	if err := closedC.connectWithContext(context.Background()); err == nil {
+		t.Fatal("expected error for closed rpc client")
+	}
 }

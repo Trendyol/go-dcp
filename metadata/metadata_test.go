@@ -176,6 +176,9 @@ func TestNoopMetadata(t *testing.T) {
 	if err := m.Clear([]uint16{1}); err != nil {
 		t.Fatalf("Clear failed: %v", err)
 	}
+	if !m.(*noopMetadata).SupportsDirtyOnlySave() {
+		t.Fatal("expected noopMetadata.SupportsDirtyOnlySave() == true")
+	}
 
 	defer func() {
 		if r := recover(); r == nil {
@@ -305,4 +308,33 @@ func TestFileMetadata_ConcurrentSaveLoadClear(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestFileMetadata_SyncDirAndSaveClearErrorBranches(t *testing.T) {
+	dir := t.TempDir()
+	if err := syncDir(filepath.Join(dir, "does-not-exist")); err == nil {
+		t.Fatal("expected syncDir error for non-existent directory")
+	}
+
+	// Non-empty directory at checkpoint target triggers os.Rename error (+ temp cleanup) on Save
+	// and os.Remove non-ErrNotExist error on Clear.
+	targetDir := filepath.Join(dir, "target-dir")
+	if err := os.Mkdir(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewFSMetadata(&config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: targetDir},
+		},
+	}, 2)
+	if err := m.Save(map[uint16]*models.CheckpointDocument{}, nil, "u"); err == nil {
+		t.Fatal("expected Save error when renaming over non-empty directory")
+	}
+	if err := m.Clear([]uint16{0}); err == nil {
+		t.Fatal("expected Clear error when removing non-empty directory")
+	}
 }

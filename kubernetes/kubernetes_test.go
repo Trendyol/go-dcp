@@ -685,3 +685,63 @@ func TestLeaderElector_ConcurrentOnNewLeaderCannotAbortOnStartedLeading(t *testi
 		le.Close()
 	}
 }
+
+func TestKubernetes_EdgeBranches(t *testing.T) {
+	// POD_NAME env overrides os.Hostname().
+	t.Setenv("POD_NAME", "env-pod-9")
+	if got, err := getPodName(); err != nil || got != "env-pod-9" {
+		t.Fatalf("getPodName() = (%q, %v), want (env-pod-9, nil)", got, err)
+	}
+
+	// NewClient panics outside an in-cluster Kubernetes environment.
+	func() {
+		t.Setenv("KUBERNETES_SERVICE_HOST", "")
+		t.Setenv("KUBERNETES_SERVICE_PORT", "")
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected NewClient to panic when not in cluster")
+			}
+		}()
+		NewClient()
+	}()
+
+	// leaderElector edge branches: empty/invalid OnNewLeader, nil/invalid membership model,
+	// nil memberLabelCh fallback, and Run() after Close().
+	myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	fc := &fakeK8sClient{cs: fake.NewSimpleClientset(), id: myID, labels: map[string]string{}}
+	handler := &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+			},
+		},
+	}
+	le := NewLeaderElector(fc, cfg, myID, handler, EventBus.New()).(*leaderElector)
+	callbacks := le.buildCallbacks(context.Background())
+	callbacks.OnNewLeader("")
+	callbacks.OnNewLeader("{not-valid-identity")
+	if handler.followerCount.Load() != 0 {
+		t.Fatalf("expected 0 follower transitions for empty/invalid leader identity, got %d", handler.followerCount.Load())
+	}
+
+	le.membershipChangedListener(nil)
+	le.membershipChangedListener(&membership.Model{MemberNumber: 0, TotalMembers: 2})
+
+	directLE := &leaderElector{client: fc}
+	directLE.membershipChangedListener(&membership.Model{MemberNumber: 2, TotalMembers: 5})
+	fc.mu.Lock()
+	lbl := fc.labels["member"]
+	fc.mu.Unlock()
+	if lbl != "2_5" {
+		t.Fatalf("direct member label = %q, want 2_5", lbl)
+	}
+
+	le.Close()
+	le.Run(context.Background()) // must return immediately when already closed
+}

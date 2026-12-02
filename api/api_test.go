@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -967,4 +968,94 @@ func TestAPI_EdgeAndSharedServerFallbackBranches(t *testing.T) {
 		t.Fatal("expected ensureListening false for detached instance")
 	}
 	a2.Shutdown()
+}
+
+type blockingCtxPingClient struct {
+	fakeAPIClient
+	startedCh chan struct{}
+	calls     atomic.Int32
+}
+
+func (b *blockingCtxPingClient) PingWithContext(ctx context.Context) (*models.PingResult, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.startedCh)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type slowCollector struct {
+	delay time.Duration
+	desc  *prometheus.Desc
+}
+
+func (s *slowCollector) Describe(ch chan<- *prometheus.Desc) { ch <- s.desc }
+func (s *slowCollector) Collect(ch chan<- prometheus.Metric) {
+	time.Sleep(s.delay)
+	ch <- prometheus.MustNewConstMetric(s.desc, prometheus.GaugeValue, 1)
+}
+
+func TestAPI_DetachDrainsInFlightCancelsPingAndConcurrentGather(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	pingClient := &blockingCtxPingClient{startedCh: make(chan struct{})}
+
+	mkCfg := func(group string) *config.Dcp {
+		c := &config.Dcp{
+			BucketName:  "b",
+			API:         config.API{Port: port},
+			HealthCheck: config.HealthCheck{Timeout: time.Minute},
+		}
+		c.Dcp.Group.Name = group
+		return c
+	}
+
+	c1 := &slowCollector{delay: 120 * time.Millisecond, desc: prometheus.NewDesc("test_slow_1", "h", nil, nil)}
+	c2 := &slowCollector{delay: 120 * time.Millisecond, desc: prometheus.NewDesc("test_slow_2", "h", nil, nil)}
+	c3 := &slowCollector{delay: 120 * time.Millisecond, desc: prometheus.NewDesc("test_slow_3", "h", nil, nil)}
+
+	a1 := NewAPI(mkCfg("g1"), pingClient, &fakeAPIStream{open: true}, nil, []prometheus.Collector{c1}, EventBus.New()).(*api)
+	a2 := NewAPI(mkCfg("g2"), &fakeAPIClient{}, &fakeAPIStream{open: true}, nil, []prometheus.Collector{c2}, EventBus.New()).(*api)
+	a3 := NewAPI(mkCfg("g3"), &fakeAPIClient{}, &fakeAPIStream{open: true}, nil, []prometheus.Collector{c3}, EventBus.New()).(*api)
+	defer a2.Shutdown()
+	defer a3.Shutdown()
+
+	// Concurrent Gather across 3 slow instances (120ms each) completes well under sequential 360ms.
+	start := time.Now()
+	if _, err := (&compositeRegistry{server: a1.server}).Gather(); err != nil {
+		t.Fatalf("concurrent Gather failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 300*time.Millisecond {
+		t.Fatalf("expected concurrent gather (<300ms), took %s", elapsed)
+	}
+
+	// Multiple concurrent /status probes on a1 deduplicate via singleflight, and a1.Shutdown() cancels the ping and drains in-flight.
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = doRequest(t, a1, http.MethodGet, "/status?group=g1", nil)
+		}()
+	}
+	select {
+	case <-pingClient.startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for status ping to start")
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	shutStart := time.Now()
+	a1.Shutdown()
+	if elapsed := time.Since(shutStart); elapsed > time.Second {
+		t.Fatalf("expected Shutdown to cancel in-flight status ping promptly, took %s", elapsed)
+	}
+	wg.Wait()
+	if calls := pingClient.calls.Load(); calls != 1 {
+		t.Fatalf("expected singleflight to deduplicate 3 concurrent pings into 1, got %d", calls)
+	}
 }

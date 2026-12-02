@@ -94,6 +94,7 @@ type dcp struct {
 	readyOnce          sync.Once
 	closeOnce          sync.Once
 	cleanupOnce        sync.Once
+	closedOnce         sync.Once
 	started            bool
 	opened             bool
 	closing            bool
@@ -122,12 +123,21 @@ func (s *dcp) SetSystemEventHandler(handler models.SystemEventHandler) {
 	s.systemEventHandler = handler
 }
 
-func (s *dcp) membershipChangedListener(_ *membership.Model) {
+type forceFullRebalanceMarker interface {
+	MarkForceFullRebalance()
+}
+
+func (s *dcp) membershipChangedListener(model *membership.Model) {
 	s.mu.RLock()
 	st := s.stream
 	closing := s.closing
 	s.mu.RUnlock()
 	if st != nil && !closing {
+		if model != nil && model.ForceFullRebalance {
+			if marker, ok := st.(forceFullRebalanceMarker); ok {
+				marker.MarkForceFullRebalance()
+			}
+		}
 		st.Rebalance()
 	}
 }
@@ -279,21 +289,39 @@ func (s *dcp) startOpenCancelGuard(st stream.Stream, vbd stream.VBucketDiscovery
 	}
 }
 
-func (s *dcp) Start() {
+func (s *dcp) closeClosedCh(ch chan struct{}) {
+	s.closedOnce.Do(func() {
+		if ch != nil {
+			close(ch)
+		}
+	})
+}
+
+func (s *dcp) beginStart() (chan struct{}, bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return nil, false
+	}
 	if s.closedCh == nil {
 		s.closedCh = make(chan struct{})
 	}
 	closedCh := s.closedCh
+	s.started = true
 	if s.closing {
-		s.mu.Unlock()
-		close(closedCh)
+		s.closeClosedCh(closedCh)
+		return nil, false
+	}
+	return closedCh, true
+}
+
+func (s *dcp) Start() {
+	closedCh, ok := s.beginStart()
+	if !ok {
 		return
 	}
-	s.started = true
-	s.mu.Unlock()
 
-	defer close(closedCh)
+	defer s.closeClosedCh(closedCh)
 	defer s.close()
 
 	signal.Notify(s.cancelCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGABRT)
@@ -700,7 +728,7 @@ func newDcpWithPath(path string, consumer models.Consumer) (Dcp, error) {
 
 func isYAMLNullLiteral(val string) bool {
 	switch val {
-	case "", "~", "null", "Null", "NULL":
+	case "~", "null", "Null", "NULL":
 		return true
 	default:
 		return false

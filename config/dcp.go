@@ -284,7 +284,75 @@ func (c *Dcp) Validate() error {
 	if err := c.validatePrefetch(); err != nil {
 		return err
 	}
+	if err := c.validateMetadataMembershipAndLeader(); err != nil {
+		return err
+	}
 	return c.validateLoggingScopesAndLabels()
+}
+
+func canonicalReservedMetricPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		trimmed = "/" + trimmed
+	}
+	if len(trimmed) > 1 {
+		trimmed = strings.TrimRight(trimmed, "/")
+	}
+	return trimmed
+}
+
+func isReservedAPIPath(path string) bool {
+	switch path {
+	case "/status", "/rebalance", "/states/offset", "/states/followers", "/membership/info", "/debug/pprof":
+		return true
+	default:
+		return strings.HasPrefix(path, "/debug/pprof/")
+	}
+}
+
+func (c *Dcp) validateMetadataMembershipAndLeader() error {
+	switch strings.TrimSpace(c.Metadata.Type) {
+	case "", MetadataTypeCouchbase, MetadataTypeFile, MetadataTypeNoop:
+	default:
+		return fmt.Errorf(
+			"invalid metadata.type %q: must be %q, %q, or %q",
+			c.Metadata.Type, MetadataTypeCouchbase, MetadataTypeFile, MetadataTypeNoop,
+		)
+	}
+	if c.Metadata.Type == MetadataTypeFile {
+		if _, err := c.parseFileMetadata(); err != nil {
+			return err
+		}
+	}
+	switch strings.TrimSpace(c.Dcp.Group.Membership.Type) {
+	case "", MembershipTypeCouchbase, "static", "dynamic", "kubernetesStatefulSet", "kubernetesHa":
+	default:
+		return fmt.Errorf("invalid dcp.group.membership.type %q", c.Dcp.Group.Membership.Type)
+	}
+	if c.IsCouchbaseMetadata() || c.IsCouchbaseMembership() {
+		if _, err := c.parseCouchbaseMetadata(); err != nil {
+			return err
+		}
+	}
+	if c.IsCouchbaseMembership() {
+		if _, err := c.parseCouchbaseMembership(); err != nil {
+			return err
+		}
+	}
+	if c.LeaderElection.Enabled {
+		switch strings.TrimSpace(c.LeaderElection.Type) {
+		case "", "kubernetes":
+			if _, err := c.parseKubernetesLeaderElector(); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("invalid leaderElection.type %q: must be \"kubernetes\"", c.LeaderElection.Type)
+		}
+	}
+	return nil
 }
 
 func (c *Dcp) validateLoggingScopesAndLabels() error {
@@ -292,6 +360,9 @@ func (c *Dcp) validateLoggingScopesAndLabels() error {
 		if _, err := logger.ParseLevel(c.Logging.Level); err != nil {
 			return fmt.Errorf("invalid logging.level %q: %w", c.Logging.Level, err)
 		}
+	}
+	if isReservedAPIPath(canonicalReservedMetricPath(c.Metric.Path)) {
+		return fmt.Errorf("metric.path %q conflicts with a reserved API route", c.Metric.Path)
 	}
 	if c.IsAllScopes() && len(c.CollectionNames) > 0 {
 		for _, name := range c.CollectionNames {
@@ -340,6 +411,27 @@ func (c *Dcp) validateMembershipAssignment() error {
 	}
 }
 
+func (c *Dcp) validateInitialOffsets() error {
+	if len(c.Checkpoint.InitialOffsets) == 0 {
+		return errors.New("checkpoint.initialOffsets is required when checkpoint.autoReset is \"offsets\"")
+	}
+	for vbID, off := range c.Checkpoint.InitialOffsets {
+		if off.EndSeqNo == 0 && off.StartSeqNo > 0 {
+			return fmt.Errorf("checkpoint.initialOffsets[%d] has startSeqNo %d with endSeqNo 0", vbID, off.StartSeqNo)
+		}
+		if off.EndSeqNo > 0 && off.StartSeqNo > off.EndSeqNo {
+			return fmt.Errorf("checkpoint.initialOffsets[%d] has startSeqNo %d > endSeqNo %d", vbID, off.StartSeqNo, off.EndSeqNo)
+		}
+		if off.EndSeqNo > 0 && (off.SeqNo < off.StartSeqNo || off.SeqNo > off.EndSeqNo) {
+			return fmt.Errorf(
+				"checkpoint.initialOffsets[%d] has seqNo %d outside snapshot [%d, %d]",
+				vbID, off.SeqNo, off.StartSeqNo, off.EndSeqNo,
+			)
+		}
+	}
+	return nil
+}
+
 func (c *Dcp) validateSeekAndTimeWindow() error {
 	autoReset := strings.TrimSpace(c.Checkpoint.AutoReset)
 	switch autoReset {
@@ -349,13 +441,8 @@ func (c *Dcp) validateSeekAndTimeWindow() error {
 			return errors.New("checkpoint.startTime is required when checkpoint.autoReset is \"timestamp\"")
 		}
 	case CheckpointAutoResetOffsets:
-		if len(c.Checkpoint.InitialOffsets) == 0 {
-			return errors.New("checkpoint.initialOffsets is required when checkpoint.autoReset is \"offsets\"")
-		}
-		for vbID, off := range c.Checkpoint.InitialOffsets {
-			if off.EndSeqNo > 0 && off.StartSeqNo > off.EndSeqNo {
-				return fmt.Errorf("checkpoint.initialOffsets[%d] has startSeqNo %d > endSeqNo %d", vbID, off.StartSeqNo, off.EndSeqNo)
-			}
+		if err := c.validateInitialOffsets(); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf(
@@ -470,23 +557,23 @@ func (c *Dcp) GetDcpAgentPriority() gocbcore.DcpAgentPriority {
 	}
 }
 
-func (c *Dcp) GetFileMetadata() string {
-	var fileName string
-
-	if _, ok := c.Metadata.Config[FileMetadataFileNameConfig]; ok {
-		fileName = c.Metadata.Config[FileMetadataFileNameConfig]
-	} else {
-		err := errors.New("file metadata file name is not set")
-		logger.Log.Error("error while get metadata file name", "error", err)
-		panic(err)
+func (c *Dcp) parseFileMetadata() (string, error) {
+	fileName, ok := c.Metadata.Config[FileMetadataFileNameConfig]
+	if !ok {
+		return "", errors.New("file metadata file name is not set")
 	}
-
 	if fileName == "" {
-		err := errors.New("file metadata file name is empty")
+		return "", errors.New("file metadata file name is empty")
+	}
+	return fileName, nil
+}
+
+func (c *Dcp) GetFileMetadata() string {
+	fileName, err := c.parseFileMetadata()
+	if err != nil {
 		logger.Log.Error("error while get metadata file name", "error", err)
 		panic(err)
 	}
-
 	return fileName
 }
 
@@ -499,19 +586,18 @@ type CouchbaseMembership struct {
 	Timeout                    time.Duration `yaml:"timeout"`
 }
 
-func parsePositiveDuration(raw, errMsg string) time.Duration {
+func parsePositiveDurationErr(raw string) (time.Duration, error) {
 	d, err := time.ParseDuration(raw)
 	if err != nil || d <= 0 {
 		if err == nil {
 			err = fmt.Errorf("duration must be positive: %s", raw)
 		}
-		logger.Log.Error(errMsg, "error", err)
-		panic(err)
+		return 0, err
 	}
-	return d
+	return d, nil
 }
 
-func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
+func (c *Dcp) parseCouchbaseMembership() (*CouchbaseMembership, error) {
 	couchbaseMembership := CouchbaseMembership{
 		ExpirySeconds:              120,
 		HeartbeatInterval:          5 * time.Second,
@@ -524,37 +610,61 @@ func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
 	if expirySeconds, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipExpirySecondsConfig]; ok {
 		parsedExpirySeconds, err := strconv.ParseUint(expirySeconds, 10, 32)
 		if err != nil {
-			logger.Log.Error("error while parse membership expiry seconds", "error", err)
-			panic(err)
+			return nil, fmt.Errorf("error while parse membership expiry seconds: %w", err)
 		}
-
 		couchbaseMembership.ExpirySeconds = uint32(parsedExpirySeconds)
 	}
 
 	if heartbeatInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipHeartbeatIntervalConfig]; ok {
-		couchbaseMembership.HeartbeatInterval = parsePositiveDuration(heartbeatInterval, "error while parse membership heartbeat interval")
+		d, err := parsePositiveDurationErr(heartbeatInterval)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse membership heartbeat interval: %w", err)
+		}
+		couchbaseMembership.HeartbeatInterval = d
 	}
 
 	if heartbeatToleranceDuration, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipHeartbeatToleranceConfig]; ok {
-		couchbaseMembership.HeartbeatToleranceDuration = parsePositiveDuration(
-			heartbeatToleranceDuration,
-			"error while parse membership heartbeat tolerance duration",
-		)
+		d, err := parsePositiveDurationErr(heartbeatToleranceDuration)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse membership heartbeat tolerance duration: %w", err)
+		}
+		couchbaseMembership.HeartbeatToleranceDuration = d
 	}
 
 	if monitorInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipMonitorIntervalConfig]; ok {
-		couchbaseMembership.MonitorInterval = parsePositiveDuration(monitorInterval, "error while parse membership monitor interval")
+		d, err := parsePositiveDurationErr(monitorInterval)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse membership monitor interval: %w", err)
+		}
+		couchbaseMembership.MonitorInterval = d
 	}
 
 	if watchInterval, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipWatchIntervalConfig]; ok {
-		couchbaseMembership.WatchInterval = parsePositiveDuration(watchInterval, "error while parse membership watch interval")
+		d, err := parsePositiveDurationErr(watchInterval)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse membership watch interval: %w", err)
+		}
+		couchbaseMembership.WatchInterval = d
 	}
 
 	if timeout, ok := c.Dcp.Group.Membership.Config[CouchbaseMembershipTimeoutConfig]; ok {
-		couchbaseMembership.Timeout = parsePositiveDuration(timeout, "error while parse membership timeout")
+		d, err := parsePositiveDurationErr(timeout)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse membership timeout: %w", err)
+		}
+		couchbaseMembership.Timeout = d
 	}
 
-	return &couchbaseMembership
+	return &couchbaseMembership, nil
+}
+
+func (c *Dcp) GetCouchbaseMembership() *CouchbaseMembership {
+	m, err := c.parseCouchbaseMembership()
+	if err != nil {
+		logger.Log.Error("error while parse couchbase membership", "error", err)
+		panic(err)
+	}
+	return m
 }
 
 type KubernetesLeaderElector struct {
@@ -565,7 +675,7 @@ type KubernetesLeaderElector struct {
 	RetryPeriod        time.Duration `yaml:"retryPeriod"`
 }
 
-func (c *Dcp) GetKubernetesLeaderElector() *KubernetesLeaderElector {
+func (c *Dcp) parseKubernetesLeaderElector() (*KubernetesLeaderElector, error) {
 	kubernetesLeaderElector := KubernetesLeaderElector{
 		LeaseDuration: 8 * time.Second,
 		RenewDeadline: 5 * time.Second,
@@ -576,40 +686,55 @@ func (c *Dcp) GetKubernetesLeaderElector() *KubernetesLeaderElector {
 	if ok && strings.TrimSpace(leaseLockName) != "" {
 		kubernetesLeaderElector.LeaseLockName = leaseLockName
 	} else {
-		err := errors.New("leaseLockName is not defined")
-		logger.Log.Error("error while creating leader elector", "error", err)
-		panic(err)
+		return nil, errors.New("leaseLockName is not defined")
 	}
 
 	leaseLockNamespace, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseLockNamespaceConfig]
 	if ok && strings.TrimSpace(leaseLockNamespace) != "" {
 		kubernetesLeaderElector.LeaseLockNamespace = leaseLockNamespace
 	} else {
-		err := errors.New("leaseLockNamespace is not defined")
-		logger.Log.Error("error while creating leader elector", "error", err)
-		panic(err)
+		return nil, errors.New("leaseLockNamespace is not defined")
 	}
 
 	if leaseDuration, ok := c.LeaderElection.Config[KubernetesLeaderElectorLeaseDurationConfig]; ok {
-		kubernetesLeaderElector.LeaseDuration = parsePositiveDuration(leaseDuration, "error while parse leader election lease duration")
+		d, err := parsePositiveDurationErr(leaseDuration)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse leader election lease duration: %w", err)
+		}
+		kubernetesLeaderElector.LeaseDuration = d
 	}
 
 	if renewDeadline, ok := c.LeaderElection.Config[KubernetesLeaderElectorRenewDeadlineConfig]; ok {
-		kubernetesLeaderElector.RenewDeadline = parsePositiveDuration(renewDeadline, "error while parse leader election renew deadline")
+		d, err := parsePositiveDurationErr(renewDeadline)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse leader election renew deadline: %w", err)
+		}
+		kubernetesLeaderElector.RenewDeadline = d
 	}
 
 	if retryPeriod, ok := c.LeaderElection.Config[KubernetesLeaderElectorRetryPeriodConfig]; ok {
-		kubernetesLeaderElector.RetryPeriod = parsePositiveDuration(retryPeriod, "error while parse leader election retry period")
+		d, err := parsePositiveDurationErr(retryPeriod)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse leader election retry period: %w", err)
+		}
+		kubernetesLeaderElector.RetryPeriod = d
 	}
 
 	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline ||
 		kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod {
-		err := errors.New("leader election requires leaseDuration > renewDeadline > retryPeriod")
-		logger.Log.Error("invalid leader election durations", "error", err)
-		panic(err)
+		return nil, errors.New("leader election requires leaseDuration > renewDeadline > retryPeriod")
 	}
 
-	return &kubernetesLeaderElector
+	return &kubernetesLeaderElector, nil
+}
+
+func (c *Dcp) GetKubernetesLeaderElector() *KubernetesLeaderElector {
+	le, err := c.parseKubernetesLeaderElector()
+	if err != nil {
+		logger.Log.Error("error while creating leader elector", "error", err)
+		panic(err)
+	}
+	return le
 }
 
 type CouchbaseMetadata struct {
@@ -664,7 +789,7 @@ func (c *Dcp) applyCouchbaseMetadataStrings(m *CouchbaseMetadata) {
 	}
 }
 
-func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
+func (c *Dcp) parseCouchbaseMetadata() (*CouchbaseMetadata, error) {
 	couchbaseMetadata := CouchbaseMetadata{
 		Hosts:                c.Hosts,
 		Username:             c.Username,
@@ -683,7 +808,11 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	c.applyCouchbaseMetadataStrings(&couchbaseMetadata)
 
 	if maxQueueSize, ok := c.Metadata.Config[CouchbaseMetadataMaxQueueSizeConfig]; ok {
-		couchbaseMetadata.MaxQueueSize = helpers.ResolveUnionIntOrStringValue(maxQueueSize)
+		v, err := helpers.ParseUnionIntOrStringValue(maxQueueSize)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse metadata maxQueueSize: %w", err)
+		}
+		couchbaseMetadata.MaxQueueSize = v
 	}
 
 	if maxConc, ok := c.Metadata.Config[CouchbaseMetadataMaxConcurrencyConfig]; ok {
@@ -692,30 +821,45 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 			if err == nil {
 				err = fmt.Errorf("metadata maxConcurrency must be positive: %s", maxConc)
 			}
-			logger.Log.Error("error while parse metadata maxConcurrency", "error", err)
-			panic(err)
+			return nil, fmt.Errorf("error while parse metadata maxConcurrency: %w", err)
 		}
 		couchbaseMetadata.MaxConcurrency = v
 	}
 
 	if connectionBufferSize, ok := c.Metadata.Config[CouchbaseMetadataConnectionBufferSizeConfig]; ok {
-		couchbaseMetadata.ConnectionBufferSize = uint(helpers.ResolveUnionIntOrStringValue(connectionBufferSize))
+		v, err := helpers.ParseUnionIntOrStringValue(connectionBufferSize)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse metadata connectionBufferSize: %w", err)
+		}
+		couchbaseMetadata.ConnectionBufferSize = uint(v)
 	}
 
 	if connectionTimeout, ok := c.Metadata.Config[CouchbaseMetadataConnectionTimeoutConfig]; ok {
-		couchbaseMetadata.ConnectionTimeout = parsePositiveDuration(connectionTimeout, "error while parse metadata connection timeout")
+		d, err := parsePositiveDurationErr(connectionTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("error while parse metadata connection timeout: %w", err)
+		}
+		couchbaseMetadata.ConnectionTimeout = d
 	}
 
 	if secureConnection, ok := c.Metadata.Config[CouchbaseMetadataSecureConnectionConfig]; ok {
 		v, err := strconv.ParseBool(secureConnection)
 		if err != nil {
-			logger.Log.Error("error while parse metadata secure connection", "error", err)
-			panic(err)
+			return nil, fmt.Errorf("error while parse metadata secure connection: %w", err)
 		}
 		couchbaseMetadata.SecureConnection = v
 	}
 
-	return &couchbaseMetadata
+	return &couchbaseMetadata, nil
+}
+
+func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
+	m, err := c.parseCouchbaseMetadata()
+	if err != nil {
+		logger.Log.Error("error while parse couchbase metadata", "error", err)
+		panic(err)
+	}
+	return m
 }
 
 func (c *Dcp) ApplyDefaults() {

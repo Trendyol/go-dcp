@@ -337,4 +337,25 @@ func TestFileMetadata_SyncDirAndSaveClearErrorBranches(t *testing.T) {
 	if err := m.Clear([]uint16{0}); err == nil {
 		t.Fatal("expected Clear error when removing non-empty directory")
 	}
+
+	// JSON null checkpoint file must return ErrCorruptedCheckpoint, and Save(nil) must write {}.
+	nullPath := filepath.Join(dir, "null-checkpoint.json")
+	if err := os.WriteFile(nullPath, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mNull := NewFSMetadata(&config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: nullPath},
+		},
+	}, 2)
+	if _, _, err := mNull.Load([]uint16{0, 1}, "u"); !errors.Is(err, ErrCorruptedCheckpoint) {
+		t.Fatalf("expected ErrCorruptedCheckpoint for null file, got %v", err)
+	}
+	if err := mNull.Save(nil, nil, "u"); err != nil {
+		t.Fatalf("Save(nil) failed: %v", err)
+	}
+	if _, exist, err := mNull.Load([]uint16{0, 1}, "u"); err != nil || !exist {
+		t.Fatalf("expected Save(nil) to write reloadable empty object, exist=%v err=%v", exist, err)
+	}
 }

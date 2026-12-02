@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/asaskevich/EventBus"
 	"github.com/gofiber/fiber/v2"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -25,6 +27,7 @@ const (
 	defaultAPIWriteTimeout    = 10 * time.Second
 	defaultAPIIdleTimeout     = 30 * time.Second
 	defaultAPIShutdownTimeout = 5 * time.Second
+	defaultStatusPingTimeout  = 5 * time.Second
 	defaultAPIBodyLimit       = 1024 * 1024
 )
 
@@ -51,6 +54,8 @@ type api struct {
 	labelFingerprint string
 	instanceID       string
 	metricPath       string
+	pingGroup        singleflight.Group
+	inFlight         sync.WaitGroup
 	membershipInfoMu sync.Mutex
 	lifecycleMu      sync.Mutex
 	shutdownCalled   bool
@@ -148,8 +153,47 @@ func (s *api) activeStreamStatus() (bool, int32, int32) {
 
 var errPingFailed = errors.New("ping failed")
 
+type pingWithContextClient interface {
+	PingWithContext(ctx context.Context) (*models.PingResult, error)
+}
+
+func (s *api) statusPingTimeout() time.Duration {
+	if s.config != nil && s.config.HealthCheck.Timeout > 0 && s.config.HealthCheck.Timeout < defaultStatusPingTimeout {
+		return s.config.HealthCheck.Timeout
+	}
+	return defaultStatusPingTimeout
+}
+
+func (s *api) pingForHealth() error {
+	_, err, _ := s.pingGroup.Do("ping", func() (any, error) {
+		select {
+		case <-s.doneCh:
+			return nil, context.Canceled
+		default:
+		}
+		if ctxClient, ok := s.client.(pingWithContextClient); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), s.statusPingTimeout())
+			done := make(chan struct{})
+			go func() {
+				select {
+				case <-s.doneCh:
+					cancel()
+				case <-done:
+				}
+			}()
+			_, err := ctxClient.PingWithContext(ctx)
+			close(done)
+			cancel()
+			return nil, err
+		}
+		_, err := s.client.Ping()
+		return nil, err
+	})
+	return err
+}
+
 func (s *api) checkHealth() error {
-	if _, err := s.client.Ping(); err != nil {
+	if err := s.pingForHealth(); err != nil {
 		logger.Log.Warn("status health check failed", "instance", s.instanceID, "error", err)
 		return errPingFailed
 	}

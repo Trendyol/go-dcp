@@ -39,8 +39,37 @@ type compositeRegistry struct {
 }
 
 func (r *compositeRegistry) Gather() ([]*dto.MetricFamily, error) {
-	gatherers := r.server.snapshotGatherers()
-	return prometheus.Gatherers(gatherers).Gather()
+	gatherers, release := r.server.snapshotGatherers()
+	defer release()
+
+	if len(gatherers) <= 1 {
+		return prometheus.Gatherers(gatherers).Gather()
+	}
+
+	type gatherOutcome struct {
+		mfs []*dto.MetricFamily
+		err error
+	}
+	outcomes := make([]gatherOutcome, len(gatherers))
+	var wg sync.WaitGroup
+	for i, g := range gatherers {
+		wg.Add(1)
+		go func(idx int, gatherer prometheus.Gatherer) {
+			defer wg.Done()
+			mfs, err := gatherer.Gather()
+			outcomes[idx] = gatherOutcome{mfs: mfs, err: err}
+		}(i, g)
+	}
+	wg.Wait()
+
+	preGathered := make(prometheus.Gatherers, len(outcomes))
+	for i := range outcomes {
+		res := outcomes[i]
+		preGathered[i] = prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+			return res.mfs, res.err
+		})
+	}
+	return preGathered.Gather()
 }
 
 type sharedServer struct {
@@ -412,6 +441,7 @@ func (s *sharedServer) detach(inst *api) {
 		if s.shared {
 			sharedServersMu.Unlock()
 		}
+		inst.inFlight.Wait()
 		return
 	}
 
@@ -437,33 +467,46 @@ func (s *sharedServer) detach(inst *api) {
 		}
 		<-s.serveDoneCh
 	}
+	inst.inFlight.Wait()
 }
 
-func (s *sharedServer) snapshotGatherers() []prometheus.Gatherer {
+func (s *sharedServer) snapshotGatherers() ([]prometheus.Gatherer, func()) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	gatherers := make([]prometheus.Gatherer, 0, 1+len(s.instances))
 	gatherers = append(gatherers, s.baseRegistry)
+	held := make([]*api, 0, len(s.instances))
 	for _, inst := range s.instances {
 		if inst.gatherer != nil {
+			inst.inFlight.Add(1)
+			held = append(held, inst)
 			gatherers = append(gatherers, inst.gatherer)
 		}
 	}
-	return gatherers
+	return gatherers, func() {
+		for _, inst := range held {
+			inst.inFlight.Done()
+		}
+	}
 }
 
-func (s *sharedServer) snapshotInstances(predicate func(*api) bool) []*api {
+func (s *sharedServer) snapshotInstances(predicate func(*api) bool) ([]*api, func()) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	result := make([]*api, 0, len(s.instances))
 	for _, inst := range s.instances {
 		if predicate == nil || predicate(inst) {
+			inst.inFlight.Add(1)
 			result = append(result, inst)
 		}
 	}
-	return result
+	return result, func() {
+		for _, inst := range result {
+			inst.inFlight.Done()
+		}
+	}
 }
 
 func (s *sharedServer) hasMetricPath(path string) bool {
@@ -483,7 +526,7 @@ func (s *sharedServer) hasDebugInstance() bool {
 	return false
 }
 
-func (s *sharedServer) matchingInstances(c *fiber.Ctx, predicate func(*api) bool) []*api {
+func (s *sharedServer) matchingInstances(c *fiber.Ctx, predicate func(*api) bool) ([]*api, func()) {
 	groupFilter := c.Query("group")
 	bucketFilter := c.Query("bucket")
 
@@ -502,9 +545,10 @@ func (s *sharedServer) matchingInstances(c *fiber.Ctx, predicate func(*api) bool
 }
 
 func (s *sharedServer) handleStatus(c *fiber.Ctx) error {
-	targets := s.matchingInstances(c, func(inst *api) bool {
+	targets, release := s.matchingInstances(c, func(inst *api) bool {
 		return inst.healthCheckEnabled()
 	})
+	defer release()
 	if len(targets) == 0 {
 		return fiber.ErrNotFound
 	}
@@ -525,7 +569,8 @@ func (s *sharedServer) handleStatus(c *fiber.Ctx) error {
 }
 
 func (s *sharedServer) handleRebalance(c *fiber.Ctx) error {
-	targets := s.matchingInstances(c, nil)
+	targets, release := s.matchingInstances(c, nil)
+	defer release()
 	if len(targets) == 0 {
 		return fiber.ErrNotFound
 	}
@@ -547,9 +592,10 @@ func (s *sharedServer) handleRebalance(c *fiber.Ctx) error {
 }
 
 func (s *sharedServer) handleOffset(c *fiber.Ctx) error {
-	targets := s.matchingInstances(c, func(inst *api) bool {
+	targets, release := s.matchingInstances(c, func(inst *api) bool {
 		return inst.isDebug()
 	})
+	defer release()
 	if len(targets) == 0 {
 		return fiber.ErrNotFound
 	}
@@ -573,9 +619,10 @@ func (s *sharedServer) handleOffset(c *fiber.Ctx) error {
 }
 
 func (s *sharedServer) handleFollowers(c *fiber.Ctx) error {
-	targets := s.matchingInstances(c, func(inst *api) bool {
+	targets, release := s.matchingInstances(c, func(inst *api) bool {
 		return inst.isDebug()
 	})
+	defer release()
 	if len(targets) == 0 {
 		return fiber.ErrNotFound
 	}
@@ -598,9 +645,10 @@ func (s *sharedServer) handleFollowers(c *fiber.Ctx) error {
 }
 
 func (s *sharedServer) handleMembershipInfo(c *fiber.Ctx) error {
-	targets := s.matchingInstances(c, func(inst *api) bool {
+	targets, release := s.matchingInstances(c, func(inst *api) bool {
 		return inst.isDynamicMembership()
 	})
+	defer release()
 	if len(targets) == 0 {
 		return fiber.ErrNotFound
 	}

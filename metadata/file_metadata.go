@@ -37,6 +37,9 @@ func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[u
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if state == nil {
+		state = map[uint16]*models.CheckpointDocument{}
+	}
 	data, err := sonic.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -102,9 +105,12 @@ func (s *fileMetadata) Load(
 		return nil, false, err
 	}
 
-	raw := make(map[uint16]*models.CheckpointDocument)
+	var raw map[uint16]*models.CheckpointDocument
 	if err := sonic.Unmarshal(file, &raw); err != nil {
 		return nil, true, fmt.Errorf("%w: %w", ErrCorruptedCheckpoint, err)
+	}
+	if raw == nil {
+		return nil, true, fmt.Errorf("%w: checkpoint file decoded to null", ErrCorruptedCheckpoint)
 	}
 
 	for _, vbID := range vbIds {

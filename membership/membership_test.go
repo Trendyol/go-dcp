@@ -75,6 +75,15 @@ func TestModel_IsChanged(t *testing.T) {
 	}) {
 		t.Fatal("expected IsChanged to be true when non-zero Epochs differ")
 	}
+
+	forced := *mWithEpoch
+	forced.ForceFullRebalance = true
+	if !forced.IsChanged(mWithEpoch) {
+		t.Fatal("expected IsChanged to be true when ForceFullRebalance is set")
+	}
+	if mWithEpoch.IsChanged(&forced) {
+		t.Fatal("expected IsChanged to be false when only previous model had ForceFullRebalance")
+	}
 }
 
 func TestComputeTopologyEpochAndDepartedMember(t *testing.T) {

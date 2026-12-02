@@ -57,13 +57,12 @@ func (m *ConcurrentSwissMap[K, V]) Delete(key K) {
 func (m *ConcurrentSwissMap[K, V]) DeleteIf(key K, conditionFn func(value V) bool) (V, bool) {
 	s := m.shardFor(key)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	val, ok := s.items[key]
 	if ok && conditionFn(val) {
 		delete(s.items, key)
-		s.mu.Unlock()
 		return val, true
 	}
-	s.mu.Unlock()
 	var zero V
 	return zero, false
 }
@@ -114,11 +113,11 @@ func (m *ConcurrentSwissMap[K, V]) Store(key K, value V) {
 func (m *ConcurrentSwissMap[K, V]) StoreIf(key K, conditionFn func(previousVale V, previousFound bool) (value V, set bool)) {
 	s := m.shardFor(key)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	prev, found := s.items[key]
 	if next, set := conditionFn(prev, found); set {
 		s.items[key] = next
 	}
-	s.mu.Unlock()
 }
 
 func (m *ConcurrentSwissMap[K, V]) Count() int {

@@ -36,6 +36,7 @@ type Model struct {
 	Epoch              uint64
 	MemberNumber       int
 	TotalMembers       int
+	ForceFullRebalance bool
 }
 
 // ComputeTopologyEpoch computes a deterministic non-zero 64-bit epoch from the
@@ -76,7 +77,8 @@ func (s *Model) IsChanged(other *Model) bool {
 		return true
 	}
 
-	res := s.MemberNumber != other.MemberNumber ||
+	res := s.ForceFullRebalance ||
+		s.MemberNumber != other.MemberNumber ||
 		s.TotalMembers != other.TotalMembers ||
 		s.MemberID != other.MemberID ||
 		s.AssignmentStrategy != other.AssignmentStrategy ||

@@ -669,6 +669,10 @@ func TestConfig_ValidateAndHardening(t *testing.T) {
 	validTLS := &Dcp{
 		LeaderElection: LeaderElection{
 			Enabled: true,
+			Config: map[string]string{
+				KubernetesLeaderElectorLeaseLockNameConfig:      "lock",
+				KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+			},
 			RPC: RPC{
 				TLS: RPCTLS{
 					Enabled:  true,
@@ -1008,6 +1012,33 @@ func TestConfig_ValidationNormalizationAndSafeDefaults(t *testing.T) {
 			{name: "invalid connectionBufferSize", cfg: &Dcp{ConnectionBufferSize: "bad-size"}},
 			{name: "reserved label le", cfg: &Dcp{Metric: Metric{Labels: map[string]string{"le": "1"}}}},
 			{name: "reserved label quantile", cfg: &Dcp{Metric: Metric{Labels: map[string]string{"quantile": "0.9"}}}},
+			{name: "reserved metric path /status", cfg: &Dcp{Metric: Metric{Path: "/status"}}},
+			{name: "reserved metric path /debug/pprof/heap", cfg: &Dcp{Metric: Metric{Path: "/debug/pprof/heap"}}},
+			{name: "unknown metadata type", cfg: &Dcp{Metadata: Metadata{Type: "redis"}}},
+			{name: "file metadata missing fileName", cfg: &Dcp{Metadata: Metadata{Type: MetadataTypeFile}}},
+			{name: "unknown membership type", cfg: &Dcp{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: "consul"}}}}},
+			{name: "invalid couchbase membership config", cfg: &Dcp{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{
+				Type:   MembershipTypeCouchbase,
+				Config: map[string]string{CouchbaseMembershipHeartbeatIntervalConfig: "0s"},
+			}}}}},
+			{name: "invalid couchbase metadata maxConcurrency", cfg: &Dcp{Metadata: Metadata{
+				Type:   MetadataTypeCouchbase,
+				Config: map[string]string{CouchbaseMetadataMaxConcurrencyConfig: "0"},
+			}}},
+			{name: "unknown leaderElection type", cfg: &Dcp{LeaderElection: LeaderElection{Enabled: true, Type: "etcd"}}},
+			{name: "leaderElection missing leaseLockName", cfg: &Dcp{LeaderElection: LeaderElection{Enabled: true, Type: "kubernetes"}}},
+			{name: "initialOffsets seqNo < startSeqNo", cfg: &Dcp{Checkpoint: Checkpoint{
+				AutoReset:      CheckpointAutoResetOffsets,
+				InitialOffsets: map[uint16]CheckpointOffset{0: {SeqNo: 5, StartSeqNo: 10, EndSeqNo: 20}},
+			}}},
+			{name: "initialOffsets seqNo > endSeqNo", cfg: &Dcp{Checkpoint: Checkpoint{
+				AutoReset:      CheckpointAutoResetOffsets,
+				InitialOffsets: map[uint16]CheckpointOffset{0: {SeqNo: 25, StartSeqNo: 10, EndSeqNo: 20}},
+			}}},
+			{name: "initialOffsets startSeqNo > 0 with endSeqNo 0", cfg: &Dcp{Checkpoint: Checkpoint{
+				AutoReset:      CheckpointAutoResetOffsets,
+				InitialOffsets: map[uint16]CheckpointOffset{0: {SeqNo: 0, StartSeqNo: 10, EndSeqNo: 0}},
+			}}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

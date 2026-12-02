@@ -1090,4 +1090,77 @@ func TestDcp_SystemEventHandlerConsumersManifestAndSanitizeBranches(t *testing.T
 	if got := sanitizeHostURL("http://[::1:bad"); got == "" {
 		t.Fatal("expected non-empty fallback for malformed URL")
 	}
+
+	// 5. Empty optional env vars decode cleanly to nil/zero defaults on typed YAML fields.
+	t.Setenv("DCP_OPT_PORT", "")
+	t.Setenv("DCP_OPT_SECURE", "")
+	t.Setenv("DCP_OPT_END", "")
+	t.Setenv("DCP_OPT_BUF", "")
+	t.Setenv("DCP_OPT_PASS", "null")
+	tmpYAML := filepath.Join(t.TempDir(), "opt.yml")
+	yamlData := []byte(`hosts:
+  - 127.0.0.1:8091
+username: user
+password: ${DCP_OPT_PASS}
+bucketName: default
+secureConnection: ${DCP_OPT_SECURE}
+api:
+  port: ${DCP_OPT_PORT}
+dcp:
+  bufferSize: ${DCP_OPT_BUF}
+  endTime: ${DCP_OPT_END}
+`)
+	if err := os.WriteFile(tmpYAML, yamlData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsedCfg, err := newDcpConfig(tmpYAML)
+	if err != nil {
+		t.Fatalf("newDcpConfig with empty optional env vars failed: %v", err)
+	}
+	parsedCfg.ApplyDefaults()
+	if err := parsedCfg.Validate(); err != nil {
+		t.Fatalf("Validate after empty optional env vars failed: %v", err)
+	}
+	if parsedCfg.Password != "null" || parsedCfg.Dcp.EndTime != nil || parsedCfg.SecureConnection {
+		t.Fatalf("unexpected decoded config: pass=%q end=%v secure=%v", parsedCfg.Password, parsedCfg.Dcp.EndTime, parsedCfg.SecureConnection)
+	}
+
+	// 6. Repeated Start() calls after Close() never panic on double close(closedCh).
+	dDouble := newUnitDcp(&config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+	}, &fakeDcpClient{numVBuckets: 1})
+	dDouble.Close()
+	dDouble.Start()
+	dDouble.Start()
+
+	// 7. membershipChangedListener forwards ForceFullRebalance before Rebalance.
+	forcedStream := &forceFullTrackingStream{}
+	dForce := &dcp{stream: forcedStream}
+	dForce.membershipChangedListener(&membership.Model{ForceFullRebalance: true})
+	if !forcedStream.markedBeforeRebalance || forcedStream.rebalanceCalls != 1 {
+		t.Fatalf("expected MarkForceFullRebalance before Rebalance, got marked=%v calls=%d",
+			forcedStream.markedBeforeRebalance, forcedStream.rebalanceCalls)
+	}
+}
+
+type forceFullTrackingStream struct {
+	stream.Stream
+	marked                bool
+	markedBeforeRebalance bool
+	rebalanceCalls        int
+}
+
+func (f *forceFullTrackingStream) MarkForceFullRebalance() {
+	f.marked = true
+}
+
+func (f *forceFullTrackingStream) Rebalance() {
+	if f.marked {
+		f.markedBeforeRebalance = true
+	}
+	f.rebalanceCalls++
 }

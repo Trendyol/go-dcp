@@ -201,4 +201,17 @@ func TestConcurrentSwissMap_DeleteIfAndPreallocation(t *testing.T) {
 	if _, ok := m.Load("k1"); ok {
 		t.Fatal("expected k1 to be removed after DeleteIf")
 	}
+
+	// Panicking conditionFn in DeleteIf / StoreIf must unlock shard via defer instead of deadlocking.
+	func() {
+		defer func() { _ = recover() }()
+		m.DeleteIf("k2", func(int) bool { panic("boom-del") })
+	}()
+	func() {
+		defer func() { _ = recover() }()
+		m.StoreIf("k2", func(int, bool) (int, bool) { panic("boom-store") })
+	}()
+	if cur, ok := m.Load("k2"); !ok || cur != 20 {
+		t.Fatalf("expected shard unlocked and k2=20 preserved after panic, got (%d, %v)", cur, ok)
+	}
 }

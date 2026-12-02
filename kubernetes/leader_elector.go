@@ -26,6 +26,8 @@ type leaderElector struct {
 	myIdentity          *models.Identity
 	leaderElectorConfig *config.KubernetesLeaderElector
 	cancel              context.CancelFunc
+	labelCtx            context.Context
+	labelCancel         context.CancelFunc
 	memberLabelCh       chan string
 	labelStopCh         chan struct{}
 	labelDoneCh         chan struct{}
@@ -35,6 +37,28 @@ type leaderElector struct {
 	roleSeq             atomic.Uint64
 	leading             bool
 	closed              bool
+}
+
+func (le *leaderElector) addLabelCtx(ctx context.Context, key, value string) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if clc, ok := le.client.(contextLabelClient); ok {
+		clc.AddLabelWithContext(ctx, key, value)
+		return
+	}
+	le.client.AddLabel(key, value)
+}
+
+func (le *leaderElector) removeLabelCtx(ctx context.Context, key string) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if clc, ok := le.client.(contextLabelClient); ok {
+		clc.RemoveLabelWithContext(ctx, key)
+		return
+	}
+	le.client.RemoveLabel(key)
 }
 
 func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.LeaderCallbacks {
@@ -52,7 +76,7 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 			le.roleMu.Unlock()
 
 			if leaseCtx.Err() == nil && runCtx.Err() == nil && le.roleSeq.Load() == seq {
-				le.client.AddLabel("role", "leader")
+				le.addLabelCtx(leaseCtx, "role", "leader")
 			}
 		},
 		OnStoppedLeading: func() {
@@ -64,7 +88,7 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 			le.roleMu.Unlock()
 
 			if le.roleSeq.Load() == seq {
-				le.client.RemoveLabel("role")
+				le.removeLabelCtx(le.labelCtx, "role")
 			}
 		},
 		OnNewLeader: func(leaderIdentityStr string) {
@@ -85,31 +109,29 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 				return
 			}
 
+			// Trigger follower handoff immediately under roleMu BEFORE patching Pod
+			// labels so slow/throttled Kubernetes API PATCH calls never delay follower
+			// RPC registration past the leader's promotion grace period.
 			le.roleMu.Lock()
 			if runCtx.Err() != nil || le.leading {
 				le.roleMu.Unlock()
 				return
 			}
 			seq := le.roleSeq.Add(1)
+			logger.Log.Debug("granted to follower", "leader", leaderIdentity.Name)
+			le.handler.OnBecomeFollower(leaderIdentity)
 			le.roleMu.Unlock()
 
-			logger.Log.Debug("granted to follower", "leader", leaderIdentity.Name)
-			le.client.AddLabel("role", "follower")
+			le.addLabelCtx(runCtx, "role", "follower")
 
-			// Re-verify leadership/sequence after the network label patch and hold roleMu
-			// across OnBecomeFollower so a delayed OnNewLeader goroutine can never demote
-			// a newly elected leader or race ahead of OnBecomeLeader.
+			// If this pod won leadership while the follower label PATCH was in flight,
+			// restore the leader label so pod metadata stays consistent.
 			le.roleMu.Lock()
-			if runCtx.Err() == nil && !le.leading && le.roleSeq.Load() == seq {
-				le.handler.OnBecomeFollower(leaderIdentity)
-				le.roleMu.Unlock()
-				return
-			}
-			becameLeader := le.leading
+			becameLeader := le.leading && le.roleSeq.Load() != seq
 			le.roleMu.Unlock()
 
 			if becameLeader && runCtx.Err() == nil {
-				le.client.AddLabel("role", "leader")
+				le.addLabelCtx(runCtx, "role", "leader")
 			}
 		},
 	}
@@ -182,6 +204,8 @@ func (le *leaderElector) Close() {
 	le.closed = true
 	cancel := le.cancel
 	le.cancel = nil
+	labelCancel := le.labelCancel
+	le.labelCancel = nil
 	labelStop := le.labelStopCh
 	labelDone := le.labelDoneCh
 	le.labelStopCh = nil
@@ -191,6 +215,9 @@ func (le *leaderElector) Close() {
 	if cancel != nil {
 		cancel()
 	}
+	if labelCancel != nil {
+		labelCancel()
+	}
 	if labelStop != nil {
 		close(labelStop)
 		<-labelDone
@@ -198,14 +225,14 @@ func (le *leaderElector) Close() {
 	le.wg.Wait()
 }
 
-func (le *leaderElector) runMemberLabelWorker(stopCh <-chan struct{}, doneCh chan<- struct{}) {
+func (le *leaderElector) runMemberLabelWorker(ctx context.Context, stopCh <-chan struct{}, doneCh chan<- struct{}) {
 	defer close(doneCh)
 	for {
 		select {
 		case <-stopCh:
 			return
 		case label := <-le.memberLabelCh:
-			le.client.AddLabel("member", label)
+			le.addLabelCtx(ctx, "member", label)
 		}
 	}
 }
@@ -241,6 +268,7 @@ func NewLeaderElector(
 	handler leaderelector.Handler,
 	bus EventBus.Bus,
 ) leaderelector.LeaderElector {
+	labelCtx, labelCancel := context.WithCancel(context.Background())
 	labelStop := make(chan struct{})
 	labelDone := make(chan struct{})
 	le := &leaderElector{
@@ -249,17 +277,20 @@ func NewLeaderElector(
 		handler:             handler,
 		leaderElectorConfig: config.GetKubernetesLeaderElector(),
 		bus:                 bus,
+		labelCtx:            labelCtx,
+		labelCancel:         labelCancel,
 		memberLabelCh:       make(chan string, 1),
 		labelStopCh:         labelStop,
 		labelDoneCh:         labelDone,
 	}
-	go le.runMemberLabelWorker(labelStop, labelDone)
+	go le.runMemberLabelWorker(labelCtx, labelStop, labelDone)
 
 	// Subscribe synchronously so rapid membership transitions enqueue into the
 	// 1-slot conflating channel in strict publication order without blocking Publish
 	// on Kubernetes API PATCH latency.
 	err := bus.Subscribe(helpers.MembershipChangedBusEventName, le.membershipChangedListener)
 	if err != nil {
+		labelCancel()
 		close(labelStop)
 		<-labelDone
 		logger.Log.Error("error while subscribe to membership changed event", "error", err)

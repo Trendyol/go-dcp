@@ -94,6 +94,23 @@ func (s *cbMembershipStore) deletePath(path []byte) error {
 	return nil
 }
 
+func (s *cbMembershipStore) deletePathsWithCas(paths []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cas != 0 && gocbcore.Cas(s.cas.Load()) != cas {
+		return 0, gocbcore.ErrCasMismatch
+	}
+	for _, p := range paths {
+		if _, ok := s.allMap[p]; !ok {
+			return 0, &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+		}
+	}
+	for _, p := range paths {
+		delete(s.allMap, p)
+	}
+	return gocbcore.Cas(s.cas.Add(1)), nil
+}
+
 func setupCBMembershipDocOps(t *testing.T) *cbMembershipStore {
 	t.Helper()
 	deadID := "dead-peer"
@@ -109,6 +126,9 @@ func setupCBMembershipDocOps(t *testing.T) *cbMembershipStore {
 	}
 	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path []byte) error {
 		return s.deletePath(path)
+	}
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, paths []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+		return s.deletePathsWithCas(paths, cas)
 	}
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
 		s.mu.Lock()
@@ -275,29 +295,30 @@ func TestCBMembership_LockFreePruning(t *testing.T) {
 		b, _ := sonic.Marshal(allMap)
 		return &gocbcore.GetResult{Value: b, Cas: 1}, nil
 	}
-	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, path []byte) error {
-		key := string(path)
-		deletedPaths.Store(key, true)
-		if key == "dead-1" {
-			return &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocPathNotFound}
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, paths []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+		if cas != 1 {
+			t.Errorf("expected prune CAS=1, got %d", cas)
 		}
-		return nil
+		for _, key := range paths {
+			deletedPaths.Store(key, true)
+		}
+		return cas + 1, nil
 	}
 
 	cbm.monitor()
 	if _, ok := deletedPaths.Load("dead-1"); !ok {
-		t.Fatal("expected dead-1 to be pruned via deletePathFn")
+		t.Fatal("expected dead-1 to be pruned via deletePathsWithCasFn")
 	}
 	if _, ok := deletedPaths.Load("dead-2"); !ok {
-		t.Fatal("expected dead-2 to be pruned via deletePathFn")
+		t.Fatal("expected dead-2 to be pruned via deletePathsWithCasFn")
 	}
 	if info := cbm.getInfo(); info == nil || info.TotalMembers != 1 || info.MemberNumber != 1 {
 		t.Fatalf("expected rebalance to (1,1) after pruning, got %+v", info)
 	}
 
 	// Non-benign prune error must not advance lastIndexCas.
-	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
-		return errors.New("transient kv timeout")
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
+		return 0, errors.New("transient kv timeout")
 	}
 	cbm.lastIndexCas = 99
 	cbm.monitor()
@@ -486,16 +507,16 @@ func TestCBMembership_MonitorMetrics(t *testing.T) {
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
 		return &gocbcore.GetResult{Value: docBytes, Cas: 10}, nil
 	}
-	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
-		return errors.New("delete fail")
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
+		return 0, errors.New("delete fail")
 	}
 	cbm.monitor()
 	if m := cbm.GetMetric(); m.ErrorPrune != 1 || m.DeadPruned != 0 {
 		t.Fatalf("unexpected metric after prune fail: %+v", m)
 	}
 
-	deletePathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte) error {
-		return nil
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+		return cas + 1, nil
 	}
 	cbm.monitor()
 	if m := cbm.GetMetric(); m.DeadPruned != 2 {
@@ -854,5 +875,81 @@ func TestCBMembership_DepartureWindowPreservedAndInfoUpdatedBeforeBarrierWake(t 
 	defer shortCancel()
 	if cbm.WaitAllReleased(shortCtx, m3.Epoch) {
 		t.Fatal("barrier cleared early across replacement join while departure window was still active")
+	}
+}
+
+func TestCBMembership_CasGuardedPruneAbortsOnCasMismatchChunksAndForceFullRebalance(t *testing.T) {
+	restoreDocOps(t)
+
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 8)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelsCh <- m
+	})
+	cbm := newTestCBMembership(newFastMembershipConfig(), bus)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
+
+	now := time.Now().UnixNano()
+	deadTs := now - int64(time.Minute)
+
+	// 1. CAS mismatch aborts pruning without incrementing ErrorPrune and triggers monitor re-read.
+	docBytes, _ := sonic.Marshal(map[string]Instance{
+		string(cbm.id): {HeartbeatTime: now, ClusterJoinTime: now},
+		"flapping":     {HeartbeatTime: deadTs, ClusterJoinTime: deadTs},
+	})
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: docBytes, Cas: 42}, nil
+	}
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+		if cas != 42 {
+			t.Fatalf("expected CAS=42, got %d", cas)
+		}
+		return 0, gocbcore.ErrCasMismatch
+	}
+	cbm.monitor()
+	if m := cbm.GetMetric(); m.ErrorPrune != 0 || m.DeadPruned != 0 {
+		t.Fatalf("CAS mismatch must not count as prune error or pruned peer: %+v", m)
+	}
+	select {
+	case <-cbm.triggerMonitorCh:
+	default:
+		t.Fatal("expected CAS mismatch during prune to trigger immediate monitor re-read")
+	}
+
+	// 2. >16 dead IDs chunk cleanly across maxSubdocDeleteOps=16 chaining CAS across chunks.
+	var chunkSizes []int
+	var seenCases []gocbcore.Cas
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, paths []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+		chunkSizes = append(chunkSizes, len(paths))
+		seenCases = append(seenCases, cas)
+		return cas + 10, nil
+	}
+	deadIDs := make([]string, 20)
+	for i := range deadIDs {
+		deadIDs[i] = "dead-" + string(rune('a'+i))
+	}
+	if err := pruneDeadPaths(context.Background(), nil, "_default", "_default", []byte("doc"), deadIDs, 100); err != nil {
+		t.Fatalf("pruneDeadPaths failed: %v", err)
+	}
+	if len(chunkSizes) != 2 || chunkSizes[0] != 16 || chunkSizes[1] != 4 || seenCases[0] != 100 || seenCases[1] != 110 {
+		t.Fatalf("unexpected chunking/CAS chain: sizes=%v cas=%v", chunkSizes, seenCases)
+	}
+
+	// 3. Self re-registration publishes ForceFullRebalance=true on the next model.
+	cbm.forceRebalance.Store(true)
+	selfDoc, _ := sonic.Marshal(map[string]Instance{
+		string(cbm.id): {HeartbeatTime: now, ClusterJoinTime: now, AssignmentStrategy: config.VBucketAssignmentConsistent},
+	})
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: selfDoc, Cas: 50}, nil
+	}
+	cbm.monitor()
+	select {
+	case m := <-modelsCh:
+		if !m.ForceFullRebalance {
+			t.Fatalf("expected ForceFullRebalance=true after self re-registration, got %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected MembershipChanged event after forced rebalance")
 	}
 }

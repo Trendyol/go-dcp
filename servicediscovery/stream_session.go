@@ -24,22 +24,23 @@ type grpcMessageStream interface {
 // bidiSession multiplexes concurrent request/response exchanges in both
 // directions over a single gRPC bi-directional stream.
 type bidiSession struct {
-	stream     grpcMessageStream
-	cancel     context.CancelFunc
-	onRequest  func(s *bidiSession, req *sessionMessage) *sessionMessage
-	onClose    func(s *bidiSession)
-	pending    map[uint64]chan *sessionMessage
-	closedCh   chan struct{}
-	readDoneCh chan struct{}
-	closeErr   error
-	nextReqID  atomic.Uint64
-	sendMu     sync.Mutex
-	pendingMu  sync.Mutex
-	closeErrMu sync.Mutex
-	handlerWg  sync.WaitGroup
-	closeOnce  sync.Once
-	closed     atomic.Bool
-	sendClosed bool
+	stream        grpcMessageStream
+	cancel        context.CancelFunc
+	onRequest     func(s *bidiSession, req *sessionMessage) *sessionMessage
+	onClose       func(s *bidiSession)
+	pending       map[uint64]chan *sessionMessage
+	closedCh      chan struct{}
+	readDoneCh    chan struct{}
+	closeErr      error
+	nextReqID     atomic.Uint64
+	sendMu        sync.Mutex
+	pendingMu     sync.Mutex
+	closeErrMu    sync.Mutex
+	handlerWg     sync.WaitGroup
+	closeOnce     sync.Once
+	closed        atomic.Bool
+	closeNotified atomic.Bool
+	sendClosed    bool
 }
 
 func newBidiSession(
@@ -76,24 +77,23 @@ func (s *bidiSession) runReadLoop() {
 
 func (s *bidiSession) closeWithNotify(err error) {
 	// Best-effort close notification without blocking shutdown/failover on a stalled peer:
-	// skip sending if sendMu is already held by a blocked SendMsg, and bound SendMsg time
-	// so s.close(err) always runs promptly to cancel/close the underlying transport.
-	if !s.closed.Load() && s.sendMu.TryLock() {
-		if !s.closed.Load() && !s.sendClosed {
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				defer s.sendMu.Unlock()
+	// wait up to closeNotifyTimeout for sendMu and SendMsg so brief response contention does
+	// not drop the close frame, while always running s.close(err) promptly on a wedged peer.
+	if s.closeNotified.CompareAndSwap(false, true) && !s.closed.Load() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.sendMu.Lock()
+			defer s.sendMu.Unlock()
+			if !s.closed.Load() && !s.sendClosed {
 				_ = s.stream.SendMsg(&sessionMessage{Kind: messageKindClose})
-			}()
-			timer := time.NewTimer(closeNotifyTimeout)
-			select {
-			case <-done:
-				timer.Stop()
-			case <-timer.C:
 			}
-		} else {
-			s.sendMu.Unlock()
+		}()
+		timer := time.NewTimer(closeNotifyTimeout)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 	s.close(err)
@@ -150,6 +150,31 @@ func (s *bidiSession) send(msg *sessionMessage) error {
 		return s.getCloseErr()
 	}
 	return s.stream.SendMsg(msg)
+}
+
+func (s *bidiSession) sendWithContext(ctx context.Context, msg *sessionMessage) error {
+	if s.closed.Load() {
+		return s.getCloseErr()
+	}
+	if ctx == nil {
+		return s.send(msg)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.send(msg)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-s.closedCh:
+		return s.getCloseErr()
+	case <-ctx.Done():
+		s.close(ctx.Err())
+		return ctx.Err()
+	}
 }
 
 func (s *bidiSession) removePending(id uint64) {
@@ -231,6 +256,9 @@ func (s *bidiSession) readLoop() {
 			} else {
 				s.close(err)
 			}
+			return
+		}
+		if s.closed.Load() {
 			return
 		}
 

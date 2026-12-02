@@ -27,6 +27,7 @@ const (
 	defaultDeregisterTimeout       = 5 * time.Second
 	defaultMembershipWatchInterval = time.Second
 	defaultBarrierPollInterval     = 200 * time.Millisecond
+	maxSubdocDeleteOps             = 16
 	_type                          = "instance"
 	_heartbeatPath                 = "heartbeatTime"
 	_releasedEpochPath             = "releasedEpoch"
@@ -214,6 +215,17 @@ func instanceIDString(inst Instance) string {
 	return *inst.ID
 }
 
+func isCasMismatchErr(err error) bool {
+	if errors.Is(err, gocbcore.ErrCasMismatch) {
+		return true
+	}
+	var kvErr *gocbcore.KeyValueError
+	if errors.As(err, &kvErr) {
+		return kvErr.StatusCode == memd.StatusKeyExists
+	}
+	return false
+}
+
 func pruneDeadPaths(
 	ctx context.Context,
 	agent *gocbcore.Agent,
@@ -221,43 +233,27 @@ func pruneDeadPaths(
 	collectionName string,
 	docID []byte,
 	deadIDs []string,
+	cas gocbcore.Cas,
 ) error {
 	if len(deadIDs) == 0 {
 		return nil
 	}
 
-	deleteOne := func(id string) error {
-		err := deletePathFn(ctx, agent, scopeName, collectionName, docID, []byte(id))
-		if isBenignDeleteErr(err) {
-			return nil
-		}
-		return err
-	}
-
-	if len(deadIDs) == 1 {
-		return deleteOne(deadIDs[0])
-	}
-
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	for _, id := range deadIDs {
-		wg.Add(1)
-		go func(deadID string) {
-			defer wg.Done()
-			if err := deleteOne(deadID); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
+	curCas := cas
+	for start := 0; start < len(deadIDs); start += maxSubdocDeleteOps {
+		end := min(start+maxSubdocDeleteOps, len(deadIDs))
+		nextCas, err := deletePathsWithCasFn(ctx, agent, scopeName, collectionName, docID, deadIDs[start:end], curCas)
+		if err != nil {
+			if isBenignDeleteErr(err) {
+				continue
 			}
-		}(id)
+			return err
+		}
+		if nextCas != 0 {
+			curCas = nextCas
+		}
 	}
-	wg.Wait()
-	return firstErr
+	return nil
 }
 
 func (h *cbMembership) setInfo(model *membership.Model) {
@@ -755,8 +751,15 @@ func (h *cbMembership) monitor() {
 
 	pruned := len(deadIDs) > 0
 	if pruned {
-		err = pruneDeadPaths(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, deadIDs)
+		err = pruneDeadPaths(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, deadIDs, data.Cas)
 		if err != nil {
+			if isCasMismatchErr(err) {
+				// Another member refreshed its heartbeat or modified the membership doc;
+				// abort pruning and re-read fresh state before declaring any peer dead.
+				h.lastIndexCas = 0
+				h.triggerMonitor()
+				return
+			}
 			h.incErrorIfActive(&h.metricErrorPrune)
 			logger.Log.Error("error while pruning dead instances", "error", err)
 			return
@@ -833,6 +836,7 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 	memberIDs := sortedInstanceIDs(instances)
 	epoch := computeCBTopologyEpoch(effectiveStrategy, instances)
 
+	forced := h.forceRebalance.Swap(false)
 	newInfo := &membership.Model{
 		MemberNumber:       selfOrder,
 		TotalMembers:       len(instances),
@@ -840,9 +844,9 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 		MemberIDs:          memberIDs,
 		Epoch:              epoch,
 		AssignmentStrategy: effectiveStrategy,
+		ForceFullRebalance: forced,
 	}
 
-	forced := h.forceRebalance.Swap(false)
 	changed := forced || newInfo.IsChanged(h.getInfo())
 	if changed {
 		// Publish info BEFORE waking barrier waiters so any goroutine woken from

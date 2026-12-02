@@ -52,14 +52,29 @@ func buildLabelPatch(key string, value any) ([]byte, error) {
 	return json.Marshal(patch)
 }
 
+type contextLabelClient interface {
+	AddLabelWithContext(ctx context.Context, key string, value string)
+	RemoveLabelWithContext(ctx context.Context, key string)
+}
+
 func (le *client) AddLabel(key string, value string) {
+	le.AddLabelWithContext(context.Background(), key, value)
+}
+
+func (le *client) AddLabelWithContext(baseCtx context.Context, key string, value string) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
 	payload, err := buildLabelPatch(key, value)
 	if err != nil {
 		logger.Log.Error("failed to marshal add label patch", "error", err)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultK8sCallTimeout)
+	ctx, cancel := context.WithTimeout(baseCtx, defaultK8sCallTimeout)
 	defer cancel()
 
 	_, err = le.clientSet.CoreV1().Pods(le.namespace).Patch(
@@ -69,19 +84,29 @@ func (le *client) AddLabel(key string, value string) {
 		payload,
 		metaV1.PatchOptions{},
 	)
-	if err != nil {
+	if err != nil && baseCtx.Err() == nil {
 		logger.Log.Error("failed to add label", "error", err)
 	}
 }
 
 func (le *client) RemoveLabel(key string) {
+	le.RemoveLabelWithContext(context.Background(), key)
+}
+
+func (le *client) RemoveLabelWithContext(baseCtx context.Context, key string) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
 	payload, err := buildLabelPatch(key, nil)
 	if err != nil {
 		logger.Log.Error("failed to marshal remove label patch", "error", err)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultK8sCallTimeout)
+	ctx, cancel := context.WithTimeout(baseCtx, defaultK8sCallTimeout)
 	defer cancel()
 
 	_, err = le.clientSet.CoreV1().Pods(le.namespace).Patch(
@@ -91,7 +116,7 @@ func (le *client) RemoveLabel(key string) {
 		payload,
 		metaV1.PatchOptions{},
 	)
-	if err != nil {
+	if err != nil && baseCtx.Err() == nil {
 		logger.Log.Error("failed to remove label", "error", err)
 	}
 }

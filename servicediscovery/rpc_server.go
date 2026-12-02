@@ -110,6 +110,19 @@ func validateRebalancePayload(memberNumber int, totalMembers int) error {
 	return nil
 }
 
+func validateRebalanceMessage(req *sessionMessage) error {
+	if req == nil {
+		return errors.New("invalid rebalance payload: nil request")
+	}
+	if err := validateRebalancePayload(int(req.MemberNumber), int(req.TotalMembers)); err != nil {
+		return err
+	}
+	if len(req.MemberIDs) > config.MaxTotalMembers {
+		return fmt.Errorf("invalid rebalance payload: memberIDs count=%d exceeds max %d", len(req.MemberIDs), config.MaxTotalMembers)
+	}
+	return nil
+}
+
 func (rh *Handler) Register(payload Register, reply *bool) error {
 	if err := isValidRegisterIdentity(rh.myIdentity, payload.Identity); err != nil {
 		*reply = false
@@ -197,7 +210,7 @@ func (s *server) handleStreamRequest(
 	case messageKindRebalanceRequest:
 		return s.handleRebalanceRequest(req)
 	case messageKindReleasedReport:
-		s.handleReleasedReport(req, stateMu, registeredService)
+		s.handleReleasedReport(sess, req, stateMu, registeredService)
 		return nil
 	case messageKindUnspecified, messageKindPingResponse, messageKindRegisterResponse,
 		messageKindRebalanceResponse, messageKindClose, messageKindBarrierReady:
@@ -292,7 +305,7 @@ func (s *server) handleRegisterRequest(
 }
 
 func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
-	if err := validateRebalancePayload(int(req.MemberNumber), int(req.TotalMembers)); err != nil {
+	if err := validateRebalanceMessage(req); err != nil {
 		return &sessionMessage{
 			Kind:  messageKindRebalanceResponse,
 			From:  s.handler.myIdentity,
@@ -303,9 +316,16 @@ func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
 	if s.handler.serviceDiscovery != nil {
 		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
 			if !sd.amILeader.Load() {
-				leader := sd.getLeader()
-				if leader == nil || req.From == nil || req.From.Name == "" || leader.Name == req.From.Name {
-					applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+				leader, everAssigned := sd.getLeaderState()
+				switch {
+				case leader != nil:
+					if req.From != nil && req.From.Name != "" && leader.Name == req.From.Name {
+						applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+					}
+				case !everAssigned:
+					if req.From != nil && req.From.Name != "" {
+						applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+					}
 				}
 			}
 		} else {
@@ -320,6 +340,7 @@ func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
 }
 
 func (s *server) handleReleasedReport(
+	sess *bidiSession,
 	req *sessionMessage,
 	stateMu *sync.Mutex,
 	registeredService **Service,
@@ -328,20 +349,18 @@ func (s *server) handleReleasedReport(
 		return
 	}
 	stateMu.Lock()
+	if sess != nil && sess.isClosed() {
+		stateMu.Unlock()
+		return
+	}
 	svc := *registeredService
 	stateMu.Unlock()
 
-	peerName := ""
-	if svc != nil {
-		peerName = svc.Name
-	} else if req.From != nil {
-		peerName = req.From.Name
-	}
-	if peerName == "" {
+	if svc == nil || svc.Name == "" {
 		return
 	}
 	if reporter, ok := s.handler.serviceDiscovery.(peerReleasedReporter); ok {
-		reporter.onPeerReleased(peerName, req.Epoch)
+		reporter.onPeerReleased(svc.Name, req.Epoch)
 	}
 }
 
@@ -513,14 +532,24 @@ func (sc *streamClient) IsConnected() bool {
 }
 
 func (sc *streamClient) request(req *sessionMessage, opName string) error {
+	return sc.requestContext(context.Background(), req, opName)
+}
+
+func (sc *streamClient) requestContext(baseCtx context.Context, req *sessionMessage, opName string) error {
 	if !sc.IsConnected() {
 		return errSessionClosed
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return err
 	}
 	timeout := sc.callTimeout
 	if timeout <= 0 {
 		timeout = defaultStreamClientTimout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
 	defer cancel()
 
 	resp, err := sc.session.request(ctx, req, opName)
@@ -570,7 +599,18 @@ func (sc *streamClient) RebalanceTopology(
 	epoch uint64,
 	strategy string,
 ) error {
-	return sc.request(&sessionMessage{
+	return sc.RebalanceTopologyContext(context.Background(), memberNumber, totalMembers, memberIDs, epoch, strategy)
+}
+
+func (sc *streamClient) RebalanceTopologyContext(
+	ctx context.Context,
+	memberNumber int,
+	totalMembers int,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) error {
+	return sc.requestContext(ctx, &sessionMessage{
 		Kind:               messageKindRebalanceRequest,
 		From:               sc.myIdentity,
 		MemberNumber:       int32(memberNumber),
@@ -582,10 +622,20 @@ func (sc *streamClient) RebalanceTopology(
 }
 
 func (sc *streamClient) NotifyBarrierReady(epoch uint64) error {
+	timeout := sc.callTimeout
+	if timeout <= 0 {
+		timeout = defaultStreamClientTimout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return sc.NotifyBarrierReadyContext(ctx, epoch)
+}
+
+func (sc *streamClient) NotifyBarrierReadyContext(ctx context.Context, epoch uint64) error {
 	if !sc.IsConnected() {
 		return errSessionClosed
 	}
-	return sc.session.send(&sessionMessage{
+	return sc.session.sendWithContext(ctx, &sessionMessage{
 		Kind:  messageKindBarrierReady,
 		From:  sc.myIdentity,
 		Epoch: epoch,

@@ -501,13 +501,19 @@ func TestLeaderElector_DelayedOnNewLeaderCannotDemoteLeader(t *testing.T) {
 	defer runCancel()
 	callbacks := le.buildCallbacks(runCtx)
 
-	// Start OnNewLeader in a goroutine and pause it inside AddLabel("role", "follower").
+	// Start OnNewLeader in a goroutine: OnBecomeFollower must fire IMMEDIATELY
+	// before AddLabel("role", "follower") finishes (never blocked on K8s API PATCH).
 	newLeaderDone := make(chan struct{})
 	go func() {
 		defer close(newLeaderDone)
 		callbacks.OnNewLeader(otherID.String())
 	}()
 	<-enteredFollowerLabel
+	select {
+	case <-handler.becameFollower:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnBecomeFollower to run immediately before blocking AddLabel finishes")
+	}
 
 	// While OnNewLeader is blocked on the network PATCH, this pod wins leadership!
 	leaseCtx, leaseCancel := context.WithCancel(runCtx)
@@ -520,12 +526,13 @@ func TestLeaderElector_DelayedOnNewLeaderCannotDemoteLeader(t *testing.T) {
 		t.Fatal("expected OnBecomeLeader to be invoked")
 	}
 
-	// Unblock the delayed OnNewLeader goroutine; it must NOT demote the leader.
+	// Unblock the delayed OnNewLeader goroutine; it must NOT demote the leader again
+	// and must restore the "leader" role label.
 	close(releaseFollowerLabel)
 	<-newLeaderDone
 
-	if handler.followerCount.Load() != 0 {
-		t.Fatalf("delayed OnNewLeader demoted leader: followerCount=%d", handler.followerCount.Load())
+	if handler.followerCount.Load() != 1 {
+		t.Fatalf("delayed OnNewLeader demoted leader after promotion: followerCount=%d, want 1", handler.followerCount.Load())
 	}
 	fc.mu.Lock()
 	role := fc.labels["role"]
@@ -744,4 +751,73 @@ func TestKubernetes_EdgeBranches(t *testing.T) {
 
 	le.Close()
 	le.Run(context.Background()) // must return immediately when already closed
+}
+
+type contextFakeK8sClient struct {
+	*fakeK8sClient
+	onAddCtx func(ctx context.Context, key, value string)
+}
+
+func (f *contextFakeK8sClient) AddLabelWithContext(ctx context.Context, key, value string) {
+	if f.onAddCtx != nil {
+		f.onAddCtx(ctx, key, value)
+	}
+}
+
+func (f *contextFakeK8sClient) RemoveLabelWithContext(ctx context.Context, key string) {
+	if f.onAddCtx != nil {
+		f.onAddCtx(ctx, key, "")
+	}
+}
+
+func TestLeaderElector_CloseCancelsInFlightLabelPatch(t *testing.T) {
+	myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+	entered := make(chan struct{})
+	canceled := make(chan struct{})
+	var once sync.Once
+
+	fc := &contextFakeK8sClient{
+		fakeK8sClient: &fakeK8sClient{cs: fake.NewSimpleClientset(), id: myID, labels: map[string]string{}},
+		onAddCtx: func(ctx context.Context, key, _ string) {
+			if key == "member" {
+				once.Do(func() { close(entered) })
+				<-ctx.Done()
+				close(canceled)
+			}
+		},
+	}
+	bus := EventBus.New()
+	cfg := &config.Dcp{
+		LeaderElection: config.LeaderElection{
+			Config: map[string]string{
+				config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+				config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+			},
+		},
+	}
+	le := NewLeaderElector(fc, cfg, myID, &fakeLeaderHandler{
+		becameLeader:   make(chan struct{}, 1),
+		resignedLeader: make(chan struct{}, 1),
+		becameFollower: make(chan *models.Identity, 1),
+	}, bus)
+
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{MemberNumber: 1, TotalMembers: 2})
+	<-entered
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		le.Close()
+	}()
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected Close() to cancel in-flight member label PATCH context")
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close() hung waiting for member label worker")
+	}
 }

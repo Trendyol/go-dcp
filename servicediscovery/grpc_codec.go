@@ -2,7 +2,9 @@ package servicediscovery
 
 import (
 	"fmt"
+	"math"
 
+	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/mem"
@@ -245,11 +247,22 @@ func consumeSessionVarint(num protowire.Number, raw []byte, msg *sessionMessage)
 	case 1:
 		msg.RequestID = v
 	case 2:
+		if v > math.MaxUint32 {
+			return 0, fmt.Errorf("session field 2: value %d overflows uint32", v)
+		}
 		msg.Kind = messageKind(v)
 	case 5:
-		msg.MemberNumber = int32(v)
+		i64 := int64(v)
+		if i64 < math.MinInt32 || i64 > math.MaxInt32 {
+			return 0, fmt.Errorf("session field 5: value %d overflows int32", v)
+		}
+		msg.MemberNumber = int32(i64)
 	case 6:
-		msg.TotalMembers = int32(v)
+		i64 := int64(v)
+		if i64 < math.MinInt32 || i64 > math.MaxInt32 {
+			return 0, fmt.Errorf("session field 6: value %d overflows int32", v)
+		}
+		msg.TotalMembers = int32(i64)
 	case 7:
 		msg.OK = v != 0
 	case 10:
@@ -268,6 +281,9 @@ func consumeSessionString(num protowire.Number, raw []byte, msg *sessionMessage)
 	case 8:
 		msg.Error = v
 	case 9:
+		if len(msg.MemberIDs) >= config.MaxTotalMembers {
+			return 0, fmt.Errorf("session field 9: member_ids count exceeds max %d", config.MaxTotalMembers)
+		}
 		msg.MemberIDs = append(msg.MemberIDs, v)
 	case 11:
 		msg.AssignmentStrategy = v
@@ -279,8 +295,14 @@ func consumeSessionString(num protowire.Number, raw []byte, msg *sessionMessage)
 func consumeSessionField(num protowire.Number, typ protowire.Type, raw []byte, msg *sessionMessage) (int, error) {
 	switch num {
 	case 1, 2, 5, 6, 7, 10:
+		if typ != protowire.VarintType {
+			return 0, fmt.Errorf("session field %d: unexpected wire type %d", num, typ)
+		}
 		return consumeSessionVarint(num, raw, msg)
 	case 3, 4:
+		if typ != protowire.BytesType {
+			return 0, fmt.Errorf("session field %d: unexpected wire type %d", num, typ)
+		}
 		sub, m := protowire.ConsumeBytes(raw)
 		if m < 0 {
 			return 0, protowire.ParseError(m)
@@ -296,6 +318,9 @@ func consumeSessionField(num protowire.Number, typ protowire.Type, raw []byte, m
 		}
 		return m, nil
 	case 8, 9, 11:
+		if typ != protowire.BytesType {
+			return 0, fmt.Errorf("session field %d: unexpected wire type %d", num, typ)
+		}
 		return consumeSessionString(num, raw, msg)
 	default:
 		m := protowire.ConsumeFieldValue(num, typ, raw)

@@ -1508,3 +1508,365 @@ func TestRPCServerAndClient_EdgeHandlerAndGuardBranches(t *testing.T) {
 		t.Fatal("expected error for closed rpc client")
 	}
 }
+
+type blockingRebalanceClient struct {
+	mockRPCClient
+	onRebalanceCtx func(ctx context.Context) error
+	onBarrierCtx   func(ctx context.Context, epoch uint64) error
+	onReleaseCtx   func(ctx context.Context, epoch uint64) error
+	onRegister     func() error
+}
+
+func (b *blockingRebalanceClient) RebalanceTopologyContext(
+	ctx context.Context, _, _ int, _ []string, _ uint64, _ string,
+) error {
+	if b.onRebalanceCtx != nil {
+		return b.onRebalanceCtx(ctx)
+	}
+	return nil
+}
+
+func (b *blockingRebalanceClient) NotifyBarrierReadyContext(ctx context.Context, epoch uint64) error {
+	if b.onBarrierCtx != nil {
+		return b.onBarrierCtx(ctx, epoch)
+	}
+	return nil
+}
+
+func (b *blockingRebalanceClient) ReportReleasedContext(ctx context.Context, epoch uint64) error {
+	if b.onReleaseCtx != nil {
+		return b.onReleaseCtx(ctx, epoch)
+	}
+	return nil
+}
+
+func (b *blockingRebalanceClient) Register() error {
+	if b.onRegister != nil {
+		return b.onRegister()
+	}
+	return b.mockRPCClient.Register()
+}
+
+type stalledSendStream struct {
+	sendEntered chan struct{}
+	releaseSend chan struct{}
+	once        sync.Once
+}
+
+func (s *stalledSendStream) SendMsg(_ any) error {
+	s.once.Do(func() { close(s.sendEntered) })
+	<-s.releaseSend
+	return nil
+}
+
+func (s *stalledSendStream) RecvMsg(_ any) error {
+	<-s.releaseSend
+	return errors.New("closed")
+}
+
+func TestServiceDiscovery_ConcurrentTopologyBroadcastDoesNotBlockHealthyPeers(t *testing.T) {
+	bus := EventBus.New()
+	sd := NewServiceDiscovery(&config.Dcp{}, bus).(*serviceDiscovery)
+	sd.SetSelfIdentity("leader-0")
+	sd.BeLeader()
+
+	stalledStarted := make(chan struct{})
+	stalledCanceled := make(chan struct{})
+	healthyDone := make(chan struct{})
+
+	stalledCli := &blockingRebalanceClient{
+		mockRPCClient: mockRPCClient{connected: true},
+		onRebalanceCtx: func(ctx context.Context) error {
+			close(stalledStarted)
+			<-ctx.Done()
+			close(stalledCanceled)
+			return ctx.Err()
+		},
+	}
+	healthyCli := &blockingRebalanceClient{
+		mockRPCClient: mockRPCClient{connected: true},
+		onRebalanceCtx: func(_ context.Context) error {
+			close(healthyDone)
+			return nil
+		},
+	}
+
+	svc1 := NewService(stalledCli, "follower-1", 1)
+	svc1.AssignmentStrategy = config.VBucketAssignmentConsistent
+	svc2 := NewService(healthyCli, "follower-2", 2)
+	svc2.AssignmentStrategy = config.VBucketAssignmentConsistent
+	sd.Add(svc1)
+	sd.Add(svc2)
+
+	stepDone := make(chan struct{})
+	go func() {
+		defer close(stepDone)
+		sd.monitorStep()
+	}()
+
+	<-stalledStarted
+	select {
+	case <-healthyDone:
+	case <-time.After(time.Second):
+		t.Fatal("stalled follower-1 blocked healthy follower-2 from receiving RebalanceTopology")
+	}
+
+	// DontBeLeader must immediately cancel in-flight stalled follower RPCs.
+	sd.DontBeLeader()
+	select {
+	case <-stalledCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("DontBeLeader did not cancel in-flight RebalanceTopologyContext")
+	}
+	select {
+	case <-stepDone:
+	case <-time.After(time.Second):
+		t.Fatal("monitorStep hung after DontBeLeader")
+	}
+}
+
+func TestServiceDiscovery_MarkReleasedAndBroadcastBarrierHonorContext(t *testing.T) {
+	// 1. bidiSession.sendWithContext unblocks promptly on ctx deadline and closes stalled session.
+	releaseSend := make(chan struct{})
+	defer close(releaseSend)
+	stalled := &stalledSendStream{sendEntered: make(chan struct{}), releaseSend: releaseSend}
+	sess := newBidiSession(stalled, nil, nil, nil)
+
+	c := &client{myIdentity: &models.Identity{Name: "f1"}, session: sess, connected: true}
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	sd.AssignLeader(NewService(c, "leader-0", 1))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := sd.MarkReleased(ctx, 99)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from MarkReleased on stalled send, got %v", err)
+	}
+	if !sess.isClosed() {
+		t.Fatal("expected stalled session to be closed after sendWithContext timeout")
+	}
+
+	// 2. Leader broadcastBarrierReady fans out concurrently and doesn't block healthy peers on a stalled peer.
+	leaderSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	leaderSD.BeLeader()
+	healthyNotified := make(chan struct{})
+	stalledBarrierCli := &blockingRebalanceClient{
+		mockRPCClient: mockRPCClient{connected: true},
+		onBarrierCtx: func(ctx context.Context, _ uint64) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	healthyBarrierCli := &blockingRebalanceClient{
+		mockRPCClient: mockRPCClient{connected: true},
+		onBarrierCtx: func(_ context.Context, _ uint64) error {
+			close(healthyNotified)
+			return nil
+		},
+	}
+	leaderSD.Add(NewService(stalledBarrierCli, "f-stalled", 1))
+	leaderSD.Add(NewService(healthyBarrierCli, "f-healthy", 2))
+
+	doneBroadcast := make(chan struct{})
+	go func() {
+		defer close(doneBroadcast)
+		leaderSD.broadcastBarrierReady(777)
+	}()
+	select {
+	case <-healthyNotified:
+	case <-time.After(time.Second):
+		t.Fatal("stalled follower blocked healthy follower in broadcastBarrierReady")
+	}
+	leaderSD.DontBeLeader()
+	select {
+	case <-doneBroadcast:
+	case <-time.After(time.Second):
+		t.Fatal("broadcastBarrierReady did not abort promptly on DontBeLeader")
+	}
+}
+
+func TestServiceDiscovery_ReconnectFenceResetBeforeRegisterAndNoResurrectClosedClient(t *testing.T) {
+	// 1. Stale session incoming rebalance is ignored once client has moved to a new session.
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 4)
+	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) { modelsCh <- m })
+	sd := NewServiceDiscovery(&config.Dcp{}, bus).(*serviceDiscovery)
+	oldSess := newBidiSession(nil, nil, nil, nil)
+	newSess := newBidiSession(nil, nil, nil, nil)
+	cli := &client{myIdentity: &models.Identity{Name: "f1"}, serviceDiscovery: sd, session: newSess, connected: true}
+	sd.AssignLeader(NewService(cli, "leader-0", 1))
+
+	if resp := cli.handleIncomingRequest(oldSess, &sessionMessage{
+		Kind: messageKindRebalanceRequest, MemberNumber: 2, TotalMembers: 2,
+	}); resp != nil {
+		t.Fatalf("expected stale session rebalance request to be ignored, got %+v", resp)
+	}
+	select {
+	case m := <-modelsCh:
+		t.Fatalf("stale session published membership model: %+v", m)
+	default:
+	}
+
+	// 2. reassignLeaderService resets s.info & barrier BEFORE Register, and sets ForceFullRebalance.
+	fBus := EventBus.New()
+	fModels := make(chan *membership.Model, 4)
+	_ = fBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) { fModels <- m })
+	fSD := NewServiceDiscovery(&config.Dcp{}, fBus).(*serviceDiscovery)
+
+	var rCli *blockingRebalanceClient
+	rCli = &blockingRebalanceClient{
+		mockRPCClient: mockRPCClient{connected: true, pingErr: errors.New("drop")},
+		onRegister: func() error {
+			// Leader pushes topology immediately during/after Register; must NOT be wiped!
+			fSD.setFollowerTopologyInfo(rCli, &membership.Model{
+				MemberNumber:       2,
+				TotalMembers:       2,
+				MemberID:           "f1",
+				MemberIDs:          []string{"f1", "leader-0"},
+				Epoch:              555,
+				AssignmentStrategy: config.VBucketAssignmentConsistent,
+			})
+			return nil
+		},
+	}
+	fSD.AssignLeader(NewService(rCli, "leader-0", 1))
+	fSD.checkLeaderAndServices()
+
+	select {
+	case m := <-fModels:
+		if m.Epoch != 555 || !m.ForceFullRebalance {
+			t.Fatalf("expected post-reconnect model Epoch=555 ForceFullRebalance=true, got %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected topology pushed during Register to survive reconnect")
+	}
+	fSD.infoMu.Lock()
+	savedInfo := fSD.info
+	fSD.infoMu.Unlock()
+	if savedInfo == nil || savedInfo.Epoch != 555 {
+		t.Fatalf("expected fSD.info to retain topology pushed during Register, got %+v", savedInfo)
+	}
+
+	// 3. Permanently closed client refuses Reconnect and Close aborts in-flight ReconnectContext.
+	cClosed := &client{
+		targetIdentity: &models.Identity{IP: "192.0.2.1", Name: "unreachable"},
+		port:           1,
+		dialTimeout:    5 * time.Second,
+		dialRetryDelay: 5 * time.Second,
+	}
+	_ = cClosed.Close()
+	if err := cClosed.Reconnect(); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error from Reconnect after Close, got %v", err)
+	}
+
+	cAbort := &client{
+		targetIdentity: &models.Identity{IP: "192.0.2.1", Name: "unreachable"},
+		port:           1,
+		dialTimeout:    5 * time.Second,
+		dialRetryDelay: 5 * time.Second,
+	}
+	doneReconn := make(chan error, 1)
+	go func() {
+		doneReconn <- cAbort.ReconnectContext(context.Background())
+	}()
+	time.Sleep(25 * time.Millisecond)
+	_ = cAbort.Close()
+	select {
+	case err := <-doneReconn:
+		if err == nil {
+			t.Fatal("expected error when Close aborts in-flight ReconnectContext")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close() did not abort in-flight ReconnectContext promptly")
+	}
+}
+
+func TestServiceDiscovery_ServerFencingInstanceEpochAndCodecValidation(t *testing.T) {
+	// 1. handleReleasedReport ignores unregistered or closed sessions (no req.From spoofing).
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	sd.SetSelfIdentity("leader-0")
+	sd.BeLeader()
+	sd.updateLeaderTopology(sd.leaderTerm.Load(), 100, []string{"f1", "leader-0"}, []string{"f1"}, false)
+
+	s := &server{handler: &Handler{myIdentity: &models.Identity{Name: "leader-0"}, serviceDiscovery: sd}}
+	var stateMu sync.Mutex
+	var regSvc *Service
+	sess := newBidiSession(nil, nil, nil, nil)
+	s.handleReleasedReport(sess, &sessionMessage{
+		Kind:  messageKindReleasedReport,
+		From:  &models.Identity{Name: "f1"},
+		Epoch: 100,
+	}, &stateMu, &regSvc)
+	sd.barrierMu.Lock()
+	gotEpoch := sd.peerReleasedEpochs["f1"]
+	sd.barrierMu.Unlock()
+	if gotEpoch != 0 {
+		t.Fatalf("unregistered session must not record peer release, got epoch=%d", gotEpoch)
+	}
+
+	// 2. handleRebalanceRequest rejects requests when leaderEverAssigned && leader == nil or empty From.
+	fBus := EventBus.New()
+	fModels := make(chan *membership.Model, 4)
+	_ = fBus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) { fModels <- m })
+	fSD := NewServiceDiscovery(&config.Dcp{}, fBus).(*serviceDiscovery)
+	fSD.AssignLeader(NewService(&mockRPCClient{connected: true}, "leader-1", 1))
+	fSD.RemoveLeader()
+
+	fs := &server{handler: &Handler{myIdentity: &models.Identity{Name: "f1"}, serviceDiscovery: fSD}}
+	_ = fs.handleRebalanceRequest(&sessionMessage{
+		Kind:         messageKindRebalanceRequest,
+		From:         &models.Identity{Name: "leader-1"},
+		MemberNumber: 1,
+		TotalMembers: 2,
+	})
+	_ = fs.handleRebalanceRequest(&sessionMessage{
+		Kind:         messageKindRebalanceRequest,
+		MemberNumber: 1,
+		TotalMembers: 2,
+	})
+	select {
+	case m := <-fModels:
+		t.Fatalf("expected post-RemoveLeader/empty-From rebalance requests to be ignored, got %+v", m)
+	default:
+	}
+
+	// 3. Two leader instances with identical pod name and term produce distinct non-ABA epochs.
+	sdA := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	sdB := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	_, keysA, _ := sdA.buildLeaderTopologyKeys("dcp-0", 1, nil)
+	_, keysB, _ := sdB.buildLeaderTopologyKeys("dcp-0", 1, nil)
+	epochA := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, keysA)
+	epochB := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, keysB)
+	if epochA == epochB {
+		t.Fatalf("restarted StatefulSet leader with same name+term produced identical ABA epoch %d", epochA)
+	}
+
+	// 4. Codec validates wire types, rejects int32/uint32 overflow truncation, and caps MemberIDs.
+	var msg sessionMessage
+	badWire := protowire.AppendTag(nil, 1, protowire.BytesType)
+	badWire = protowire.AppendString(badWire, "not-a-varint")
+	if err := unmarshalSessionMessage(badWire, &msg); err == nil {
+		t.Fatal("expected error for mismatched wire type on varint field")
+	}
+
+	badMemberOverflow := protowire.AppendTag(nil, 5, protowire.VarintType)
+	badMemberOverflow = protowire.AppendVarint(badMemberOverflow, (uint64(1)<<32)+1)
+	if err := unmarshalSessionMessage(badMemberOverflow, &msg); err == nil {
+		t.Fatal("expected error for int32 overflow truncation on MemberNumber")
+	}
+
+	badKindOverflow := protowire.AppendTag(nil, 2, protowire.VarintType)
+	badKindOverflow = protowire.AppendVarint(badKindOverflow, (uint64(1)<<32)+1)
+	if err := unmarshalSessionMessage(badKindOverflow, &msg); err == nil {
+		t.Fatal("expected error for uint32 overflow on Kind")
+	}
+
+	var tooManyMembers []byte
+	for range config.MaxTotalMembers + 1 {
+		tooManyMembers = protowire.AppendTag(tooManyMembers, 9, protowire.BytesType)
+		tooManyMembers = protowire.AppendString(tooManyMembers, "p")
+	}
+	if err := unmarshalSessionMessage(tooManyMembers, &msg); err == nil {
+		t.Fatal("expected error when MemberIDs exceeds config.MaxTotalMembers")
+	}
+}

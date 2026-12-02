@@ -109,6 +109,12 @@ type VBucketDiscoveryMetric struct {
 }
 
 func (s *vBucketDiscovery) Get() []uint16 {
+	select {
+	case <-s.closedCh:
+		return nil
+	default:
+	}
+
 	receivedInfo := s.membership.GetInfo()
 	if receivedInfo == nil || receivedInfo.TotalMembers < 1 || receivedInfo.TotalMembers > config.MaxTotalMembers ||
 		receivedInfo.MemberNumber < 1 || receivedInfo.MemberNumber > receivedInfo.TotalMembers {
@@ -265,12 +271,25 @@ func (s *vBucketDiscovery) Closed() <-chan struct{} {
 	return s.closedCh
 }
 
-func (s *vBucketDiscovery) Close() {
+// CancelWait unblocks any barrier/open waits without deregistering from membership.
+func (s *vBucketDiscovery) CancelWait() {
 	s.closeOnce.Do(func() {
 		if s.closedCh != nil {
 			close(s.closedCh)
 		}
 	})
+}
+
+// HasAppliedAssignment reports whether Get() has already received an assignment.
+func (s *vBucketDiscovery) HasAppliedAssignment() bool {
+	s.mu.RLock()
+	applied := s.lastAppliedInfo != nil
+	s.mu.RUnlock()
+	return applied
+}
+
+func (s *vBucketDiscovery) Close() {
+	s.CancelWait()
 	s.membership.Close()
 	logger.Log.Debug("vbucket discovery closed")
 }

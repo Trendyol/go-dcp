@@ -2983,3 +2983,241 @@ func TestStream_FiniteModeEndTimeStartupOvershootAndPrefetchDrain(t *testing.T) 
 		t.Fatalf("expected queued prefetch event to drain before finish, delivered=%d", delivered.Load())
 	}
 }
+
+func TestStream_StalePostResetAckRollbackResetAndDirtyMetaRace(t *testing.T) {
+	// 1. Stale async AckToken after pendingAcks.reset() (e.g. rebalance) must NOT
+	// bypass tracking and jump the checkpoint past unacked events.
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](4)
+	dirtyOffsets := wrapper.CreateConcurrentSwissMap[uint16, bool](4)
+	offsets.Store(0, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 0, EndSeqNo: 50},
+		VbUUID:         100,
+		SeqNo:          50,
+		LatestSeqNo:    200,
+	})
+	dirtyOffsets.Store(0, false)
+
+	var savedTok models.AckToken
+	var gotTok bool
+	st := &stream{
+		config:             &config.Dcp{},
+		offsets:            offsets,
+		dirtyOffsets:       dirtyOffsets,
+		offsetTable:        initOffsetTable(4, offsets, dirtyOffsets),
+		assignedVBs:        []bool{true, false, false, false},
+		pendingAcks:        newPendingAckState(),
+		typedConsumer:      &fnTypedConsumer{onMut: func(ev *models.MutationEvent) bool { savedTok = ev.AckToken(); gotTok = true; return false }},
+		processLatencyHist: newLatencyHistogram(ProcessLatencyBucketsSeconds, processLatencyBoundsNs),
+		dcpLatencyHist:     newLatencyHistogram(DcpLatencyBucketsSeconds, dcpLatencyBoundsNs),
+	}
+
+	ev100 := &models.MutationEvent{
+		DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 100, Key: []byte("doc100")},
+		Offset:      models.EventOffset{VbUUID: 100, SeqNo: 100, StartSeqNo: 51, EndSeqNo: 100},
+	}
+	st.handleTypedMutation(ev100, false)
+	// Simulate rebalance/reset clearing pendingAcks while savedTok is still held by an async worker.
+	st.pendingAcks.reset()
+	st.completeEventAckValue(0, ev100.Offset, false)
+
+	syncedOffsets, _, _ := st.GetOffsets()
+	if off, _ := syncedOffsets.Load(0); off.SeqNo != 50 {
+		t.Fatalf("stale post-reset ack jumped checkpoint from 50 to %d", off.SeqNo)
+	}
+	if !gotTok {
+		t.Fatal("expected savedTok captured")
+	}
+	_ = savedTok
+
+	// 2. onStreamOpen(RolledBack: true) resets pendingAcks and propagates clamped LatestSeqNo.
+	ev101 := &models.MutationEvent{
+		DcpMutation: gocbcore.DcpMutation{VbID: 0, SeqNo: 101, Key: []byte("doc101")},
+		Offset:      models.EventOffset{VbUUID: 100, SeqNo: 101, StartSeqNo: 100, EndSeqNo: 110},
+	}
+	st.handleTypedMutation(ev101, false)
+	st.setControlOrMetaOffsetValue(0, models.EventOffset{VbUUID: 100, SeqNo: 105, StartSeqNo: 100, EndSeqNo: 110}, true, false)
+
+	st.onStreamOpen(couchbase.StreamOpenResult{
+		VbID: 0, VbUUID: 100, SeqNo: 80, LatestSeqNo: 85, RolledBack: true,
+	})
+	// Late pre-rollback ack on same VbUUID must NOT apply 101 or deferred 105 over rolled-back 80!
+	st.completeEventAckValue(0, ev101.Offset, false)
+
+	syncedOffsets, _, _ = st.GetOffsets()
+	off0, _ := syncedOffsets.Load(0)
+	if off0.SeqNo != 80 || off0.LatestSeqNo != 85 {
+		t.Fatalf("expected rolled-back offset SeqNo=80 LatestSeqNo=85, got %+v", off0)
+	}
+	if st.pendingAcks.count() != 0 {
+		t.Fatalf("expected pendingAcks cleared on rollback, got %d", st.pendingAcks.count())
+	}
+
+	// 3. Same-VbUUID higher non-dirty metadata offset racing ahead of async ack preserves dirty=true.
+	st.UnmarkDirtyOffsets()
+	st.setOffsetValue(0, models.EventOffset{VbUUID: 100, SeqNo: 90}, false) // metadata-key non-dirty advance
+	st.setOffsetValue(0, models.EventOffset{VbUUID: 100, SeqNo: 85}, true)  // late user ack on same VbUUID
+	_, dirtyMap, anyDirty := st.GetOffsets()
+	d0, _ := dirtyMap.Load(0)
+	if !d0 || !anyDirty {
+		t.Fatalf("expected dirty=true preserved when metadata offset raced ahead of async ack: d0=%v anyDirty=%v", d0, anyDirty)
+	}
+}
+
+func TestStream_ReconcileForRebalanceRejectsSupersededEpoch(t *testing.T) {
+	const numVBs = 4
+	bus := EventBus.New()
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: config.CheckpointAutoResetEarliest},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp: config.ExternalDcp{
+			Group: config.DCPGroup{
+				Membership: config.DCPGroupMembership{
+					Type:               membership.KubernetesHaMembershipType,
+					AssignmentStrategy: config.VBucketAssignmentConsistent,
+					RebalanceDelay:     50 * time.Millisecond,
+				},
+			},
+		},
+	}
+
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](numVBs)
+	fc := &fullStreamMockClient{numVBuckets: numVBs, seqNos: seqNos}
+	vbd := NewVBucketDiscovery(fc, cfg, numVBs, bus)
+	defer vbd.Close()
+
+	e1 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a", "pod-b"})
+	e2 := membership.ComputeTopologyEpoch(config.VBucketAssignmentConsistent, []string{"pod-a"})
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+		MemberNumber: 1, TotalMembers: 2, MemberID: "pod-a",
+		MemberIDs: []string{"pod-a", "pod-b"}, Epoch: e1, AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	bus.WaitAsync()
+
+	st := NewStream(
+		fc, metadata.NewNoopMetadata(cfg, numVBs), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+		vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+	).(*stream)
+
+	st.Open()
+	defer st.StopPermanently(true)
+	initialCount := st.offsets.Count()
+
+	// Topology advances to E2 (all 4 vBuckets) before reconcileForRebalance(approvedEpoch=E1) runs.
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{
+		MemberNumber: 1, TotalMembers: 1, MemberID: "pod-a",
+		MemberIDs: []string{"pod-a"}, Epoch: e2, AssignmentStrategy: config.VBucketAssignmentConsistent,
+	})
+	bus.WaitAsync()
+
+	if superseded := st.reconcileForRebalance(e1); !superseded {
+		t.Fatal("expected reconcileForRebalance(e1) to detect superseded epoch e2")
+	}
+	if st.offsets.Count() != initialCount {
+		t.Fatalf("expected vBucket count unchanged (%d) after superseded reconcile, got %d", initialCount, st.offsets.Count())
+	}
+}
+
+type staticTestVBD struct {
+	vbIDs []uint16
+}
+
+func (v *staticTestVBD) Get() []uint16                      { return v.vbIDs }
+func (v *staticTestVBD) Close()                             {}
+func (v *staticTestVBD) GetMetric() *VBucketDiscoveryMetric { return &VBucketDiscoveryMetric{} }
+
+type panicBeforeRebalanceHandler struct {
+	models.EmptyEventHandler
+}
+
+func (*panicBeforeRebalanceHandler) BeforeRebalanceStart() {
+	panic("boom in BeforeRebalanceStart")
+}
+
+func TestStream_FilterEmptyOpenZeroVBsAndPanicRebalanceNoDeadlock(t *testing.T) {
+	t.Run("ErrDCPStreamFilterEmpty in openAllStreams marks terminal without panicking", func(t *testing.T) {
+		cfg := &config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}
+		cfg.ApplyDefaults()
+		cfg.RollbackMitigation.Disabled = true
+
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		fc := &fullStreamMockClient{
+			numVBuckets: 2,
+			seqNos:      seqNos,
+			openErr:     gocbcore.ErrDCPStreamFilterEmpty,
+		}
+		vbd := &staticTestVBD{vbIDs: []uint16{0, 1}}
+		stopCh := make(chan struct{})
+		st := NewStream(
+			fc, metadata.NewNoopMetadata(cfg, 2), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &fnLegacyConsumer{fn: func(*models.ListenerContext) {}},
+			map[uint32]string{}, stopCh, nil, tracing.NewTracerComponent(),
+		).(*stream)
+
+		st.Open()
+		select {
+		case <-stopCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected stream to terminate cleanly when all opens return ErrDCPStreamFilterEmpty")
+		}
+		st.StopPermanently(true)
+	})
+
+	t.Run("finite mode with 0 assigned vBuckets terminates immediately", func(t *testing.T) {
+		cfg := &config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}
+		cfg.ApplyDefaults()
+		cfg.Dcp.Mode = config.DcpModeFinite
+		cfg.RollbackMitigation.Disabled = true
+
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		fc := &fullStreamMockClient{numVBuckets: 2, seqNos: seqNos}
+		vbd := &staticTestVBD{vbIDs: []uint16{}}
+		stopCh := make(chan struct{})
+		st := NewStream(
+			fc, metadata.NewNoopMetadata(cfg, 2), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &fnLegacyConsumer{fn: func(*models.ListenerContext) {}},
+			map[uint32]string{}, stopCh, nil, tracing.NewTracerComponent(),
+		).(*stream)
+
+		st.Open()
+		select {
+		case <-stopCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected finite mode with 0 assigned vBuckets to terminate")
+		}
+		st.StopPermanently(true)
+	})
+
+	t.Run("panic during Rebalance releases rebalanceWg so StopPermanently never deadlocks", func(t *testing.T) {
+		cfg := &config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}
+		cfg.ApplyDefaults()
+		cfg.RollbackMitigation.Disabled = true
+		cfg.Checkpoint.Type = "manual"
+
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		fc := &fullStreamMockClient{numVBuckets: 2, seqNos: seqNos}
+		vbd := &staticTestVBD{vbIDs: []uint16{0, 1}}
+		st := NewStream(
+			fc, metadata.NewNoopMetadata(cfg, 2), cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &fnLegacyConsumer{fn: func(*models.ListenerContext) {}},
+			map[uint32]string{}, make(chan struct{}), &panicBeforeRebalanceHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+
+		func() {
+			defer func() { _ = recover() }()
+			st.Rebalance()
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st.StopPermanently(true)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StopPermanently deadlocked on rebalanceWg after panic in Rebalance")
+		}
+	})
+}

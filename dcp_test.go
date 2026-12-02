@@ -2,6 +2,7 @@ package dcp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -948,5 +949,69 @@ func TestDcp_ConcurrentMembershipPublishDuringCloseNoWaitGroupPanic(t *testing.T
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("dcp.Start did not exit after Close")
+	}
+}
+
+type blockingOpenDcpClient struct {
+	fakeDcpClient
+	openEntered chan struct{}
+	enterOnce   sync.Once
+}
+
+func (b *blockingOpenDcpClient) OpenStreamWithContext(
+	ctx context.Context,
+	_ uint16,
+	_ map[uint32]string,
+	_ *models.Offset,
+	_ couchbase.Observer,
+) error {
+	b.enterOnce.Do(func() {
+		close(b.openEntered)
+	})
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestDcp_SetEventHandlerNilAndCloseDuringOpenAbortsCleanly(t *testing.T) {
+	cfg := &config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop, ReadOnly: true},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "auto", Interval: time.Hour, AutoReset: "earliest"},
+	}
+	cfg.Dcp.Group.Name = "unit-dcp-open-cancel"
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+
+	fc := &blockingOpenDcpClient{
+		fakeDcpClient: fakeDcpClient{numVBuckets: 2},
+		openEntered:   make(chan struct{}),
+	}
+	d := newUnitDcp(cfg, fc)
+	// SetEventHandler(nil) must default safely instead of double-panicking in Start/close.
+	d.SetEventHandler(nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Start()
+	}()
+
+	select {
+	case <-fc.openEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for st.Open() to enter OpenStreamWithContext")
+	}
+
+	// Close() during st.Open() must immediately cancel OpenStreamWithContext via st.Abort()
+	// without panicking or hanging for the 60s open timeout.
+	d.Close()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dcp.Start hung after Close() during st.Open()")
 	}
 }

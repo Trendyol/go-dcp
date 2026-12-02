@@ -20,6 +20,19 @@ type fileMetadata struct {
 	mu       sync.Mutex
 }
 
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -60,9 +73,8 @@ func (s *fileMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[u
 	if err := os.Rename(tmpName, s.fileName); err != nil {
 		return err
 	}
-
 	cleanup = false
-	return nil
+	return syncDir(dir)
 }
 
 func (s *fileMetadata) Load(
@@ -116,10 +128,13 @@ func (s *fileMetadata) Clear(_ []uint16) error {
 	defer s.mu.Unlock()
 
 	err := os.Remove(s.fileName)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(s.fileName))
 }
 
 func NewFSMetadata(config *config.Dcp, vBuckets int) Metadata {

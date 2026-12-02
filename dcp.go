@@ -109,6 +109,9 @@ func (s *dcp) SetMetricCollectors(metricCollectors ...prometheus.Collector) {
 }
 
 func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
+	if eventHandler == nil {
+		eventHandler = models.DefaultEventHandler
+	}
 	s.eventHandler = eventHandler
 }
 
@@ -216,8 +219,39 @@ func (s *dcp) startOptionalServices(st stream.Stream, vbd stream.VBucketDiscover
 	}
 }
 
-// startOpenCancelGuard unblocks vBucketDiscovery.Get() if SIGTERM/Close arrives while waiting for initial membership.
-func (s *dcp) startOpenCancelGuard(vbd stream.VBucketDiscovery) func() {
+type streamAborter interface {
+	Abort()
+}
+
+type discoveryWaitCanceler interface {
+	CancelWait()
+	HasAppliedAssignment() bool
+}
+
+func cancelOpenInFlight(st stream.Stream, vbd stream.VBucketDiscovery) {
+	if aborter, ok := st.(streamAborter); ok {
+		aborter.Abort()
+	}
+	if vbd == nil {
+		return
+	}
+	if wc, ok := vbd.(discoveryWaitCanceler); ok {
+		wc.CancelWait()
+		// Only close membership early if Get() has not returned an assignment yet
+		// (so GetInfo() unblocks). Once assigned, defer vbd.Close() / deregisterSelf()
+		// until dcp.close() stops streams and flushes checkpoints.
+		if !wc.HasAppliedAssignment() {
+			vbd.Close()
+		}
+		return
+	}
+	vbd.Close()
+}
+
+// startOpenCancelGuard aborts in-flight stream opens and unblocks vBucketDiscovery waits
+// if SIGTERM/Close arrives while st.Open() is still running, without prematurely
+// deregistering active streams from Couchbase membership.
+func (s *dcp) startOpenCancelGuard(st stream.Stream, vbd stream.VBucketDiscovery) func() {
 	openDone := make(chan struct{})
 	openGuardDone := make(chan struct{})
 	var openDoneOnce sync.Once
@@ -231,7 +265,7 @@ func (s *dcp) startOpenCancelGuard(vbd stream.VBucketDiscovery) func() {
 			s.closing = true
 			s.closeWithCancel = true
 			s.mu.Unlock()
-			vbd.Close()
+			cancelOpenInFlight(st, vbd)
 			select {
 			case s.cancelCh <- sig:
 			default:
@@ -296,11 +330,15 @@ func (s *dcp) Start() {
 	}
 	s.mu.Lock()
 	s.stream = st
+	closingBeforeOpen := s.closing
 	s.mu.Unlock()
+	if closingBeforeOpen {
+		return
+	}
 
 	s.startOptionalServices(st, vbd)
 
-	stopOpenGuard := s.startOpenCancelGuard(vbd)
+	stopOpenGuard := s.startOpenCancelGuard(st, vbd)
 	defer stopOpenGuard()
 
 	st.Open()
@@ -329,6 +367,10 @@ func (s *dcp) Start() {
 		s.healthCheck.Start()
 	}
 
+	s.markReadyAndWait()
+}
+
+func (s *dcp) markReadyAndWait() {
 	logger.Log.Info("dcp stream started")
 
 	s.readyOnce.Do(func() {
@@ -359,6 +401,7 @@ func (s *dcp) Close() {
 	s.closing = true
 	started := s.started
 	opened := s.opened
+	st := s.stream
 	vbd := s.vBucketDiscovery
 	closedCh := s.closedCh
 	s.mu.Unlock()
@@ -378,8 +421,8 @@ func (s *dcp) Close() {
 		case s.cancelCh <- syscall.SIGTERM:
 		default:
 		}
-		if !opened && vbd != nil {
-			vbd.Close()
+		if !opened {
+			cancelOpenInFlight(st, vbd)
 		}
 	})
 

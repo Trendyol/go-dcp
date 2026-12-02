@@ -53,12 +53,48 @@ type checkpoint struct {
 	doneCh                chan struct{}
 	bucketUUID            string
 	vbIds                 []uint16
+	vbIdsMu               sync.RWMutex
+	externalSaveLock      *sync.Mutex
+	sharedSaveSeq         *atomic.Uint64
+	saveSeq               atomic.Uint64
+	rollbackSaveSeq       uint64
+	didRollbackFullState  bool
 	scheduleMu            sync.Mutex
 	offsetWrite           atomic.Int64
 	offsetWriteLatency    atomic.Int64
 	saveSuccess           atomic.Int64
 	saveError             atomic.Int64
 	corruptedReset        atomic.Int64
+}
+
+func (s *checkpoint) effectiveSaveLock() *sync.Mutex {
+	if s.externalSaveLock != nil {
+		return s.externalSaveLock
+	}
+	return s.saveLock
+}
+
+func (s *checkpoint) effectiveSaveSeq() *atomic.Uint64 {
+	if s.sharedSaveSeq != nil {
+		return s.sharedSaveSeq
+	}
+	return &s.saveSeq
+}
+
+func (s *checkpoint) snapshotVBIds() []uint16 {
+	s.vbIdsMu.RLock()
+	copied := make([]uint16, len(s.vbIds))
+	copy(copied, s.vbIds)
+	s.vbIdsMu.RUnlock()
+	return copied
+}
+
+func (s *checkpoint) shareSaveLockWith(parent *checkpoint) {
+	if parent == nil {
+		return
+	}
+	s.externalSaveLock = parent.effectiveSaveLock()
+	s.sharedSaveSeq = parent.effectiveSaveSeq()
 }
 
 func (s *checkpoint) currentBucketUUID() string {
@@ -140,8 +176,9 @@ func (s *checkpoint) buildCheckpointDump(
 }
 
 func (s *checkpoint) Save() {
-	s.saveLock.Lock()
-	defer s.saveLock.Unlock()
+	saveLock := s.effectiveSaveLock()
+	saveLock.Lock()
+	defer saveLock.Unlock()
 
 	offsets, dirtyOffsets, anyDirtyOffset := s.stream.GetOffsets()
 	if !anyDirtyOffset || offsets == nil || dirtyOffsets == nil {
@@ -178,6 +215,7 @@ func (s *checkpoint) Save() {
 	s.offsetWriteLatency.Store(time.Since(start).Milliseconds())
 
 	if err == nil {
+		s.effectiveSaveSeq().Add(1)
 		s.offsetWrite.Store(int64(dirtyOffsetCount))
 		s.saveSuccess.Add(1)
 		logger.Log.Trace("saved checkpoint")
@@ -305,9 +343,13 @@ func (s *checkpoint) rollbackAllToZero(
 	}
 
 	anyDirtyOffset := false
+	vbIDs := s.snapshotVBIds()
 	if len(resetDump) > 0 && s.metadata != nil {
-		// On full-state metadata backends (such as fileMetadata), preserve any other
-		// currently assigned vBuckets when resetting a subset during incremental rebalance.
+		saveLock := s.effectiveSaveLock()
+		saveLock.Lock()
+		// On full-state metadata backends (such as fileMetadata), capture currently
+		// assigned vBuckets and write under the shared saveLock so concurrent Save()
+		// calls cannot regress kept checkpoints or drop zeroed subset checkpoints.
 		if !s.supportsDirtyOnlySave() && s.stream != nil {
 			if existingOffsets, _, _ := s.stream.GetOffsets(); existingOffsets != nil {
 				existingOffsets.Range(func(vbID uint16, off *models.Offset) bool {
@@ -322,15 +364,18 @@ func (s *checkpoint) rollbackAllToZero(
 				})
 			}
 		}
-		s.saveLock.Lock()
 		err := s.metadata.Save(resetDump, resetDirty, bucketUUID)
-		s.saveLock.Unlock()
+		seqAfter := s.effectiveSaveSeq().Add(1)
+		saveLock.Unlock()
 		if err != nil {
 			logger.Log.Error("error while persisting rolled-back zero checkpoints", "error", err)
-			for _, vbID := range s.vbIds {
+			for _, vbID := range vbIDs {
 				dirtyOffsets.Store(vbID, true)
 			}
 			anyDirtyOffset = true
+		} else if !s.supportsDirtyOnlySave() {
+			s.rollbackSaveSeq = seqAfter
+			s.didRollbackFullState = true
 		}
 	}
 
@@ -478,7 +523,11 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 	s.loadLock.Lock()
 	defer s.loadLock.Unlock()
 
-	dump, exist, err := s.metadata.Load(s.vbIds, s.bucketUUID)
+	s.didRollbackFullState = false
+	s.rollbackSaveSeq = 0
+
+	vbIDs := s.snapshotVBIds()
+	dump, exist, err := s.metadata.Load(vbIDs, s.bucketUUID)
 	storageCorrupted := false
 	switch {
 	case err == nil:
@@ -549,32 +598,31 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 }
 
 func (s *checkpoint) setVBuckets(vbIDs []uint16) {
-	s.loadLock.Lock()
+	s.vbIdsMu.Lock()
 	copied := make([]uint16, len(vbIDs))
 	copy(copied, vbIDs)
 	s.vbIds = copied
-	s.loadLock.Unlock()
+	s.vbIdsMu.Unlock()
 }
 
 func (s *checkpoint) runUnderSaveLock(fn func()) {
-	s.saveLock.Lock()
-	defer s.saveLock.Unlock()
+	saveLock := s.effectiveSaveLock()
+	saveLock.Lock()
+	defer saveLock.Unlock()
 	fn()
 }
 
 func (s *checkpoint) Clear() {
-	s.saveLock.Lock()
-	defer s.saveLock.Unlock()
+	saveLock := s.effectiveSaveLock()
+	saveLock.Lock()
+	defer saveLock.Unlock()
 
-	s.loadLock.Lock()
-	vbIDs := make([]uint16, len(s.vbIds))
-	copy(vbIDs, s.vbIds)
-	s.loadLock.Unlock()
-
+	vbIDs := s.snapshotVBIds()
 	if err := s.metadata.Clear(vbIDs); err != nil {
 		logger.Log.Error("error while clearing checkpoint", "error", err)
 		return
 	}
+	s.effectiveSaveSeq().Add(1)
 	logger.Log.Debug("cleared checkpoint")
 }
 

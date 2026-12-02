@@ -797,3 +797,58 @@ func TestCheckpoint_RollbackAllToZeroPreservesKeptVBucketsOnFullStateMetadata(t 
 		t.Fatalf("expected corrupted vb 1 to be reset to seqNo 0, got %+v", doc1)
 	}
 }
+
+func TestCheckpoint_ConcurrentLoadRollbackAndClearNoABBADeadlock(t *testing.T) {
+	cfg := &config.Dcp{
+		Checkpoint: config.Checkpoint{
+			Type:                        CheckpointTypeAuto,
+			AutoReset:                   config.CheckpointAutoResetEarliest,
+			RollbackToZeroWhenCorrupted: true,
+		},
+	}
+	seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqNos.Store(0, 5)
+	loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+	loadState.Store(0, &models.CheckpointDocument{
+		BucketUUID: "b1",
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   100,
+			SeqNo:    50, // corrupted (> 5) -> triggers rollbackAllToZero
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 0, EndSeqNo: 50},
+		},
+	})
+	meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+	client := &fakeCheckpointClient{numVBuckets: 2, seqNos: seqNos}
+	fs := &fakeCheckpointStream{
+		offsets:      wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2),
+		dirtyOffsets: wrapper.CreateConcurrentSwissMap[uint16, bool](2),
+	}
+
+	cp := NewCheckpoint(fs, []uint16{0}, client, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				cp.Load()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				cp.Clear()
+			}
+		}()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("AB-BA deadlock between checkpoint.Load() (rollbackAllToZero) and checkpoint.Clear()")
+	}
+}

@@ -161,6 +161,7 @@ type dispatchShard struct {
 	mu         sync.Mutex
 	cond       *sync.Cond
 	queue      dispatchRing
+	blockedVBs map[uint16]bool
 	current    dispatchItem
 	delBuf     models.DeletionEvent
 	expBuf     models.ExpirationEvent
@@ -181,6 +182,7 @@ type eventDispatcher struct {
 	onTypedExpiration func(ev *models.ExpirationEvent, inOSOSnapshot bool)
 	budgetMu          sync.Mutex
 	budgetCond        *sync.Cond
+	blockedVBs        map[uint16]bool
 	maxBytes          int64
 	usedBytes         int64
 	aborted           bool
@@ -330,20 +332,21 @@ func inspectListenerArgs(args models.ListenerArgs) (uint16, int64, bool) {
 	}
 }
 
-func (d *eventDispatcher) acquireBytes(n int64) bool {
-	if n <= 0 {
-		return true
-	}
+func (d *eventDispatcher) acquireBytes(vbID uint16, n int64) bool {
 	d.budgetMu.Lock()
-	for !d.aborted && d.usedBytes > 0 && d.usedBytes+n > d.maxBytes {
-		d.budgetCond.Wait()
+	if n > 0 {
+		for !d.aborted && !d.blockedVBs[vbID] && d.usedBytes > 0 && d.usedBytes+n > d.maxBytes {
+			d.budgetCond.Wait()
+		}
 	}
-	if d.aborted {
+	if d.aborted || d.blockedVBs[vbID] {
 		d.budgetMu.Unlock()
 		return false
 	}
-	d.usedBytes += n
-	d.currentBytes.Store(d.usedBytes)
+	if n > 0 {
+		d.usedBytes += n
+		d.currentBytes.Store(d.usedBytes)
+	}
 	d.budgetMu.Unlock()
 	return true
 }
@@ -364,7 +367,7 @@ func (d *eventDispatcher) releaseBytes(n int64) {
 
 func (d *eventDispatcher) pushShard(shard *dispatchShard, item dispatchItem) bool {
 	shard.mu.Lock()
-	if shard.aborted {
+	if shard.aborted || shard.blockedVBs[item.vbID] {
 		shard.mu.Unlock()
 		return false
 	}
@@ -385,7 +388,7 @@ func (d *eventDispatcher) enqueueEvent(args models.ListenerArgs) bool {
 	if !ok {
 		return false
 	}
-	if !d.acquireBytes(itemBytes) {
+	if !d.acquireBytes(vbID, itemBytes) {
 		return false
 	}
 	shard := d.shards[int(vbID)%len(d.shards)]
@@ -402,7 +405,7 @@ func (d *eventDispatcher) enqueueTypedMutation(ev *models.MutationEvent, inOSOSn
 		return
 	}
 	itemBytes := minPrefetchEventBytes + int64(len(ev.Key)) + int64(len(ev.Value)) + int64(ev.RawXattrsLen())
-	if !d.acquireBytes(itemBytes) {
+	if !d.acquireBytes(ev.VbID, itemBytes) {
 		couchbase.ReleaseSnappyBuffer(snappyBuf)
 		return
 	}
@@ -427,7 +430,7 @@ func (d *eventDispatcher) enqueueTypedDeletion(ev *models.DeletionEvent, inOSOSn
 		return
 	}
 	itemBytes := minPrefetchEventBytes + int64(len(ev.Key)) + int64(len(ev.Value)) + int64(ev.RawXattrsLen())
-	if !d.acquireBytes(itemBytes) {
+	if !d.acquireBytes(ev.VbID, itemBytes) {
 		couchbase.ReleaseSnappyBuffer(snappyBuf)
 		return
 	}
@@ -470,7 +473,7 @@ func (d *eventDispatcher) enqueueTypedExpiration(ev *models.ExpirationEvent, inO
 		return
 	}
 	itemBytes := minPrefetchEventBytes + int64(len(ev.Key))
-	if !d.acquireBytes(itemBytes) {
+	if !d.acquireBytes(ev.VbID, itemBytes) {
 		return
 	}
 	shard := d.shards[int(ev.VbID)%len(d.shards)]
@@ -652,20 +655,37 @@ func (d *eventDispatcher) abort() {
 	}
 }
 
-// purgeAndDrainVBuckets drops all unstarted queued items (including stale StreamEnd
-// items) belonging to removed vBuckets, releases their prefetch byte budget and
-// pooled Snappy buffers, and waits for any currently executing callback on those
-// vBuckets to finish so released vBuckets cannot deliver events after checkpoint
-// save / ownership handoff.
-func (d *eventDispatcher) purgeAndDrainVBuckets(removed map[uint16]bool) {
+// blockAndPurgeVBuckets marks removed vBuckets as blocked (immediately waking any
+// producers stalled in acquireBytes and rejecting any late pushShard attempts) and
+// purges unstarted queued items for those vBuckets.
+func (d *eventDispatcher) blockAndPurgeVBuckets(removed map[uint16]bool) {
 	if d == nil || len(removed) == 0 {
 		return
 	}
 
+	d.budgetMu.Lock()
+	if d.blockedVBs == nil {
+		d.blockedVBs = make(map[uint16]bool, len(removed))
+	}
+	for vbID := range removed {
+		d.blockedVBs[vbID] = true
+	}
+	d.budgetCond.Broadcast()
+	d.budgetMu.Unlock()
+
 	var droppedEvents int64
 	var droppedBytes int64
-	for _, shard := range d.shards {
+	numShards := len(d.shards)
+	for i, shard := range d.shards {
 		shard.mu.Lock()
+		if shard.blockedVBs == nil {
+			shard.blockedVBs = make(map[uint16]bool)
+		}
+		for vbID := range removed {
+			if int(vbID)%numShards == i {
+				shard.blockedVBs[vbID] = true
+			}
+		}
 		cnt, b := shard.queue.purgeVBuckets(removed)
 		droppedEvents += int64(cnt)
 		droppedBytes += b
@@ -677,7 +697,13 @@ func (d *eventDispatcher) purgeAndDrainVBuckets(removed map[uint16]bool) {
 	if droppedBytes > 0 {
 		d.releaseBytes(droppedBytes)
 	}
+}
 
+// drainVBuckets waits for any currently executing callback on removed vBuckets to finish.
+func (d *eventDispatcher) drainVBuckets(removed map[uint16]bool) {
+	if d == nil || len(removed) == 0 {
+		return
+	}
 	for _, shard := range d.shards {
 		shard.mu.Lock()
 		for shard.inFlight && removed[shard.inFlightVB] && !shard.aborted {
@@ -685,6 +711,39 @@ func (d *eventDispatcher) purgeAndDrainVBuckets(removed map[uint16]bool) {
 		}
 		shard.mu.Unlock()
 	}
+}
+
+// unblockVBuckets allows newly (re-)acquired vBuckets to enqueue events again.
+func (d *eventDispatcher) unblockVBuckets(added []uint16) {
+	if d == nil || len(added) == 0 {
+		return
+	}
+
+	d.budgetMu.Lock()
+	for _, vbID := range added {
+		delete(d.blockedVBs, vbID)
+	}
+	d.budgetMu.Unlock()
+
+	numShards := len(d.shards)
+	for _, vbID := range added {
+		shard := d.shards[int(vbID)%numShards]
+		shard.mu.Lock()
+		delete(shard.blockedVBs, vbID)
+		shard.mu.Unlock()
+	}
+}
+
+// purgeAndDrainVBuckets blocks new enqueues for removed vBuckets, drops all
+// unstarted queued items (including stale StreamEnd items), releases their
+// prefetch byte budget and pooled Snappy buffers, and waits for any currently
+// executing callback on those vBuckets to finish.
+func (d *eventDispatcher) purgeAndDrainVBuckets(removed map[uint16]bool) {
+	if d == nil || len(removed) == 0 {
+		return
+	}
+	d.blockAndPurgeVBuckets(removed)
+	d.drainVBuckets(removed)
 }
 
 // drainAll waits until all currently queued and in-flight items across all shards

@@ -720,3 +720,83 @@ func TestEventDispatcher_PurgeAndDrainVBuckets(t *testing.T) {
 		t.Fatalf("expected kept vb1 events [10 11] preserved, got %v", seenVB1)
 	}
 }
+
+func TestEventDispatcher_BlockAndPurgeUnblocksStalledProducerAndRejectsLateEnqueue(t *testing.T) {
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var (
+		mu      sync.Mutex
+		seenVB0 []uint64
+	)
+
+	// Tight byte budget: 1 event of 1024 bytes fills the 1200-byte budget so a second
+	// enqueue for removed vb0 blocks inside acquireBytes.
+	disp := newEventDispatcher(1, 1200, func(args models.ListenerArgs) {
+		m := args.Event.(models.DcpMutation)
+		if m.VbID == 1 && m.SeqNo == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		if m.VbID == 0 {
+			mu.Lock()
+			seenVB0 = append(seenVB0, m.SeqNo)
+			mu.Unlock()
+		}
+	}, nil)
+	defer func() {
+		disp.abort()
+		disp.wait()
+	}()
+
+	// Fill byte budget with kept vb1 seq 1.
+	if !disp.enqueueEvent(makeMutationArgs(1, 1, 1024)) {
+		t.Fatal("expected initial vb1 enqueue to succeed")
+	}
+	<-firstEntered
+
+	// Producer for removed vb0 blocks inside acquireBytes waiting for budget.
+	stalledResult := make(chan bool, 1)
+	go func() {
+		stalledResult <- disp.enqueueEvent(makeMutationArgs(0, 99, 1024))
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// blockAndPurgeVBuckets must immediately wake and reject the stalled vb0 producer.
+	disp.blockAndPurgeVBuckets(map[uint16]bool{0: true})
+	select {
+	case ok := <-stalledResult:
+		if ok {
+			t.Fatal("blocked vb0 producer must return false instead of pushing after purge")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blockAndPurgeVBuckets did not unblock producer stalled in acquireBytes")
+	}
+
+	// Late enqueue while vb0 is blocked must also be rejected.
+	if disp.enqueueEvent(makeMutationArgs(0, 100, 64)) {
+		t.Fatal("expected late enqueue for blocked vb0 to be rejected")
+	}
+
+	close(releaseFirst)
+	disp.drainAll()
+
+	mu.Lock()
+	if len(seenVB0) != 0 {
+		mu.Unlock()
+		t.Fatalf("removed vb0 must not deliver any events after blockAndPurgeVBuckets, got %v", seenVB0)
+	}
+	mu.Unlock()
+
+	// Unblocking vb0 on re-acquisition restores normal delivery.
+	disp.unblockVBuckets([]uint16{0})
+	if !disp.enqueueEvent(makeMutationArgs(0, 200, 64)) {
+		t.Fatal("expected re-acquired vb0 enqueue to succeed after unblockVBuckets")
+	}
+	disp.drainAll()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenVB0) != 1 || seenVB0[0] != 200 {
+		t.Fatalf("expected re-acquired vb0 seq 200 delivered, got %v", seenVB0)
+	}
+}

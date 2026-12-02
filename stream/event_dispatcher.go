@@ -33,10 +33,12 @@ type dispatchItem struct {
 	typed         models.MutationEvent
 	snappyBuf     *[]byte
 	bytes         int64
+	vbGen         uint64
 	deleteTime    uint32
 	vbID          uint16
 	kind          dispatchItemKind
 	inOSOSnapshot bool
+	hasVBGen      bool
 }
 
 type dispatchRing struct {
@@ -177,6 +179,7 @@ type eventDispatcher struct {
 	shards            []*dispatchShard
 	onEvent           func(args models.ListenerArgs)
 	onEnd             func(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle)
+	onEndAt           func(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle, vbGen uint64)
 	onTypedMutation   func(ev *models.MutationEvent, inOSOSnapshot bool)
 	onTypedDeletion   func(ev *models.DeletionEvent, inOSOSnapshot bool)
 	onTypedExpiration func(ev *models.ExpirationEvent, inOSOSnapshot bool)
@@ -375,7 +378,9 @@ func (d *eventDispatcher) pushShard(shard *dispatchShard, item dispatchItem) boo
 	if item.kind != dispatchKindEnd {
 		d.queuedEvents.Add(1)
 	}
-	shard.cond.Signal()
+	// Broadcast instead of Signal because drainAll / drainVBuckets share shard.cond
+	// with the shard worker; Signal could wake a drain waiter and leave the worker asleep.
+	shard.cond.Broadcast()
 	shard.mu.Unlock()
 	return true
 }
@@ -521,6 +526,21 @@ func (d *eventDispatcher) enqueueEnd(ctx models.DcpStreamEndContext, lifecycle *
 	})
 }
 
+func (d *eventDispatcher) enqueueEndAt(ctx models.DcpStreamEndContext, lifecycle *streamLifecycle, vbGen uint64) bool {
+	if d == nil {
+		return false
+	}
+	shard := d.shards[int(ctx.Event.VbID)%len(d.shards)]
+	return d.pushShard(shard, dispatchItem{
+		endCtx:    ctx,
+		lifecycle: lifecycle,
+		vbID:      ctx.Event.VbID,
+		vbGen:     vbGen,
+		hasVBGen:  true,
+		kind:      dispatchKindEnd,
+	})
+}
+
 func (d *eventDispatcher) workerLoop(shard *dispatchShard) {
 	defer d.wg.Done()
 	for {
@@ -565,7 +585,9 @@ func (d *eventDispatcher) processShardCurrent(shard *dispatchShard) {
 
 	switch item.kind {
 	case dispatchKindEnd:
-		if d.onEnd != nil {
+		if item.hasVBGen && d.onEndAt != nil {
+			d.onEndAt(item.endCtx, item.lifecycle, item.vbGen)
+		} else if d.onEnd != nil {
 			d.onEnd(item.endCtx, item.lifecycle)
 		}
 	case dispatchKindTypedMutation:
@@ -686,9 +708,13 @@ func (d *eventDispatcher) blockAndPurgeVBuckets(removed map[uint16]bool) {
 				shard.blockedVBs[vbID] = true
 			}
 		}
+		prevLen := shard.queue.len()
 		cnt, b := shard.queue.purgeVBuckets(removed)
 		droppedEvents += int64(cnt)
 		droppedBytes += b
+		if prevLen > 0 && shard.queue.len() == 0 && !shard.inFlight {
+			shard.cond.Broadcast()
+		}
 		shard.mu.Unlock()
 	}
 	if droppedEvents > 0 {

@@ -893,3 +893,75 @@ func TestEventDispatcher_InspectAllEventTypesTypedPathsAndNilGuards(t *testing.T
 		t.Fatalf("blocked vb typed enqueues leaked: mut:%d del:%d exp:%d", muts.Load(), dels.Load(), exps.Load())
 	}
 }
+
+func TestEventDispatcher_DrainAllWakesOnPurgeAndBroadcastsWorker(t *testing.T) {
+	// 1. Purging the last queued item on a shard while drainAll is waiting must wake drainAll.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var processed atomic.Int32
+
+	disp := newEventDispatcher(1, 64*1024, func(args models.ListenerArgs) {
+		if processed.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}, nil)
+	defer func() {
+		disp.abort()
+		disp.wait()
+	}()
+
+	// Enqueue vb 0 (in-flight blocking worker) and vb 1 (queued behind it on same shard).
+	disp.enqueueEvent(models.ListenerArgs{Event: models.DcpMutation{DcpMutation: &gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Key: []byte("a")}}})
+	<-started
+	disp.enqueueEvent(models.ListenerArgs{Event: models.DcpMutation{DcpMutation: &gocbcore.DcpMutation{VbID: 1, SeqNo: 1, Key: []byte("b")}}})
+
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		disp.drainAll()
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	disp.blockAndPurgeVBuckets(map[uint16]bool{1: true})
+
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainAll hung after blockAndPurgeVBuckets emptied shard queue")
+	}
+
+	// 2. Concurrent drainAll waiter + pushShard must broadcast so worker is never starved.
+	var delivered atomic.Int32
+	disp2 := newEventDispatcher(1, 64*1024, func(args models.ListenerArgs) {
+		delivered.Add(1)
+	}, nil)
+	defer func() {
+		disp2.abort()
+		disp2.wait()
+	}()
+
+	// Manually enqueue an item while holding shard.mu, start drainAll waiting on shard.cond,
+	// then call pushShard and verify both worker and drainAll complete cleanly.
+	for i := range 20 {
+		if !disp2.enqueueEvent(models.ListenerArgs{
+			Event: models.DcpMutation{DcpMutation: &gocbcore.DcpMutation{VbID: 0, SeqNo: uint64(i + 1), Key: []byte("k")}},
+		}) {
+			t.Fatalf("enqueue %d failed", i)
+		}
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			disp2.drainAll()
+		}()
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iteration %d: drainAll stalled waiting on worker wake", i)
+		}
+	}
+	if delivered.Load() != 20 {
+		t.Fatalf("expected 20 delivered events, got %d", delivered.Load())
+	}
+}

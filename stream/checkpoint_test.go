@@ -852,3 +852,87 @@ func TestCheckpoint_ConcurrentLoadRollbackAndClearNoABBADeadlock(t *testing.T) {
 		t.Fatal("AB-BA deadlock between checkpoint.Load() (rollbackAllToZero) and checkpoint.Clear()")
 	}
 }
+
+func TestCheckpoint_InvalidatedSnapshotBoundsAndMissingFailoverLogDirty(t *testing.T) {
+	t.Run("invalidated checkpoint skips Save", func(t *testing.T) {
+		fs, fm, fc, cfg := newCheckpointFixture()
+		fs.anyDirty = true
+		cp := NewCheckpoint(fs, []uint16{0}, fc, fm, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+		var sharedLock sync.Mutex
+		var sharedSeq atomic.Uint64
+		cp.bindSharedSaveLock(&sharedLock, &sharedSeq)
+
+		cp.invalidate()
+		cp.Save()
+		if fm.saveCalls.Load() != 0 {
+			t.Fatalf("expected invalidated checkpoint Save to be skipped, got %d calls", fm.saveCalls.Load())
+		}
+	})
+
+	t.Run("detectCorruptedCheckpoint enforces full snapshot bounds", func(t *testing.T) {
+		cases := []*models.CheckpointDocument{
+			{
+				BucketUUID: "b1",
+				Checkpoint: &models.CheckpointDocumentCheckpoint{
+					VbUUID:   10,
+					SeqNo:    5,
+					Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 8, EndSeqNo: 10},
+				},
+			},
+			{
+				BucketUUID: "b1",
+				Checkpoint: &models.CheckpointDocumentCheckpoint{
+					VbUUID:   10,
+					SeqNo:    5,
+					Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 0, EndSeqNo: 0},
+				},
+			},
+		}
+		for i, doc := range cases {
+			if bad, _ := detectCorruptedCheckpoint(doc, 10, "b1"); !bad {
+				t.Errorf("case %d: expected corrupted=true for %+v", i, doc)
+			}
+		}
+	})
+
+	t.Run("rollbackAllToZero under autoReset latest marks dirty when failover lookup fails", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		seqNos.Store(0, 10)
+		seqNos.Store(1, 20)
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+		loadState.Store(0, &models.CheckpointDocument{
+			BucketUUID: "b1",
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   0,
+				SeqNo:    5,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 5},
+			},
+		})
+		loadState.Store(1, models.NewEmptyCheckpointDocument("b1"))
+
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		fc := &fakeCheckpointClient{
+			numVBuckets: 2,
+			seqNos:      seqNos,
+			failoverErr: errors.New("failover log unavailable"),
+		}
+		cfg := &config.Dcp{
+			Checkpoint: config.Checkpoint{
+				AutoReset:                   CheckpointAutoResetTypeLatest,
+				RollbackToZeroWhenCorrupted: true,
+			},
+		}
+		cp := NewCheckpoint(nil, []uint16{0, 1}, fc, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+		cp.bucketUUID = "b1"
+
+		_, dirty, anyDirty := cp.Load()
+		if !anyDirty {
+			t.Fatal("expected anyDirty=true when failover log lookup failed under autoReset=latest")
+		}
+		for _, vb := range []uint16{0, 1} {
+			if d, _ := dirty.Load(vb); !d {
+				t.Fatalf("expected vb %d to remain dirty when vbUUID could not be resolved", vb)
+			}
+		}
+	})
+}

@@ -25,7 +25,7 @@ coverage:
 	go tool cover -html=coverage.out -o coverage.html
 
 race:
-	CB_VERSION=7.6.5 go test ./... -race .
+	CB_VERSION=7.6.11 go test ./... -race .
 
 tidy:
 	go mod tidy

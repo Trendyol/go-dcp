@@ -313,3 +313,114 @@ func TestCollectionRegistry_NoResurrectionPruningAndRecreatedScopeInExplicitMode
 		}
 	})
 }
+
+func TestCollectionRegistry_SlidingEvictionBoundedTombstonesAndSelfHealingNames(t *testing.T) {
+	t.Run("median-half seenEvents eviction preserves lagging and same-UID events", func(t *testing.T) {
+		cfg := &config.Dcp{ScopeName: config.WildcardScopeName}
+		reg, err := NewCollectionRegistry(cfg, &gocbcore.Manifest{UID: 1}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Fill seenEvents up to maxSeenSystemEvents with UIDs 2..maxSeenSystemEvents+1.
+		for i := range maxSeenSystemEvents {
+			uid := uint64(i + 2)
+			reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+				DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+					ManifestUID: uid, ScopeID: 0, CollectionID: uint32(i + 100), Key: []byte("c"),
+				},
+			})
+		}
+
+		// Trigger eviction at a higher UID (skipping UID_lagging = maxSeenSystemEvents + 2).
+		laggingUID := uint64(maxSeenSystemEvents + 2)
+		triggerUID := uint64(maxSeenSystemEvents + 3)
+		reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+				ManifestUID: triggerUID, ScopeID: 0, CollectionID: 99999, Key: []byte("trigger"),
+			},
+		})
+
+		// Lagging event just below triggerUID must still be recognized as first=true!
+		_, first := reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+				ManifestUID: laggingUID, ScopeID: 0, CollectionID: 99998, Key: []byte("lagging"),
+			},
+		})
+		if !first {
+			t.Fatalf("expected lagging UID %d (just below %d) not to be dropped by seenEvents eviction", laggingUID, triggerUID)
+		}
+	})
+
+	t.Run("duplicate deletes skip redundant readView clones and tombstones stay bounded", func(t *testing.T) {
+		cfg := &config.Dcp{ScopeName: config.WildcardScopeName}
+		reg, err := NewCollectionRegistry(cfg, &gocbcore.Manifest{UID: 1}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+				ManifestUID: 2, ScopeID: 0, CollectionID: 42, Key: []byte("orders"),
+			},
+		})
+		reg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+			DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 3, ScopeID: 0, CollectionID: 42},
+		})
+		viewAfterFirstDelete := reg.readView.Load()
+
+		// Second (duplicate vBucket) delete must NOT allocate/swap readView again.
+		reg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+			DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 3, ScopeID: 0, CollectionID: 42},
+		})
+		if reg.readView.Load() != viewAfterFirstDelete {
+			t.Fatal("duplicate ApplyCollectionDeleted needlessly cloned readView")
+		}
+
+		// Tombstone map stays bounded at maxDeletedTombstones.
+		for i := range maxDeletedTombstones + 100 {
+			reg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+				DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{
+					ManifestUID: uint64(10 + i), ScopeID: 0, CollectionID: uint32(1000 + i),
+				},
+			})
+		}
+		if len(reg.deletedCollections) > maxDeletedTombstones {
+			t.Fatalf("deletedCollections grew beyond cap %d: got %d", maxDeletedTombstones, len(reg.deletedCollections))
+		}
+	})
+
+	t.Run("out-of-order Delete before Create heals tombstone names instead of caching _default", func(t *testing.T) {
+		cfg := &config.Dcp{ScopeName: config.WildcardScopeName}
+		reg, err := NewCollectionRegistry(cfg, &gocbcore.Manifest{UID: 11}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Delete arrives before Create on staggered checkpoints (wire delete has no names).
+		reg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+			DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 11, ScopeID: 9, CollectionID: 42},
+			CollectionName:        DefaultCollectionName,
+		})
+		reg.ApplyScopeDeleted(models.DcpScopeDeletion{
+			DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 11, ScopeID: 9},
+		})
+
+		// Historical Create arrives later from another vBucket -> heals tombstones without resurrecting!
+		reg.ApplyScopeCreated(models.DcpScopeCreation{
+			DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 10, ScopeID: 9, Key: []byte("billing")},
+		})
+		reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+			DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+				ManifestUID: 10, ScopeID: 9, CollectionID: 42, Key: []byte("orders"),
+			},
+		})
+
+		scName, colName := reg.ResolveCollection(42)
+		if scName != "billing" || colName != "orders" {
+			t.Fatalf("expected healed tombstone name billing.orders, got %s.%s", scName, colName)
+		}
+		if _, active := reg.ActiveCollectionIDsMap()[42]; active {
+			t.Fatal("healed tombstone must NOT resurrect deleted collection 42 as active")
+		}
+	})
+}

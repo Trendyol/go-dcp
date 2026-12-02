@@ -150,10 +150,16 @@ func (st *observeOp) onObserveResult(result *gocbcore.ObserveVbResult, err error
 	}
 
 	if err != nil {
-		if errors.Is(err, gocbcore.ErrUnambiguousTimeout) ||
-			errors.Is(err, gocbcore.ErrRequestCanceled) ||
+		if errors.Is(err, gocbcore.ErrUnambiguousTimeout) {
+			logger.Log.Debug("timeout while observe, triggering config watch", "vbID", vbID, "replica", replica, "error", err)
+			// An absent replica after hard failover routes to gocbcore's deadPipe and times out
+			// rather than returning ErrInvalidReplica; trigger an immediate config refresh.
+			r.triggerConfigWatch()
+			return
+		}
+		if errors.Is(err, gocbcore.ErrRequestCanceled) ||
 			errors.Is(err, context.Canceled) {
-			logger.Log.Debug("timeout or canceled while observe", "error", err)
+			logger.Log.Debug("canceled while observe", "error", err)
 			return
 		}
 		if isTopologyObserveErr(err) {
@@ -1140,6 +1146,9 @@ func (r *rollbackMitigation) handleObserveResult(
 		if vbUUIDMap := r.vbUUIDMap.Load(); vbUUIDMap != nil {
 			vbUUIDMap.Store(vbID, result.VbUUID)
 		}
+		r.triggerConfigWatch()
+	} else if result.DidFailover {
+		r.triggerConfigWatch()
 	}
 }
 

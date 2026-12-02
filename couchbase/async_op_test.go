@@ -116,8 +116,20 @@ func TestAsyncOp_ResolveIdempotentAndDocOpHelpers(t *testing.T) {
 	if dl := resolveDocOpDeadline(context.Background()); dl.IsZero() {
 		t.Fatal("expected non-zero default deadline")
 	}
+	var nilCtx context.Context
+	if dl := resolveDocOpDeadline(nilCtx); dl.IsZero() {
+		t.Fatal("expected non-zero default deadline for nil ctx")
+	}
+	nilCtxOp := NewAsyncOp(nilCtx)
+	nilCtxOp.Resolve()
+	if err := nilCtxOp.Wait(nil, nil); err != nil {
+		t.Fatalf("NewAsyncOp(nil) failed: %v", err)
+	}
+	if err := CreateXattrs(nilCtx, nil, "", "", nil, "", nil, 0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("CreateXattrs nil agent = %v", err)
+	}
 	subErr := errors.New("subdoc err")
-	if err := extractMutateInErr(&gocbcore.MutateInResult{Ops: []gocbcore.SubDocResult{{Err: subErr}}}, nil); !errors.Is(err, subErr) {
+	if err := extractMutateInErr(&gocbcore.MutateInResult{Ops: []gocbcore.SubDocResult{{}, {Err: subErr}}}, nil); !errors.Is(err, subErr) {
 		t.Fatalf("extractMutateInErr = %v, want %v", err, subErr)
 	}
 }

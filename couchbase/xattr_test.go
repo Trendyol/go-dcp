@@ -288,4 +288,13 @@ func TestDecodeDcpPayloadZeroCopy_AndPool(t *testing.T) {
 		!bytes.Equal(b, []byte{0x00, 0x01}) || xs != nil || dt != uint8(memd.DatatypeFlagXattrs) {
 		t.Fatalf("expected malformed error, got b=%x xs=%x dt=%d err=%v", b, xs, dt, err)
 	}
+
+	// Corrupted Snappy varint claiming ~4 GiB must be rejected before allocation (no OOM).
+	oomVarint := []byte{0xff, 0xff, 0xff, 0xff, 0x0f}
+	if _, _, _, err := decodeDcpPayload(oomVarint, uint8(memd.DatatypeFlagCompressed)); err == nil {
+		t.Fatal("expected oversized snappy decoded length to be rejected in decodeDcpPayload")
+	}
+	if _, _, _, _, _, err := decodeDcpPayloadZeroCopy(oomVarint, uint8(memd.DatatypeFlagCompressed), nil); err == nil {
+		t.Fatal("expected oversized snappy decoded length to be rejected in decodeDcpPayloadZeroCopy")
+	}
 }

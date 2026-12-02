@@ -95,6 +95,19 @@ func internXattrKey(b []byte) string {
 //     ([4B BE totalXattrLen] followed by [4B BE pairLen][key\0][val\0] entries),
 //     extracts the remaining bytes as the clean document body, and clears
 //     DatatypeFlagXattrs so consumers reading event.Value receive only body bytes.
+const maxDecodedDcpPayloadSize = 32 * 1024 * 1024
+
+func validateSnappyDecodedLen(payload []byte) error {
+	decodedLen, err := snappy.DecodedLen(payload)
+	if err != nil {
+		return fmt.Errorf("snappy decoded length: %w", err)
+	}
+	if decodedLen < 0 || decodedLen > maxDecodedDcpPayloadSize {
+		return fmt.Errorf("snappy decoded payload length %d exceeds limit %d", decodedLen, maxDecodedDcpPayloadSize)
+	}
+	return nil
+}
+
 func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, uint8, error) {
 	isCompressed := (datatype & uint8(memd.DatatypeFlagCompressed)) != 0
 	hasXattrs := (datatype & uint8(memd.DatatypeFlagXattrs)) != 0
@@ -107,6 +120,9 @@ func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, 
 	payload := value
 
 	if isCompressed && len(payload) > 0 {
+		if err := validateSnappyDecodedLen(payload); err != nil {
+			return value, nil, datatype, fmt.Errorf("snappy decode dcp payload: %w", err)
+		}
 		decoded, err := snappy.Decode(nil, payload)
 		if err != nil {
 			return value, nil, datatype, fmt.Errorf("snappy decode dcp payload: %w", err)
@@ -156,6 +172,9 @@ func decodeDcpPayloadZeroCopy(
 	usedBuf = dst
 
 	if isCompressed && len(payload) > 0 {
+		if lenErr := validateSnappyDecodedLen(payload); lenErr != nil {
+			return value, nil, datatype, dst, false, fmt.Errorf("snappy decode dcp payload: %w", lenErr)
+		}
 		decoded, decErr := snappy.Decode(dst[:cap(dst)], payload)
 		if decErr != nil {
 			return value, nil, datatype, dst, false, fmt.Errorf("snappy decode dcp payload: %w", decErr)

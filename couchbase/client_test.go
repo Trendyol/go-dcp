@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -591,5 +592,97 @@ func TestClient_EmptyExplicitCollectionFilterReturnsErrFilterEmpty(t *testing.T)
 	bucketOpts, bucketErr := buildOpenStreamOptionsForFilter(StreamFilter{Mode: StreamFilterModeBucket}, true)
 	if bucketErr != nil || bucketOpts.FilterOptions != nil {
 		t.Fatalf("bucket mode should intentionally keep nil FilterOptions: opts=%+v err=%v", bucketOpts, bucketErr)
+	}
+}
+
+func TestResolveSeedConfigWithTLS_SchemesAndPorts(t *testing.T) {
+	t.Run("couchbases scheme enables effective TLS even when secureConnection is false", func(t *testing.T) {
+		origResolve := resolveConnStr
+		t.Cleanup(func() { resolveConnStr = origResolve })
+		resolveConnStr = func(cs connstr.ConnSpec) (connstr.ResolvedConnSpec, error) {
+			if cs.Scheme != "couchbases" {
+				t.Fatalf("expected scheme couchbases, got %q", cs.Scheme)
+			}
+			return connstr.ResolvedConnSpec{
+				UseSsl:    true,
+				MemdHosts: []connstr.Address{{Host: "cb.capella.cloud", Port: connstr.DefaultSslMemdPort}},
+				HttpHosts: []connstr.Address{{Host: "cb.capella.cloud", Port: connstr.DefaultSslHttpPort}},
+			}, nil
+		}
+
+		seed, useTLS := resolveSeedConfigWithTLS([]string{"couchbases://cb.capella.cloud"}, false)
+		if !useTLS {
+			t.Fatal("expected effective TLS=true for couchbases:// scheme")
+		}
+		if !reflect.DeepEqual(seed.MemdAddrs, []string{"cb.capella.cloud:11207"}) {
+			t.Fatalf("MemdAddrs = %v", seed.MemdAddrs)
+		}
+	})
+
+	t.Run("couchbase scheme with secureConnection upgrades to TLS ports", func(t *testing.T) {
+		origResolve := resolveConnStr
+		t.Cleanup(func() { resolveConnStr = origResolve })
+		resolveConnStr = func(cs connstr.ConnSpec) (connstr.ResolvedConnSpec, error) {
+			if cs.Scheme != "couchbases" {
+				t.Fatalf("expected upgraded scheme couchbases, got %q", cs.Scheme)
+			}
+			return connstr.ResolvedConnSpec{
+				UseSsl:    true,
+				MemdHosts: []connstr.Address{{Host: "cb1", Port: connstr.DefaultSslMemdPort}},
+				HttpHosts: []connstr.Address{{Host: "cb1", Port: connstr.DefaultSslHttpPort}},
+			}, nil
+		}
+
+		seed, useTLS := resolveSeedConfigWithTLS([]string{"couchbase://cb1"}, true)
+		if !useTLS || !reflect.DeepEqual(seed.MemdAddrs, []string{"cb1:11207"}) {
+			t.Fatalf("unexpected seed=%+v useTLS=%v", seed, useTLS)
+		}
+	})
+
+	t.Run("https scheme and bare host:18091 resolve without panicking", func(t *testing.T) {
+		seed1, tls1 := resolveSeedConfigWithTLS([]string{"https://cb1:18091"}, true)
+		if !tls1 || len(seed1.HTTPAddrs) == 0 {
+			t.Fatalf("https://cb1:18091 failed: seed=%+v tls=%v", seed1, tls1)
+		}
+		seed2, tls2 := resolveSeedConfigWithTLS([]string{"cb1:18091"}, true)
+		if !tls2 || len(seed2.HTTPAddrs) == 0 {
+			t.Fatalf("cb1:18091 failed: seed=%+v tls=%v", seed2, tls2)
+		}
+	})
+}
+
+func TestClient_IdempotentCloseNilOffsetAndIncompleteSeqNosRetry(t *testing.T) {
+	c := NewClient(&config.Dcp{Hosts: []string{"h1:8091"}, BucketName: "b"}).(*client)
+	// Repeated Close/DcpClose on nil/closed client must be idempotent and never panic.
+	c.Close()
+	c.Close()
+	c.DcpClose()
+	c.DcpClose()
+
+	// Nil offset guard (verify openStreamWithOptions rejects nil offset cleanly when dcpAgent is checked).
+	if err := c.openStreamWithOptions(context.Background(), 0, gocbcore.OpenStreamOptions{}, nil, nil); err == nil {
+		t.Fatal("expected error for nil agent/offset")
+	}
+
+	// Incomplete seqNo snapshot error must be retryable by GetVBucketSeqNosWithContext.
+	if isNonRetryableVBSeqNosErr(errIncompleteVBucketSeqNos) {
+		t.Fatal("errIncompleteVBucketSeqNos must be retryable")
+	}
+	var attempts atomic.Int32
+	c.vbSeqNosRetryDelay = time.Millisecond
+	c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+		if attempts.Add(1) == 1 {
+			return nil, errIncompleteVBucketSeqNos
+		}
+		m := wrapper.CreateConcurrentSwissMap[uint16, uint64](4)
+		m.Store(0, 10)
+		return m, nil
+	}
+	res, err := c.GetVBucketSeqNosWithContext(context.Background(), false)
+	if err != nil || attempts.Load() != 2 {
+		t.Fatalf("expected retry on incomplete seqNos to succeed on attempt 2, got attempts=%d err=%v", attempts.Load(), err)
+	}
+	if v, ok := res.Load(0); !ok || v != 10 {
+		t.Fatalf("unexpected seqNos result: v=%d ok=%v", v, ok)
 	}
 }

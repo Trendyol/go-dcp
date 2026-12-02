@@ -66,7 +66,15 @@ func (h *healthCheck) Stop() {
 func (h *healthCheck) run(ctx context.Context) {
 	defer h.wg.Done()
 
-	interval := h.config.Interval
+	if h.client == nil {
+		logger.Log.Warn("health check skipped because client is nil")
+		return
+	}
+
+	var interval time.Duration
+	if h.config != nil {
+		interval = h.config.Interval
+	}
 	if interval <= 0 {
 		interval = time.Minute
 	}

@@ -52,15 +52,45 @@ func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffs
 	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
 	defer cancel()
 
-	eg, ctx := errgroup.WithContext(ctx)
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
+	eg := &errgroup.Group{}
 	eg.SetLimit(s.maxConcurrency())
 
 	for vbID, doc := range state {
 		if dirtyOffsets[vbID] {
-			eg.Go(s.saveVBucketCheckpoint(ctx, vbID, doc))
+			vb := vbID
+			d := doc
+			eg.Go(func() error {
+				if err := s.saveVBucketCheckpoint(ctx, vb, d)(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+				return nil
+			})
 		}
 	}
-	return eg.Wait()
+	_ = eg.Wait()
+	return errors.Join(errs...)
+}
+
+func isDocumentNotFoundErr(err error) bool {
+	if errors.Is(err, gocbcore.ErrDocumentNotFound) {
+		return true
+	}
+	var kvErr *gocbcore.KeyValueError
+	return errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound
+}
+
+func isDocumentExistsErr(err error) bool {
+	if errors.Is(err, gocbcore.ErrDocumentExists) {
+		return true
+	}
+	var kvErr *gocbcore.KeyValueError
+	return errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyExists
 }
 
 func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, checkpointDocument *models.CheckpointDocument) func() error {
@@ -71,14 +101,12 @@ func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, che
 			return err
 		}
 
-		err = upsertXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
-
-		var kvErr *gocbcore.KeyValueError
-		if err != nil && errors.As(err, &kvErr) && kvErr.StatusCode == memd.StatusKeyNotFound {
-			err = createDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
-
-			if err == nil {
-				err = upsertXattrsFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+		agent := s.client.GetMetaAgent()
+		err = upsertXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+		if err != nil && isDocumentNotFoundErr(err) {
+			err = createXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+			if err != nil && isDocumentExistsErr(err) {
+				err = upsertXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 			}
 		}
 		return err

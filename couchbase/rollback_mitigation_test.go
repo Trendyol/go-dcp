@@ -729,3 +729,43 @@ func TestRollbackMitigation_DeadNodeDoesNotStarveHealthyNodes(t *testing.T) {
 		t.Fatalf("expected all 50 healthy-node vBuckets observed despite dead N3, got %d", got)
 	}
 }
+
+func TestRollbackMitigation_FailoverAndObserveTimeoutTriggerConfigWatch(t *testing.T) {
+	rm := newTestObserveRM(func(*models.PersistSeqNo) {})
+	rm.activeGroupID.Store(1)
+	persisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](4)
+	persisted.Store(0, []*vbUUIDAndSeqNo{{vbUUID: 100, seqNo: 10}, {vbUUID: 100, seqNo: 10}})
+	rm.persistedSeqNos.Store(persisted)
+	vbUUIDs := wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](4)
+	vbUUIDs.Store(0, 100)
+	rm.vbUUIDMap.Store(vbUUIDs)
+
+	drainNotify := func() bool {
+		select {
+		case <-rm.configWatchNotifyCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// 1. ErrUnambiguousTimeout (e.g. absent replica routed to deadPipe) triggers configWatch.
+	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(nil, gocbcore.ErrUnambiguousTimeout)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	rm.observe(0, 1, 1, 100, &wg)
+	wg.Wait()
+	if !drainNotify() {
+		t.Fatal("expected ErrUnambiguousTimeout to notify configWatchNotifyCh")
+	}
+
+	// 2. Active replica VbUUID change / DidFailover immediately triggers configWatch.
+	rm.handleObserveResult(0, 0, 100, &gocbcore.ObserveVbResult{
+		VbID: 0, VbUUID: 200, PersistSeqNo: 15, DidFailover: true,
+	})
+	if !drainNotify() {
+		t.Fatal("expected active failover VbUUID change to notify configWatchNotifyCh")
+	}
+}

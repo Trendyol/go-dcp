@@ -257,4 +257,18 @@ func TestHTTPClient_TLSWithCustomRootCAE2E(t *testing.T) {
 	if _, err := plainHC.GetVersion(); err == nil {
 		t.Fatal("expected error refusing plaintext endpoint when secureConnection=true")
 	}
+
+	// Dual-stack IPv6 dial enabled, nil ping result guarded, and couchbases:// enforces HTTPS.
+	rawHC := NewHTTPClient(&config.Dcp{Hosts: []string{"couchbases://cb1"}}, &mockClient{
+		PingFunc: func() (*models.PingResult, error) { return nil, nil },
+	}).(*httpClient)
+	if !rawHC.httpClient.DialDualStack {
+		t.Fatal("expected fasthttp.Client.DialDualStack=true for IPv6 cluster support")
+	}
+	if rawHC.httpClient.TLSConfig == nil {
+		t.Fatal("expected TLSConfig configured when hosts use couchbases://")
+	}
+	if err := rawHC.Connect(); err == nil {
+		t.Fatal("expected Connect error when Ping returns nil result")
+	}
 }

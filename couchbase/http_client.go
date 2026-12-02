@@ -47,10 +47,16 @@ type httpClient struct {
 }
 
 func (h *httpClient) Connect() error {
+	if h.client == nil {
+		return errNilAgent
+	}
 	pingResult, err := h.client.Ping()
 	if err != nil {
 		logger.Log.Error("error while connecting as http to couchbase", "error", err)
 		return err
+	}
+	if pingResult == nil || pingResult.MgmtEndpoint == "" {
+		return errors.New("couchbase ping returned empty management endpoint")
 	}
 
 	h.baseURL = pingResult.MgmtEndpoint
@@ -58,8 +64,12 @@ func (h *httpClient) Connect() error {
 	return nil
 }
 
+func (h *httpClient) requiresHTTPS() bool {
+	return h.config != nil && (h.config.SecureConnection || hostsRequireTLS(h.config.Hosts))
+}
+
 func (h *httpClient) doRequest(req *fasthttp.Request, v interface{}) error {
-	if h.config.SecureConnection && !strings.HasPrefix(strings.ToLower(h.baseURL), "https://") {
+	if h.requiresHTTPS() && !strings.HasPrefix(strings.ToLower(h.baseURL), "https://") {
 		return errors.New("refusing to send credentials over non-https endpoint when secureConnection is enabled")
 	}
 
@@ -146,9 +156,10 @@ func NewHTTPClient(config *config.Dcp, client Client) HTTPClient {
 		MaxIdemponentCallAttempts: maxAttempts,
 		ReadTimeout:               timeout,
 		WriteTimeout:              timeout,
+		DialDualStack:             true,
 	}
 
-	if config.SecureConnection {
+	if config.SecureConnection || hostsRequireTLS(config.Hosts) {
 		tlsConfig := &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		}

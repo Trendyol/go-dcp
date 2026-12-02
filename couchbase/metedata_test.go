@@ -19,6 +19,7 @@ import (
 func restoreDocOps(t *testing.T) {
 	t.Helper()
 	origCreate := createDocumentFn
+	origCreateX := createXattrsFn
 	origUpdate := updateDocumentFn
 	origDelete := deleteDocumentFn
 	origUpsertX := upsertXattrsFn
@@ -28,6 +29,7 @@ func restoreDocOps(t *testing.T) {
 	origDeletePath := deletePathFn
 	t.Cleanup(func() {
 		createDocumentFn = origCreate
+		createXattrsFn = origCreateX
 		updateDocumentFn = origUpdate
 		deleteDocumentFn = origDelete
 		upsertXattrsFn = origUpsertX
@@ -74,6 +76,16 @@ func setupCBMetadataStore(t *testing.T) map[string][]byte {
 		mu.Lock()
 		defer mu.Unlock()
 		createdDocs[string(id)] = true
+		return nil
+	}
+	createXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string, value []byte, _ uint32) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if createdDocs[string(id)] {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyExists}
+		}
+		createdDocs[string(id)] = true
+		store[string(id)] = append([]byte(nil), value...)
 		return nil
 	}
 	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string) ([]byte, error) {
@@ -267,5 +279,76 @@ func TestCBMetadata_BoundedConcurrencyAndDirtyOnlyMarker(t *testing.T) {
 	}
 	if got := peakLoad.Load(); got > limit {
 		t.Fatalf("Load exceeded maxConcurrency=%d: peak=%d", limit, got)
+	}
+}
+
+func TestCBMetadata_SaveDoesNotAbortHealthyVBucketsAndUsesAtomicCreate(t *testing.T) {
+	restoreDocOps(t)
+
+	cfg := &config.Dcp{
+		Metadata:   config.Metadata{Type: config.MetadataTypeCouchbase},
+		Checkpoint: config.Checkpoint{Timeout: 2 * time.Second},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "grp"}},
+	}
+	meta := NewCBMetadata(&mockClient{GetNumVBucketsFunc: func() int { return 4 }}, cfg)
+
+	// 1. One failing vBucket must NOT cancel healthy vBuckets' Save writes.
+	var mu sync.Mutex
+	saved := map[string]bool{}
+	upsertXattrsFn = func(ctx context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string, _ []byte, _ uint32) error {
+		if bytes.HasSuffix(id, []byte(":0")) {
+			return errors.New("vb0 transient kv error")
+		}
+		// Sleep briefly so if errgroup.WithContext had been used, ctx would already be canceled!
+		time.Sleep(15 * time.Millisecond)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		mu.Lock()
+		saved[string(id)] = true
+		mu.Unlock()
+		return nil
+	}
+
+	state := map[uint16]*models.CheckpointDocument{
+		0: models.NewEmptyCheckpointDocument("b1"),
+		1: models.NewEmptyCheckpointDocument("b1"),
+		2: models.NewEmptyCheckpointDocument("b1"),
+	}
+	dirty := map[uint16]bool{0: true, 1: true, 2: true}
+	err := meta.Save(state, dirty, "b1")
+	if err == nil {
+		t.Fatal("expected Save error from vb 0")
+	}
+	mu.Lock()
+	vb1Saved, vb2Saved := saved[string(getCheckpointID(1, "grp"))], saved[string(getCheckpointID(2, "grp"))]
+	mu.Unlock()
+	if !vb1Saved || !vb2Saved {
+		t.Fatalf("expected healthy vb 1 & 2 to persist despite vb 0 failure: vb1=%v vb2=%v", vb1Saved, vb2Saved)
+	}
+
+	// 2. KeyNotFound falls back to atomic createXattrsFn; StatusKeyExists races cleanly back to upsertXattrsFn.
+	var upsertCalls, createXCalls, legacyCreateCalls atomic.Int32
+	createDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []byte, _ uint32, _ uint32) error {
+		legacyCreateCalls.Add(1)
+		return nil
+	}
+	upsertXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string, _ []byte, _ uint32) error {
+		if upsertCalls.Add(1) == 1 {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
+		}
+		return nil
+	}
+	createXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string, _ []byte, _ uint32) error {
+		createXCalls.Add(1)
+		return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyExists}
+	}
+
+	if err := meta.Save(map[uint16]*models.CheckpointDocument{0: models.NewEmptyCheckpointDocument("b1")}, map[uint16]bool{0: true}, "b1"); err != nil {
+		t.Fatalf("expected atomic create->exists->upsert retry to succeed, got %v", err)
+	}
+	if legacyCreateCalls.Load() != 0 || createXCalls.Load() != 1 || upsertCalls.Load() != 2 {
+		t.Fatalf("unexpected doc op counts: legacyCreate=%d createX=%d upsert=%d",
+			legacyCreateCalls.Load(), createXCalls.Load(), upsertCalls.Load())
 	}
 }

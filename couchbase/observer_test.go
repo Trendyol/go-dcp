@@ -3,6 +3,7 @@ package couchbase
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,11 +329,13 @@ func TestObserver_StaleRetiredBranchDoesNotLatchInvalidAndStartupPrevZeroResets(
 		RollbackMitigation: config.RollbackMitigation{Disabled: false, Interval: 10 * time.Millisecond},
 	}
 
-	// Startup prev == 0: ObserveVb(100, 500) arrives before OpenStream calls SetVbUUID(200),
-	// retiring 100 so a subsequent stale ObserveVb(100, 505) cannot invalidate branch 200.
+	// Startup prev == 0: ObserveVb(100, 500) arrives before OpenStream calls
+	// retireFailoverAncestors([100]) + SetVbUUID(200), retiring ancestor 100 so a
+	// subsequent stale ObserveVb(100, 505) cannot invalidate branch 200.
 	var forwarded1 int
 	obs := newTestObserver(cfg, func(models.ListenerArgs) { forwarded1++ }, func(models.DcpStreamEndContext) {})
 	obs.SetPersistSeqNoWithUUID(100, 500)
+	obs.retireFailoverAncestors([]gocbcore.FailoverEntry{{VbUUID: 100}})
 	obs.SetVbUUID(200)
 	if obs.GetPersistSeqNo() != 0 {
 		t.Fatalf("startup prev==0 inherited stale branch 100 persistSeqNo=%d, want 0", obs.GetPersistSeqNo())
@@ -1036,4 +1039,159 @@ func TestObserver_ConcurrentEndAndReopenWithInFlightOSOAndRollbackWait(t *testin
 		obs2.End(models.DcpStreamEnd{VbID: 3}, errors.New("node removed"))
 	}()
 	wg.Wait()
+}
+
+func TestObserver_StartupFailoverDoesNotRetireNewerBranch(t *testing.T) {
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: false, Interval: 10 * time.Millisecond},
+	}
+	var invalidated atomic.Bool
+	obs := newTestObserver(cfg, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {})
+	obs.SetBranchInvalidatedHandler(func(uint16, uint64) { invalidated.Store(true) })
+
+	// RollbackMitigation observes newer post-failover branch 200 BEFORE stale OpenStream completes on 100.
+	obs.SetPersistSeqNoWithUUID(200, 500)
+	obs.SetVbUUID(100) // prev == 0; 200 is NOT in failover ancestors of 100!
+	if obs.GetPersistSeqNo() != 0 {
+		t.Fatalf("expected unverified pre-open persistSeqNo reset to 0, got %d", obs.GetPersistSeqNo())
+	}
+
+	// Next RollbackMitigation tick reports live active branch 200 -> must NOT be retired, must invalidate stale 100!
+	obs.SetPersistSeqNoWithUUID(200, 505)
+	if !invalidated.Load() {
+		t.Fatal("expected newer branch 200 to invalidate stale stream branch 100 instead of being blindly retired")
+	}
+}
+
+func TestObserver_AttemptStreamObserverFencesStaleEventsAndLateEnd(t *testing.T) {
+	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
+	var (
+		mu       sync.Mutex
+		emitted  []models.InternalDcpMutation
+		endCalls int
+	)
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		if m, ok := args.Event.(models.InternalDcpMutation); ok {
+			mu.Lock()
+			emitted = append(emitted, m)
+			mu.Unlock()
+		}
+	}, func(models.DcpStreamEndContext) {
+		mu.Lock()
+		endCalls++
+		mu.Unlock()
+	})
+
+	// Bind Stream 1 on VbUUID=100.
+	s1, gen1 := obs.bindStreamAttempt()
+	if !obs.setVbUUIDForAttempt(gen1, 100) {
+		t.Fatal("expected setVbUUIDForAttempt(gen1) to succeed")
+	}
+	s1.SnapshotMarker(gocbcore.DcpSnapshotMarker{VbID: 3, StartSeqNo: 100, EndSeqNo: 200})
+	// Stream 1 ends and Stream 2 opens on rolled-back VbUUID=200 with snapshot [80, 120].
+	s1.End(gocbcore.DcpStreamEnd{VbID: 3}, errors.New("failover"))
+	s2, gen2 := obs.bindStreamAttempt()
+	if !obs.setVbUUIDForAttempt(gen2, 200) {
+		t.Fatal("expected setVbUUIDForAttempt(gen2) to succeed")
+	}
+	s2.SnapshotMarker(gocbcore.DcpSnapshotMarker{VbID: 3, StartSeqNo: 80, EndSeqNo: 120})
+
+	nowCas := uint64(time.Now().UnixNano())
+	// Stale Stream 1 packets arriving after Stream 2 opened must be silently dropped (no panic, no phantom emit).
+	s1.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 150, Key: []byte("stale-oob"), Cas: nowCas})
+	s1.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 95, Key: []byte("stale-phantom"), Cas: nowCas})
+	s1.SnapshotMarker(gocbcore.DcpSnapshotMarker{VbID: 3, StartSeqNo: 100, EndSeqNo: 200})
+	// Late duplicate End from Stream 1 must NOT kill Stream 2 or fire endListener again.
+	s1.End(gocbcore.DcpStreamEnd{VbID: 3}, errors.New("late end"))
+
+	// Healthy Stream 2 mutation must still succeed with VbUUID=200.
+	s2.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 85, Key: []byte("live"), Cas: nowCas})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if endCalls != 1 {
+		t.Fatalf("expected late stale End to be ignored (endCalls=1), got %d", endCalls)
+	}
+	if len(emitted) != 1 || string(emitted[0].Key) != "live" || emitted[0].Offset.VbUUID != 200 {
+		t.Fatalf("expected only live mutation under VbUUID=200, got %+v", emitted)
+	}
+}
+
+func TestObserver_OSOSnapshot_EndTimeClampsMaxSeqAndTriggersHandler(t *testing.T) {
+	endTime := time.Unix(2000, 0)
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Dcp:                config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &endTime},
+	}
+	var (
+		received       []models.ListenerArgs
+		endTimeTrigger atomic.Int32
+	)
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		received = append(received, args)
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetEndTimeReachedHandler(func(uint16) { endTimeTrigger.Add(1) })
+	obs.SetVbUUID(777)
+
+	beforeCas := uint64(1500) * 1000000000
+	afterCas := uint64(2500) * 1000000000
+
+	// Out-of-order OSO delivery: seq 100 (>EndTime), seq 50 (>EndTime), seq 60 (<=EndTime), seq 10 (<=EndTime).
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 100, Cas: afterCas})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 50, Cas: afterCas})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 60, Cas: beforeCas})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 10, Cas: beforeCas})
+	obs.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+
+	endEv := received[len(received)-1].Event.(models.InternalDcpOSOSnapshot)
+	// minSkipped is 50 -> maxSeq (60) must be clamped strictly below 50 to 49 so resuming never loses seq 50..100!
+	if endEv.Offset == nil || endEv.Offset.SeqNo != 49 {
+		t.Fatalf("expected OSO end offset clamped to 49 (< minSkipped 50), got %+v", endEv.Offset)
+	}
+	if endTimeTrigger.Load() != 1 {
+		t.Fatalf("expected endTimeReachedHandler triggered once on OSO End, got %d", endTimeTrigger.Load())
+	}
+}
+
+func TestObserver_PrefetchHintsResolveNewScopeAndCollectionImmediately(t *testing.T) {
+	cfg := &config.Dcp{
+		ScopeName:          config.WildcardScopeName,
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+	}
+	reg, err := NewCollectionRegistry(cfg, &gocbcore.Manifest{UID: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotMut models.InternalDcpMutation
+	obs := newTestObserver(cfg, func(args models.ListenerArgs) {
+		// Simulate prefetch queue: do NOT invoke reg.ApplyScopeCreated / ApplyCollectionCreated yet!
+		if m, ok := args.Event.(models.InternalDcpMutation); ok {
+			gotMut = m
+		}
+	}, func(models.DcpStreamEndContext) {})
+	obs.SetCollectionRegistry(reg)
+	obs.SetVbUUID(1)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 3, StartSeqNo: 1, EndSeqNo: 10})
+
+	obs.CreateScope(gocbcore.DcpScopeCreation{VbID: 3, SeqNo: 2, ManifestUID: 2, ScopeID: 9, Key: []byte("sales")})
+	obs.CreateCollection(gocbcore.DcpCollectionCreation{VbID: 3, SeqNo: 3, ManifestUID: 3, ScopeID: 9, CollectionID: 15, Key: []byte("orders")})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 4, CollectionID: 15, Key: []byte("k1"), Cas: uint64(time.Now().UnixNano())})
+
+	if gotMut.ScopeName != "sales" || gotMut.CollectionName != "orders" {
+		t.Fatalf("expected prefetched mutation resolved to sales.orders, got %s.%s", gotMut.ScopeName, gotMut.CollectionName)
+	}
+
+	// Worker-side Apply* must still treat both events as first-time deliveries (preserving SystemEventHandler + metrics).
+	if _, first := reg.ApplyScopeCreated(models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 2, ScopeID: 9, Key: []byte("sales")},
+	}); !first {
+		t.Fatal("expected worker-side ApplyScopeCreated to remain first=true")
+	}
+	if _, first := reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 3, ScopeID: 9, CollectionID: 15, Key: []byte("orders")},
+	}); !first {
+		t.Fatal("expected worker-side ApplyCollectionCreated to remain first=true")
+	}
 }

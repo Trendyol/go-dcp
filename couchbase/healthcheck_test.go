@@ -182,6 +182,11 @@ func TestHealthCheck_CanceledDuringRetryAndConcurrentStartStop(t *testing.T) {
 	go func() { defer wg.Done(); hc2.Stop() }()
 	wg.Wait()
 	hc2.Stop()
+
+	// Nil config or nil client must not panic when started and stopped.
+	hcNilClient := NewHealthCheck(nil, nil)
+	hcNilClient.Start()
+	hcNilClient.Stop()
 }
 
 type mockClient struct {

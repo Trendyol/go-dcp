@@ -27,6 +27,7 @@ func restoreDocOps(t *testing.T) {
 	origGet := getDocumentFn
 	origCreatePath := createPathFn
 	origDeletePath := deletePathFn
+	origDeletePathsWithCas := deletePathsWithCasFn
 	t.Cleanup(func() {
 		createDocumentFn = origCreate
 		addDocumentFn = origAdd
@@ -37,6 +38,7 @@ func restoreDocOps(t *testing.T) {
 		getDocumentFn = origGet
 		createPathFn = origCreatePath
 		deletePathFn = origDeletePath
+		deletePathsWithCasFn = origDeletePathsWithCas
 	})
 }
 
@@ -364,5 +366,16 @@ func TestCBMetadata_SaveDoesNotAbortHealthyVBucketsAndUsesAtomicCreate(t *testin
 	}
 	if addCalls.Load() != 1 || upsertCalls.Load() != 1 {
 		t.Fatalf("expected 1 add + 1 upsert on add failure, got add=%d upsert=%d", addCalls.Load(), upsertCalls.Load())
+	}
+
+	// 4. Already-canceled context short-circuits saveVBucketCheckpoint without dispatching KV ops.
+	upsertCalls.Store(0)
+	cxlCtx, cxlCancel := context.WithCancel(context.Background())
+	cxlCancel()
+	if err := meta.(*cbMetadata).saveVBucketCheckpoint(cxlCtx, 0, models.NewEmptyCheckpointDocument("b1"))(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from saveVBucketCheckpoint, got %v", err)
+	}
+	if upsertCalls.Load() != 0 {
+		t.Fatalf("expected 0 KV ops dispatched on canceled ctx, got %d", upsertCalls.Load())
 	}
 }

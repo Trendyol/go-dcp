@@ -1019,4 +1019,38 @@ func TestClient_ConnectDcpConnectAndDocOpHelpers(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatalf("expected nil from clean MutateInResult, got %v", err)
 	}
+
+	// TLS detection for SSL ports/schemes & mixed-host seed config resolution.
+	for _, host := range []string{"cb1:18091", "cb1:11207", "ns_server://cb1:18091", "https://cb1", "couchbases://cb1"} {
+		if !hostsRequireTLS([]string{host}) {
+			t.Fatalf("expected hostsRequireTLS(%q) == true", host)
+		}
+	}
+	seedMixed, tlsMixed := resolveSeedConfigWithTLS([]string{"node1", "couchbases://node2"}, false)
+	if !tlsMixed || !reflect.DeepEqual(seedMixed.HTTPAddrs, []string{"node1:18091", "node2:18091"}) {
+		t.Fatalf("mixed TLS seed mismatch: tls=%v http=%v memd=%v", tlsMixed, seedMixed.HTTPAddrs, seedMixed.MemdAddrs)
+	}
+	seedMulti, tlsMulti := resolveSeedConfigWithTLS([]string{"couchbase://node1:11207,node2"}, true)
+	if !tlsMulti || !reflect.DeepEqual(seedMulti.HTTPAddrs, []string{"node2:18091"}) {
+		t.Fatalf("multi-host TLS seed mismatch: tls=%v http=%v memd=%v", tlsMulti, seedMulti.HTTPAddrs, seedMulti.MemdAddrs)
+	}
+	seedSynth, _ := resolveSeedConfigWithTLS([]string{"cb1:8091"}, true)
+	for _, ma := range seedSynth.MemdAddrs {
+		if ma == "cb1:11210" {
+			t.Fatalf("expected synthesized memd port upgraded from 11210 under TLS, got %v", seedSynth.MemdAddrs)
+		}
+	}
+
+	// Pre-canceled context guard in checkDocOpPreconditions & DeletePathsWithCas.
+	cxlCtx, cxlCancel := context.WithCancel(context.Background())
+	cxlCancel()
+	if err := checkDocOpPreconditions(cxlCtx, &gocbcore.Agent{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from checkDocOpPreconditions, got %v", err)
+	}
+	if _, err := DeletePathsWithCas(cxlCtx, &gocbcore.Agent{}, "_default", "_default", []byte("k"), []string{"p"}, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from DeletePathsWithCas, got %v", err)
+	}
+	if cas, err := DeletePathsWithCas(context.Background(), nil, "", "", nil, nil, 7); err != nil || cas != 7 {
+		t.Fatalf("expected empty DeletePathsWithCas no-op (7, nil), got (%d, %v)", cas, err)
+	}
 }

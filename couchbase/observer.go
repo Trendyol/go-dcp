@@ -94,6 +94,7 @@ type InFlightWaiter interface {
 type streamAttemptBinder interface {
 	bindStreamAttempt() (gocbcore.StreamObserver, uint64)
 	setVbUUIDForAttempt(attemptGen uint64, vbUUID gocbcore.VbUUID) bool
+	invalidateStreamAttempt(attemptGen uint64)
 }
 
 // TypedEventHandlers receives zero-allocation typed data events directly from
@@ -153,6 +154,7 @@ type observer struct {
 	vbUUID                   atomic.Uint64
 	streamGenAtomic          atomic.Uint64
 	persistSeqNoAtomic       atomic.Uint64
+	latestSeqNo              atomic.Uint64
 	totalMutations           atomic.Uint64
 	totalDeletions           atomic.Uint64
 	totalExpirations         atomic.Uint64
@@ -160,7 +162,6 @@ type observer struct {
 	persistVbUUID            gocbcore.VbUUID
 	streamGen                uint64
 	catchupSeqNo             uint64
-	latestSeqNo              uint64
 	osoMaxSeqNo              uint64
 	osoMinSkippedSeqNo       uint64
 	persistMu                sync.RWMutex
@@ -212,6 +213,9 @@ func (so *observer) IsBranchInvalidatedAt(streamGen uint64) bool {
 }
 
 func (so *observer) OnStreamOpen(result StreamOpenResult) {
+	if result.RolledBack && (result.LatestSeqNo != 0 || result.SeqNo == 0) {
+		so.latestSeqNo.Store(uint64(result.LatestSeqNo))
+	}
 	if so.streamOpenHandler != nil {
 		so.streamOpenHandler(result)
 	}
@@ -244,7 +248,7 @@ func (so *observer) buildOffset(seqNo uint64) *models.Offset {
 		SnapshotMarker: &entry.snap,
 		VbUUID:         gocbcore.VbUUID(so.vbUUID.Load()),
 		SeqNo:          seqNo,
-		LatestSeqNo:    so.latestSeqNo,
+		LatestSeqNo:    so.latestSeqNo.Load(),
 	}
 	return &entry.offset
 }
@@ -255,6 +259,17 @@ func (so *observer) IsStaleOffset(
 	candidateVbUUID gocbcore.VbUUID,
 	candidateSeqNo uint64,
 ) bool {
+	if candidateVbUUID != 0 {
+		activeVbUUID := gocbcore.VbUUID(so.vbUUID.Load())
+		if candidateVbUUID != activeVbUUID {
+			so.persistMu.RLock()
+			_, candRetired := so.retiredVbUUIDs[candidateVbUUID]
+			so.persistMu.RUnlock()
+			if candRetired {
+				return true
+			}
+		}
+	}
 	if currentVbUUID == candidateVbUUID {
 		return currentSeqNo > candidateSeqNo
 	}
@@ -632,7 +647,7 @@ func (so *observer) buildEventOffset(seqNo uint64) models.EventOffset {
 		EndSeqNo:    endSeqNo,
 		VbUUID:      gocbcore.VbUUID(so.vbUUID.Load()),
 		SeqNo:       seqNo,
-		LatestSeqNo: so.latestSeqNo,
+		LatestSeqNo: so.latestSeqNo.Load(),
 	}
 }
 
@@ -867,6 +882,10 @@ func (so *observer) handleLegacyExpiration(event gocbcore.DcpExpiration, eventTi
 	}
 }
 
+func casToEventTime(cas uint64) time.Time {
+	return time.Unix(int64(cas/1_000_000_000), int64(cas%1_000_000_000))
+}
+
 func (so *observer) Mutation(event gocbcore.DcpMutation) {
 	so.mutationAt(event, so.streamGenAtomic.Load())
 }
@@ -877,7 +896,7 @@ func (so *observer) mutationAt(event gocbcore.DcpMutation, expectedGen uint64) {
 	}
 	defer so.eventMu.Unlock()
 
-	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
+	eventTime := casToEventTime(event.Cas)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
 	}
@@ -902,7 +921,7 @@ func (so *observer) deletionAt(event gocbcore.DcpDeletion, expectedGen uint64) {
 	}
 	defer so.eventMu.Unlock()
 
-	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
+	eventTime := casToEventTime(event.Cas)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
 	}
@@ -927,7 +946,7 @@ func (so *observer) expirationAt(event gocbcore.DcpExpiration, expectedGen uint6
 	}
 	defer so.eventMu.Unlock()
 
-	eventTime := time.Unix(int64(event.Cas/1000000000), 0)
+	eventTime := casToEventTime(event.Cas)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
 	}
@@ -1429,6 +1448,18 @@ func (so *observer) bindStreamAttempt() (gocbcore.StreamObserver, uint64) {
 	return &attemptStreamObserver{obs: so, gen: gen}, gen
 }
 
+func (so *observer) invalidateStreamAttempt(attemptGen uint64) {
+	so.persistMu.Lock()
+	if so.streamGen == attemptGen {
+		so.streamGen++
+		so.streamGenAtomic.Store(so.streamGen)
+		so.branchInvalidated = true
+		so.branchInvalidatedAtomic.Store(true)
+	}
+	so.persistMu.Unlock()
+	so.notifyPersist()
+}
+
 func (so *observer) setVbUUIDForAttempt(attemptGen uint64, vbUUID gocbcore.VbUUID) bool {
 	so.persistMu.Lock()
 	if so.streamGen != attemptGen {
@@ -1520,9 +1551,8 @@ func NewObserver(
 	collectionIDs map[uint32]string,
 	tc *tracing.TracerComponent,
 ) Observer {
-	return &observer{
+	obs := &observer{
 		vbID:            vbID,
-		latestSeqNo:     latestSeqNo,
 		tracer:          tc,
 		observerLabels:  tracing.NewObserverLabels(vbID, collectionIDs),
 		collectionIDs:   collectionIDs,
@@ -1532,4 +1562,6 @@ func NewObserver(
 		closeCh:         make(chan struct{}),
 		persistNotifyCh: make(chan struct{}, 1),
 	}
+	obs.latestSeqNo.Store(latestSeqNo)
+	return obs
 }

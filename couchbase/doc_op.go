@@ -12,17 +12,30 @@ import (
 const defaultDocOpTimeout = 30 * time.Second
 
 var (
-	errNilAgent      = errors.New("couchbase agent is nil")
-	createDocumentFn = CreateDocument
-	addDocumentFn    = AddDocument
-	updateDocumentFn = UpdateDocument
-	deleteDocumentFn = DeleteDocument
-	upsertXattrsFn   = UpsertXattrs
-	getXattrsFn      = GetXattrs
-	getDocumentFn    = Get
-	createPathFn     = CreatePath
-	deletePathFn     = DeletePath
+	errNilAgent          = errors.New("couchbase agent is nil")
+	createDocumentFn     = CreateDocument
+	addDocumentFn        = AddDocument
+	updateDocumentFn     = UpdateDocument
+	deleteDocumentFn     = DeleteDocument
+	upsertXattrsFn       = UpsertXattrs
+	getXattrsFn          = GetXattrs
+	getDocumentFn        = Get
+	createPathFn         = CreatePath
+	deletePathFn         = DeletePath
+	deletePathsWithCasFn = DeletePathsWithCas
 )
+
+func checkDocOpPreconditions(ctx context.Context, agent *gocbcore.Agent) error {
+	if agent == nil {
+		return errNilAgent
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func resolveDocOpDeadline(ctx context.Context) time.Time {
 	if ctx != nil {
@@ -59,8 +72,8 @@ func AddDocument(ctx context.Context,
 	flags uint32,
 	expiry uint32,
 ) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -98,8 +111,8 @@ func CreateDocument(ctx context.Context,
 	flags uint32,
 	expiry uint32,
 ) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -137,8 +150,8 @@ func UpdateDocument(ctx context.Context,
 	expiry uint32,
 	cas *gocbcore.Cas,
 ) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -176,8 +189,8 @@ func UpdateDocument(ctx context.Context,
 }
 
 func DeleteDocument(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -212,8 +225,8 @@ func UpsertXattrs(ctx context.Context,
 	value []byte,
 	expiry uint32,
 ) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -256,8 +269,8 @@ func GetXattrs(
 	id []byte,
 	path string,
 ) ([]byte, error) {
-	if agent == nil {
-		return nil, errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return nil, err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -309,8 +322,8 @@ func GetXattrs(
 }
 
 func Get(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte) (*gocbcore.GetResult, error) {
-	if agent == nil {
-		return nil, errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return nil, err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -355,8 +368,8 @@ func CreatePath(ctx context.Context,
 	value []byte,
 	flags memd.SubdocDocFlag,
 ) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -397,8 +410,8 @@ func DeletePath(ctx context.Context,
 	id []byte,
 	path []byte,
 ) error {
-	if agent == nil {
-		return errNilAgent
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return err
 	}
 
 	opm := NewAsyncOp(ctx)
@@ -428,4 +441,64 @@ func DeletePath(ctx context.Context,
 	}
 
 	return <-ch
+}
+
+// DeletePathsWithCas deletes up to 16 subdoc paths atomically under the given
+// CAS so stale membership monitors cannot prune a member that already refreshed
+// its heartbeat or re-registered.
+func DeletePathsWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	paths []string,
+	cas gocbcore.Cas,
+) (gocbcore.Cas, error) {
+	if len(paths) == 0 {
+		return cas, nil
+	}
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return 0, err
+	}
+
+	ops := make([]gocbcore.SubDocOp, len(paths))
+	for i, p := range paths {
+		ops[i] = gocbcore.SubDocOp{
+			Op:   memd.SubDocOpDelete,
+			Path: p,
+		}
+	}
+
+	type mutateOutcome struct {
+		cas gocbcore.Cas
+		err error
+	}
+	opm := NewAsyncOp(ctx)
+	deadline := resolveDocOpDeadline(ctx)
+	ch := make(chan mutateOutcome, 1)
+
+	op, err := agent.MutateIn(gocbcore.MutateInOptions{
+		Key:            id,
+		Cas:            cas,
+		Ops:            ops,
+		Deadline:       deadline,
+		ScopeName:      scopeName,
+		CollectionName: collectionName,
+		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+	}, func(result *gocbcore.MutateInResult, err error) {
+		var nextCas gocbcore.Cas
+		if result != nil {
+			nextCas = result.Cas
+		}
+		ch <- mutateOutcome{cas: nextCas, err: extractMutateInErr(result, err)}
+		opm.Resolve()
+	})
+
+	err = opm.Wait(op, err)
+	if err != nil {
+		return 0, err
+	}
+
+	out := <-ch
+	return out.cas, out.err
 }

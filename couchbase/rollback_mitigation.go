@@ -609,7 +609,7 @@ func (r *rollbackMitigation) runObserveSweep(ctx context.Context, groupID int, s
 		return
 	}
 
-	sweepCtx, sweepCancel := context.WithTimeout(ctx, rollbackMitigationObserveTimeout)
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, rollbackMitigationObserveTimeout+250*time.Millisecond)
 	defer sweepCancel()
 
 	maxTotalConc := rollbackMitigationMaxObserveConc
@@ -641,6 +641,9 @@ func (r *rollbackMitigation) runObserveSweep(ctx context.Context, groupID int, s
 		}(tasks)
 	}
 	serverWG.Wait()
+	if errors.Is(sweepCtx.Err(), context.DeadlineExceeded) && !r.closed.Load() {
+		r.triggerConfigWatch()
+	}
 }
 
 func (r *rollbackMitigation) startObserve(groupID int, stopCh <-chan struct{}, doneCh chan<- struct{}) {

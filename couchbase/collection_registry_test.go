@@ -541,4 +541,64 @@ func TestCollectionRegistry_CoverageEdgeBranches(t *testing.T) {
 	if len(bucketReg.deletedScopes) > maxDeletedTombstones {
 		t.Fatalf("deletedScopes exceeded cap: %d", len(bucketReg.deletedScopes))
 	}
+
+	// 4. Tombstone eviction advances evictedTombstoneMaxUID only to evicted tombstone's UID (not current manifestUID),
+	// so live collections created at manifestUID-1 arriving slightly out-of-order are NOT tombstoned.
+	allCfg := &config.Dcp{ScopeName: config.WildcardScopeName, CollectionNames: []string{config.WildcardCollectionName}}
+	colReg, err := NewCollectionRegistry(
+		allCfg,
+		&gocbcore.Manifest{UID: 1, Scopes: []gocbcore.ManifestScope{{UID: 0, Name: "_default"}}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxDeletedTombstones {
+		colReg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+			DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{
+				ManifestUID: uint64(10 + i), ScopeID: 0, CollectionID: uint32(1000 + i),
+			},
+		})
+	}
+	// Trigger eviction with a high-UID drop (UID 10000); evicted tombstone was deleted at UID 10.
+	colReg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+		DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{
+			ManifestUID: 10000, ScopeID: 0, CollectionID: 99999,
+		},
+	})
+	if colReg.evictedTombstoneMaxUID != 10 {
+		t.Fatalf("evictedTombstoneMaxUID = %d, want evicted entry UID 10", colReg.evictedTombstoneMaxUID)
+	}
+	// Live collection created at UID 9999 arriving after UID 10000 drop must stay live, not tombstoned.
+	colReg.RegisterCollectionMeta(0, 77777, "fresh-col", 0, 9999)
+	colReg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+			ManifestUID: 9999, ScopeID: 0, CollectionID: 77777, Key: []byte("fresh-col"),
+		},
+	})
+	if _, active := colReg.ActiveCollectionIDsMap()[77777]; !active {
+		t.Fatal("expected live collection 77777 (UID 9999) to remain active after tombstone eviction at UID 10")
+	}
+
+	// 5. RegisterCollectionMeta + seenEvents eviction before ApplyCollectionCreated still activates collection.
+	evictReg, err := NewCollectionRegistry(
+		allCfg,
+		&gocbcore.Manifest{UID: 1, Scopes: []gocbcore.ManifestScope{{UID: 0, Name: "_default"}}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evictReg.RegisterCollectionMeta(0, 88888, "pre-cached", 0, 50)
+	evictReg.mu.Lock()
+	evictReg.evictedBelowManifestUID = 100 // simulates seenEvents eviction while event waited in prefetch queue
+	evictReg.mu.Unlock()
+	evictReg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{
+			ManifestUID: 50, ScopeID: 0, CollectionID: 88888, Key: []byte("pre-cached"),
+		},
+	})
+	if _, active := evictReg.ActiveCollectionIDsMap()[88888]; !active {
+		t.Fatal("expected ApplyCollectionCreated to activate pre-cached collection 88888 even when !first")
+	}
 }

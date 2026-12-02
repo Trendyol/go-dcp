@@ -768,6 +768,17 @@ func TestRollbackMitigation_FailoverAndObserveTimeoutTriggerConfigWatch(t *testi
 	if !drainNotify() {
 		t.Fatal("expected active failover VbUUID change to notify configWatchNotifyCh")
 	}
+
+	// 3. Sweep context DeadlineExceeded triggers configWatch even when ObserveVb cancels with ErrRequestCanceled.
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(nil, gocbcore.ErrRequestCanceled)
+	}
+	rm.runObserveSweep(expiredCtx, 1, make(chan struct{}))
+	if !drainNotify() {
+		t.Fatal("expected expired sweepCtx in runObserveSweep to trigger configWatchNotifyCh")
+	}
 }
 
 type rmTestPendingOp struct {

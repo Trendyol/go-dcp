@@ -61,9 +61,21 @@ func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffs
 
 	for vbID, doc := range state {
 		if dirtyOffsets[vbID] {
+			if err := ctx.Err(); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				break
+			}
 			vb := vbID
 			d := doc
 			eg.Go(func() error {
+				if err := ctx.Err(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+					return nil
+				}
 				if err := s.saveVBucketCheckpoint(ctx, vb, d)(); err != nil {
 					mu.Lock()
 					errs = append(errs, err)
@@ -102,10 +114,19 @@ func (s *cbMetadata) saveVBucketCheckpoint(ctx context.Context, vbID uint16, che
 		}
 
 		agent := s.client.GetMetaAgent()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err = upsertXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 		if err != nil && isDocumentNotFoundErr(err) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			err = addDocumentFn(ctx, agent, s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
 			if err == nil || isDocumentExistsErr(err) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 				err = upsertXattrsFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
 			}
 		}
@@ -138,8 +159,14 @@ func (s *cbMetadata) Load(
 	eg.SetLimit(s.maxConcurrency())
 
 	for _, vbID := range vbIds {
+		if loadCtx.Err() != nil {
+			break
+		}
 		vb := vbID
 		eg.Go(func() error {
+			if err := loadCtx.Err(); err != nil {
+				return err
+			}
 			id := getCheckpointID(vb, s.config.Dcp.Group.Name)
 
 			data, err := getXattrsFn(loadCtx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id, helpers.Name)
@@ -190,8 +217,20 @@ func (s *cbMetadata) Clear(vbIds []uint16) error {
 	eg.SetLimit(s.maxConcurrency())
 
 	for _, vbID := range vbIds {
+		if err := ctx.Err(); err != nil {
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+			break
+		}
 		vb := vbID
 		eg.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				return nil
+			}
 			id := getCheckpointID(vb, s.config.Dcp.Group.Name)
 
 			err := deleteDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)

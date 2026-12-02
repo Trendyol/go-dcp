@@ -1341,3 +1341,57 @@ func TestObserver_TypedHandlersAttemptForwardingAndLifecycleBranches(t *testing.
 		t.Fatal("expected sendOrSkip false on closed observer")
 	}
 }
+
+func TestObserver_SubSecondCASRollbackLatestSeqNoAndAttemptInvalidation(t *testing.T) {
+	// 1. Sub-second CAS precision for StartTime and EndTime (no nanosecond truncation).
+	startTime := time.Unix(2000, 250_000_000)
+	endTime := time.Unix(2000, 750_000_000)
+	cfg := &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		Checkpoint:         config.Checkpoint{AutoReset: config.CheckpointAutoResetTimestamp, StartTime: &startTime},
+		Dcp:                config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &endTime},
+	}
+	var gotMutSeqs []uint64
+	obs := NewObserver(cfg, 0, 500, func(args models.ListenerArgs) {
+		if m, ok := args.Event.(models.DcpMutation); ok {
+			gotMutSeqs = append(gotMutSeqs, m.SeqNo)
+		}
+	}, func(models.DcpStreamEndContext) {}, map[uint32]string{}, tracing.NewTracerComponent()).(*observer)
+	obs.SetVbUUID(10)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 10})
+
+	// 2000.200s (< startTime) skipped; 2000.500s (in window) delivered; 2000.800s (> endTime) filtered!
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 1, Cas: uint64(time.Unix(2000, 200_000_000).UnixNano())})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 2, Cas: uint64(time.Unix(2000, 500_000_000).UnixNano())})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 3, Cas: uint64(time.Unix(2000, 800_000_000).UnixNano())})
+	if len(gotMutSeqs) != 1 || gotMutSeqs[0] != 2 {
+		t.Fatalf("expected only in-window seqNo 2 delivered with sub-second CAS, got %v", gotMutSeqs)
+	}
+
+	// 2. OnStreamOpen updates observer.latestSeqNo on rollback so buildOffset/buildEventOffset stay clamped.
+	obs.OnStreamOpen(StreamOpenResult{VbID: 0, VbUUID: 20, SeqNo: 50, LatestSeqNo: 80, RolledBack: true})
+	if off := obs.buildOffset(51); off.LatestSeqNo != 80 {
+		t.Fatalf("buildOffset LatestSeqNo = %d, want clamped 80", off.LatestSeqNo)
+	}
+	if eOff := obs.buildEventOffset(51); eOff.LatestSeqNo != 80 {
+		t.Fatalf("buildEventOffset LatestSeqNo = %d, want clamped 80", eOff.LatestSeqNo)
+	}
+
+	// 3. IsStaleOffset rejects retired candidateVbUUID even when currentVbUUID == candidateVbUUID.
+	obs.SetVbUUID(200) // retires 10
+	if !obs.IsStaleOffset(10, 5, 10, 11) {
+		t.Fatal("expected IsStaleOffset true for retired VbUUID 10 even when current == candidate")
+	}
+
+	// 4. invalidateStreamAttempt fences synthetic End emitted by op.Cancel().
+	var endCalls atomic.Int32
+	obs3 := NewObserver(&config.Dcp{}, 0, 100, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {
+		endCalls.Add(1)
+	}, map[uint32]string{}, tracing.NewTracerComponent()).(*observer)
+	attemptObs, gen := obs3.bindStreamAttempt()
+	obs3.invalidateStreamAttempt(gen)
+	attemptObs.End(gocbcore.DcpStreamEnd{VbID: 0}, gocbcore.ErrRequestCanceled)
+	if endCalls.Load() != 0 {
+		t.Fatalf("expected invalidated attempt End to be dropped, got %d end calls", endCalls.Load())
+	}
+}

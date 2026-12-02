@@ -224,6 +224,13 @@ func (s *client) Ping() (*models.PingResult, error) {
 	return s.pingWithContext(context.Background())
 }
 
+func (s *client) PingWithContext(ctx context.Context) (*models.PingResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.pingWithContext(ctx)
+}
+
 func (s *client) pingWithContext(parentCtx context.Context) (*models.PingResult, error) {
 	agent := s.GetAgent()
 	if agent == nil {
@@ -444,9 +451,20 @@ func sanitizeHostsForLog(hosts []string) []string {
 
 func hostsRequireTLS(hosts []string) bool {
 	for _, h := range hosts {
-		lower := strings.ToLower(strings.TrimSpace(h))
-		if strings.HasPrefix(lower, "couchbases://") || strings.HasPrefix(lower, "https://") {
+		trimmed := strings.TrimSpace(h)
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "couchbases://") ||
+			strings.HasPrefix(lower, "https://") ||
+			strings.HasPrefix(lower, "ns_server://") {
 			return true
+		}
+		if !strings.Contains(trimmed, "://") {
+			if _, portStr, err := net.SplitHostPort(trimmed); err == nil {
+				if port, pErr := strconv.Atoi(portStr); pErr == nil &&
+					(port == connstr.DefaultSslHttpPort || port == connstr.DefaultSslMemdPort) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -502,13 +520,56 @@ func normalizeHostForSeed(host string, secureConnection bool) (string, bool) {
 	return trimmed, false
 }
 
+func collectExplicitPorts(addrs []connstr.Address) map[string]int {
+	explicitPortByHost := make(map[string]int, len(addrs))
+	for _, addr := range addrs {
+		clean := strings.TrimSuffix(strings.TrimPrefix(addr.Host, "["), "]")
+		if addr.Port != -1 {
+			explicitPortByHost[clean] = addr.Port
+		}
+	}
+	return explicitPortByHost
+}
+
+func appendResolvedSeedAddrs(
+	seedCfg *gocbcore.SeedConfig,
+	out connstr.ResolvedConnSpec,
+	explicitPortByHost map[string]int,
+	effectiveTLS bool,
+) {
+	for _, specHost := range out.MemdHosts {
+		cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
+		port := specHost.Port
+		explicitPort, hasExplicit := explicitPortByHost[cleanHost]
+		isSynthesizedMemd := port == connstr.DefaultMemdPort && explicitPort != connstr.DefaultMemdPort
+		if effectiveTLS && !out.UseSsl && (!hasExplicit || isSynthesizedMemd) {
+			port = connstr.DefaultSslMemdPort
+		}
+		seedCfg.MemdAddrs = append(seedCfg.MemdAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+	}
+
+	for _, specHost := range out.HttpHosts {
+		cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
+		port := specHost.Port
+		if _, hasExplicit := explicitPortByHost[cleanHost]; effectiveTLS && !out.UseSsl && !hasExplicit {
+			port = connstr.DefaultSslHttpPort
+		}
+		seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+	}
+
+	if out.NSServerHost != nil {
+		cleanHost := strings.TrimSuffix(strings.TrimPrefix(out.NSServerHost.Host, "["), "]")
+		seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(out.NSServerHost.Port)))
+	}
+}
+
 func resolveSeedConfigWithTLS(hosts []string, secureConnection bool) (gocbcore.SeedConfig, bool) {
 	seedCfg := gocbcore.SeedConfig{
 		HTTPAddrs: make([]string, 0, len(hosts)),
 	}
-	effectiveTLS := secureConnection
+	effectiveTLS := secureConnection || hostsRequireTLS(hosts)
 	for _, rawHost := range hosts {
-		host, hostWantsTLS := normalizeHostForSeed(rawHost, secureConnection)
+		host, hostWantsTLS := normalizeHostForSeed(rawHost, effectiveTLS)
 		if hostWantsTLS {
 			effectiveTLS = true
 		}
@@ -537,30 +598,8 @@ func resolveSeedConfigWithTLS(hosts []string, secureConnection bool) (gocbcore.S
 			}
 		}
 
-		for idx, specHost := range out.MemdHosts {
-			port := specHost.Port
-			noExplicitPort := idx < len(parsedConnStr.Addresses) && parsedConnStr.Addresses[idx].Port == -1
-			if effectiveTLS && !out.UseSsl && noExplicitPort {
-				port = connstr.DefaultSslMemdPort
-			}
-			cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
-			seedCfg.MemdAddrs = append(seedCfg.MemdAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
-		}
-
-		for idx, specHost := range out.HttpHosts {
-			port := specHost.Port
-			noExplicitPort := idx < len(parsedConnStr.Addresses) && parsedConnStr.Addresses[idx].Port == -1
-			if effectiveTLS && !out.UseSsl && noExplicitPort {
-				port = connstr.DefaultSslHttpPort
-			}
-			cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
-			seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
-		}
-
-		if out.NSServerHost != nil {
-			cleanHost := strings.TrimSuffix(strings.TrimPrefix(out.NSServerHost.Host, "["), "]")
-			seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(out.NSServerHost.Port)))
-		}
+		explicitPortByHost := collectExplicitPorts(parsedConnStr.Addresses)
+		appendResolvedSeedAddrs(&seedCfg, out, explicitPortByHost, effectiveTLS)
 	}
 
 	return seedCfg, effectiveTLS
@@ -615,6 +654,12 @@ func (s *client) Connect() error {
 		logger.Log.Error("error while connect to source bucket", "error", err)
 		return err
 	}
+	installed := false
+	defer func() {
+		if !installed {
+			_ = agent.Close()
+		}
+	}()
 
 	var metaAgent *gocbcore.Agent
 	if s.config.IsCouchbaseMembership() || s.config.IsCouchbaseMetadata() {
@@ -623,7 +668,6 @@ func (s *client) Connect() error {
 		metaAgent, metaErr = s.createMetadataAgent(agent, couchbaseMetadataConfig)
 		if metaErr != nil {
 			logger.Log.Error("error while connect to metadata bucket", "error", metaErr)
-			_ = agent.Close()
 			return metaErr
 		}
 	}
@@ -632,6 +676,7 @@ func (s *client) Connect() error {
 	oldAgent, oldMetaAgent := s.agent, s.metaAgent
 	s.agent = agent
 	s.metaAgent = metaAgent
+	installed = true
 	s.agentMu.Unlock()
 
 	closeReplacedAgents(oldAgent, oldMetaAgent)
@@ -1360,23 +1405,41 @@ func (s *client) openStreamAttempt(
 			opm.Resolve()
 		},
 	)
-	if waitErr := opm.Wait(op, err); waitErr != nil {
-		if op != nil && (errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitErr, context.Canceled)) {
-			// gocbcore's op.Cancel() removes the pending open locally without sending
-			// CmdDcpCloseStream; issue a bounded best-effort CloseStream so a late
-			// server-side accept cannot leak the stream and trigger ErrDocumentExists.
-			s.bestEffortCloseStream(vbID)
-		}
+	if waitErr := opm.Wait(nil, err); waitErr != nil {
+		s.cleanupAbortedOpenAttempt(op, binder, hasBinder, attemptGen, vbID,
+			op != nil && (errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitErr, context.Canceled)))
 		return waitErr
 	}
 	cbErr := <-ch
 	if needsStreamCleanup.Load() {
-		if op != nil {
-			op.Cancel()
-		}
-		s.bestEffortCloseStream(vbID)
+		s.cleanupAbortedOpenAttempt(op, binder, hasBinder, attemptGen, vbID, true)
 	}
 	return cbErr
+}
+
+func (s *client) cleanupAbortedOpenAttempt(
+	op gocbcore.PendingOp,
+	binder streamAttemptBinder,
+	hasBinder bool,
+	attemptGen uint64,
+	vbID uint16,
+	closeServerStream bool,
+) {
+	// Invalidate attemptGen BEFORE op.Cancel() so any synthetic End emitted by
+	// gocbcore on an already-accepted stream is fenced instead of spawning a
+	// duplicate reopen goroutine while openStreamAttempt returns an error.
+	if hasBinder {
+		binder.invalidateStreamAttempt(attemptGen)
+	}
+	if op != nil {
+		op.Cancel()
+	}
+	if closeServerStream {
+		// gocbcore's op.Cancel() removes the pending open locally without sending
+		// CmdDcpCloseStream; issue a bounded best-effort CloseStream so a late
+		// server-side accept cannot leak the stream and trigger ErrDocumentExists.
+		s.bestEffortCloseStream(vbID)
+	}
 }
 
 func (s *client) buildOpenStreamOptions(collectionIDs map[uint32]string) gocbcore.OpenStreamOptions {

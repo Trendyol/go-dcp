@@ -50,6 +50,10 @@ on:
         description: 'Run Kubernetes HA integration tests (kind)'
         type: boolean
         default: true
+      run_k8s_couchbase:
+        description: 'Run Kubernetes Couchbase membership integration tests (kind)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -212,10 +216,74 @@ jobs:
           KUBECONFIG: /tmp/kind-kubeconfig
           K8S_REQUIRE_CLUSTER: 'true'
           K8S_HA_IMAGE: go-dcp-k8s-ha-test:local
-        run: go test -v -race -tags=k8s_integration -count=1 -timeout=10m ./test/k8s
+        run: go test -v -race -tags=k8s_integration -count=1 -timeout=10m -run "^TestK8sIntegration_KubernetesHA_" ./test/k8s
 
       - name: Delete kind cluster
         if: always()
         run: |
           kind delete cluster --name go-dcp-ha || true
           rm -f /tmp/kind-kubeconfig
+
+  kubernetes-couchbase-membership:
+    name: Kubernetes Couchbase Membership
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_k8s_couchbase }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Install kind
+        env:
+          KIND_VERSION: v0.27.0
+          KIND_SHA256: a6875aaea358acf0ac07786b1a6755d08fd640f4c79b7a2e46681cc13f49a04b
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64" -o "$HOME/.local/bin/kind"
+          echo "${KIND_SHA256}  $HOME/.local/bin/kind" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Start Couchbase Server
+        run: |
+          rm -f /tmp/cb_hosts.txt
+          bash scripts/create_cluster.sh --version 7.6.5 --total-node 1 --memory-as-mb 768 --skip-travel-sample --hosts-path /tmp/cb_hosts.txt
+
+      - name: Create kind cluster and attach Couchbase network
+        run: |
+          kind create cluster --name go-dcp-cb-membership --kubeconfig /tmp/kind-cb-kubeconfig --wait 120s
+          docker network connect couchbase go-dcp-cb-membership-control-plane
+
+      - name: Build and load test image
+        run: |
+          docker build -f test/k8s/Dockerfile -t go-dcp-k8s-ha-test:local .
+          kind load docker-image go-dcp-k8s-ha-test:local --name go-dcp-cb-membership
+
+      - name: Run Kubernetes Couchbase membership integration tests
+        env:
+          KUBECONFIG: /tmp/kind-cb-kubeconfig
+          K8S_REQUIRE_CLUSTER: 'true'
+          CB_REQUIRE_CLUSTER: 'true'
+          K8S_HA_IMAGE: go-dcp-k8s-ha-test:local
+        run: |
+          CB_HOSTS="$(paste -sd, /tmp/cb_hosts.txt)"
+          export CB_HOSTS
+          go test -v -race -tags=k8s_integration -count=1 -timeout=15m -run "^TestK8sIntegration_CouchbaseMembership$" ./test/k8s
+
+      - name: Cleanup kind and Couchbase
+        if: always()
+        run: |
+          kind delete cluster --name go-dcp-cb-membership || true
+          rm -f /tmp/kind-cb-kubeconfig /tmp/cb_hosts.txt
+          make delete-cluster

@@ -16,6 +16,7 @@ MEMORY_AS_MB=512
 USERNAME=user
 PASSWORD=123456
 HOSTS_PATH=""
+SKIP_TRAVEL_SAMPLE=false
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -54,6 +55,9 @@ while [[ $# -gt 0 ]]; do
     -hp|--hosts-path)
       HOSTS_PATH="$2"
       shift
+      shift;;
+    --skip-travel-sample)
+      SKIP_TRAVEL_SAMPLE=true
       shift;;
     -*|--*)
       echo "Unknown option $1"
@@ -250,6 +254,7 @@ done
 
 echo "rebalance done"
 
+if [ "$SKIP_TRAVEL_SAMPLE" != "true" ]; then
 echo "installing travel-sample"
 
 install_travel_sample "$MASTER"
@@ -298,6 +303,7 @@ while true; do
 done
 
 echo "travel-sample installed"
+fi
 
 URL="http://$MASTER:$REST_PORT"
 

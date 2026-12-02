@@ -86,6 +86,7 @@ jobs:
       - name: Compile integration tests
         run: |
           go build -o /dev/null ./test/k8s/cmd/ha-node
+          go build -o /dev/null ./test/k8s/cmd/cb-node
           go test -tags=k8s_integration -c -o /dev/null ./test/k8s
           (cd test/integration && go mod verify && go test -c -o /dev/null .)
 

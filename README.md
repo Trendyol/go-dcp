@@ -279,7 +279,6 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 | Date taking effect | Version | Change                                                                                 | How to check        |
 |--------------------|---------|----------------------------------------------------------------------------------------|---------------------|
 | December 14, 2023  | v1.1.19 | dcp.config.[DisableExpiryOpcode,DisableStreamEndByClient, EnableChangeStreams] removed | Review your configs |
-| Unreleased         | next    | Replaced `zerolog` with Go standard library `log/slog`: `logger.Set`, `logger.New`, `logger.ParseLevel`, `dcp.NewDcpWithLogger`, and `dcp.NewTypedDcpWithLogger` now use `*slog.Logger` / `slog.Level`. | Migrate custom `zerolog.Logger` usages to `*slog.Logger` |
 
 ### Examples
 

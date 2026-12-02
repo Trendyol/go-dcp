@@ -127,17 +127,33 @@ type ClientMetricProvider interface {
 	GetMetric() *ClientMetric
 }
 
+type openStreamAttemptFunc func(
+	ctx context.Context,
+	vbID uint16,
+	vbUUID gocbcore.VbUUID,
+	seqNo gocbcore.SeqNo,
+	latestSeqNo gocbcore.SeqNo,
+	snapStart gocbcore.SeqNo,
+	snapEnd gocbcore.SeqNo,
+	observer Observer,
+	openStreamOptions gocbcore.OpenStreamOptions,
+	rolledBack bool,
+) error
+
 type client struct {
-	agent              *gocbcore.Agent
-	metaAgent          *gocbcore.Agent
-	dcpAgent           *gocbcore.DCPAgent
-	config             *config.Dcp
-	collectionRegistry *CollectionRegistry
-	vbSeqNosAttemptFn  func(ctx context.Context, awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error)
-	vbSeqNosRetryDelay time.Duration
-	agentMu            sync.RWMutex
-	registryMu         sync.RWMutex
-	streamRollbacks    atomic.Int64
+	agent                 *gocbcore.Agent
+	metaAgent             *gocbcore.Agent
+	dcpAgent              *gocbcore.DCPAgent
+	config                *config.Dcp
+	collectionRegistry    *CollectionRegistry
+	vbSeqNosAttemptFn     func(ctx context.Context, awareCollection bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error)
+	failoverLogsOnceFn    func(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error)
+	openStreamAttemptFn   openStreamAttemptFunc
+	vbSeqNosRetryDelay    time.Duration
+	failoverLogRetryDelay time.Duration
+	agentMu               sync.RWMutex
+	registryMu            sync.RWMutex
+	streamRollbacks       atomic.Int64
 }
 
 func (s *client) GetMetric() *ClientMetric {
@@ -857,7 +873,12 @@ func (s *client) DcpClose() {
 }
 
 func (s *client) resolveSeqNoCollectionIDs(dcpAgent *gocbcore.DCPAgent, awareCollection bool) ([]uint32, bool, error) {
-	if !awareCollection || dcpAgent == nil || !dcpAgent.HasCollectionsSupport() {
+	hasSupport := dcpAgent != nil && dcpAgent.HasCollectionsSupport()
+	return s.resolveSeqNoCollectionIDsWithSupport(hasSupport, awareCollection)
+}
+
+func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awareCollection bool) ([]uint32, bool, error) {
+	if !awareCollection || !hasCollectionsSupport {
 		return nil, false, nil
 	}
 
@@ -1138,7 +1159,7 @@ func (s *client) getFailOverLogsOnce(ctx context.Context, vbID uint16) ([]gocbco
 }
 
 func (s *client) GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([]gocbcore.FailoverEntry, error) {
-	if s.getDcpAgent() == nil {
+	if s.failoverLogsOnceFn == nil && s.getDcpAgent() == nil {
 		return nil, errNilAgent
 	}
 	if ctx == nil {
@@ -1148,9 +1169,21 @@ func (s *client) GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([
 	// gocbcore.DCPAgent.GetFailoverLog uses failFastRetryStrategy internally, so
 	// transient socket/topology errors during failover or rebalance fail immediately.
 	// Retry with bounded exponential backoff until ctx expires or is canceled.
-	delay := failoverLogRetryBaseDelay
+	delay := s.failoverLogRetryDelay
+	fixedDelay := delay > 0
+	if !fixedDelay {
+		delay = failoverLogRetryBaseDelay
+	}
 	for {
-		entries, err := s.getFailOverLogsOnce(ctx, vbID)
+		var (
+			entries []gocbcore.FailoverEntry
+			err     error
+		)
+		if s.failoverLogsOnceFn != nil {
+			entries, err = s.failoverLogsOnceFn(ctx, vbID)
+		} else {
+			entries, err = s.getFailOverLogsOnce(ctx, vbID)
+		}
 		if err == nil || isNonRetryableFailoverLogErr(err) || ctx.Err() != nil {
 			return entries, err
 		}
@@ -1162,17 +1195,14 @@ func (s *client) GetFailOverLogsWithContext(ctx context.Context, vbID uint16) ([
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
-		if delay < failoverLogRetryMaxDelay {
-			delay *= 2
-			if delay > failoverLogRetryMaxDelay {
-				delay = failoverLogRetryMaxDelay
-			}
+		if !fixedDelay && delay < failoverLogRetryMaxDelay {
+			delay = min(delay*2, failoverLogRetryMaxDelay)
 		}
 	}
 }
 
 func (s *client) GetFailOverLogs(vbID uint16) ([]gocbcore.FailoverEntry, error) {
-	if s.getDcpAgent() == nil {
+	if s.failoverLogsOnceFn == nil && s.getDcpAgent() == nil {
 		return nil, errNilAgent
 	}
 
@@ -1393,6 +1423,28 @@ func buildOpenStreamOptionsForFilter(filter StreamFilter, hasCollections bool) (
 	return openStreamOptions, nil
 }
 
+func (s *client) invokeOpenStreamAttempt(
+	ctx context.Context,
+	vbID uint16,
+	vbUUID gocbcore.VbUUID,
+	seqNo gocbcore.SeqNo,
+	latestSeqNo gocbcore.SeqNo,
+	snapStart gocbcore.SeqNo,
+	snapEnd gocbcore.SeqNo,
+	observer Observer,
+	openStreamOptions gocbcore.OpenStreamOptions,
+	rolledBack bool,
+) error {
+	if s.openStreamAttemptFn != nil {
+		return s.openStreamAttemptFn(
+			ctx, vbID, vbUUID, seqNo, latestSeqNo, snapStart, snapEnd, observer, openStreamOptions, rolledBack,
+		)
+	}
+	return s.openStreamAttempt(
+		ctx, vbID, vbUUID, seqNo, latestSeqNo, snapStart, snapEnd, observer, openStreamOptions, rolledBack,
+	)
+}
+
 func (s *client) openStreamWithRollback(
 	ctx context.Context,
 	vbID uint16,
@@ -1444,7 +1496,7 @@ func (s *client) openStreamWithRollback(
 			}
 			attemptLatestSeqNo = max(effectiveSeqNo, min(latestSeqNo, gocbcore.SeqNo(serverSeq)))
 		}
-		err = s.openStreamAttempt(
+		err = s.invokeOpenStreamAttempt(
 			ctx, vbID, targetUUID, effectiveSeqNo, attemptLatestSeqNo, effectiveSeqNo, effectiveSeqNo, observer, openStreamOptions, true,
 		)
 		if err == nil {
@@ -1471,7 +1523,7 @@ func (s *client) openStreamWithOptions(
 	offset *models.Offset,
 	observer Observer,
 ) error {
-	if s.getDcpAgent() == nil {
+	if s.openStreamAttemptFn == nil && s.getDcpAgent() == nil {
 		return errNilAgent
 	}
 	if offset == nil {
@@ -1490,7 +1542,7 @@ func (s *client) openStreamWithOptions(
 		endSeqNo = offset.EndSeqNo
 	}
 
-	err := s.openStreamAttempt(
+	err := s.invokeOpenStreamAttempt(
 		ctx,
 		vbID,
 		offset.VbUUID,

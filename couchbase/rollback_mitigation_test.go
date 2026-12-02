@@ -769,3 +769,145 @@ func TestRollbackMitigation_FailoverAndObserveTimeoutTriggerConfigWatch(t *testi
 		t.Fatal("expected active failover VbUUID change to notify configWatchNotifyCh")
 	}
 }
+
+type rmTestPendingOp struct {
+	canceled atomic.Bool
+}
+
+func (f *rmTestPendingOp) Cancel() { f.canceled.Store(true) }
+
+type configSnapClient struct {
+	mockClient
+	agentSnap *gocbcore.ConfigSnapshot
+	agentErr  error
+	dcpSnap   *gocbcore.ConfigSnapshot
+	dcpErr    error
+}
+
+func (c *configSnapClient) GetNumVBuckets() int { return 2 }
+
+func (c *configSnapClient) GetAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
+	return c.agentSnap, c.agentErr
+}
+
+func (c *configSnapClient) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, error) {
+	return c.dcpSnap, c.dcpErr
+}
+
+func TestRollbackMitigation_EdgeAndConfigWatchBranches(t *testing.T) {
+	// 1. observeOp.cancelOp and onAgentResult (including stop() returning false path).
+	var gotValVb uint16
+	var gotValSeq gocbcore.SeqNo
+	rm := newTestObserveRM(nil)
+	rm.SetPersistSeqNoValueDispatcher(func(vbID uint16, _ gocbcore.VbUUID, seqNo gocbcore.SeqNo) {
+		gotValVb = vbID
+		gotValSeq = seqNo
+	})
+	rm.activeGroupID.Store(1)
+	persisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](4)
+	persisted.Store(0, []*vbUUIDAndSeqNo{{vbUUID: 100, seqNo: 5}, {absent: true}})
+	rm.persistedSeqNos.Store(persisted)
+
+	op := &rmTestPendingOp{}
+	st := acquireObserveOp()
+	st.r = rm
+	st.vbID = 0
+	st.replica = 0
+	st.groupID = 1
+	st.vbUUID = 100
+	st.op = op
+	st.poolable = true
+	st.stopCxl = func() bool { return false }
+	st.cancelOp()
+	if !op.canceled.Load() {
+		t.Fatal("expected cancelOp to cancel underlying PendingOp")
+	}
+	st.onAgentResult(&gocbcore.ObserveVbResult{VbID: 0, VbUUID: 100, PersistSeqNo: 25}, nil)
+	if gotValVb != 0 || gotValSeq != 25 {
+		t.Fatalf("expected value dispatcher (0, 25), got (%d, %d)", gotValVb, gotValSeq)
+	}
+
+	// onObserveResult edge branches: ErrRequestCanceled, nil result, closed/groupID mismatch, and nil agent in startObserveOp.
+	rm.observeVbFn = nil
+	var wg sync.WaitGroup
+	wg.Add(1)
+	rm.observe(0, 0, 1, 100, &wg) // nil agent -> onObserveResult(nil, errNilAgent)
+	wg.Wait()
+
+	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(nil, gocbcore.ErrRequestCanceled)
+	}
+	wg.Add(1)
+	rm.observe(0, 0, 1, 100, &wg)
+	wg.Wait()
+
+	rm.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(nil, nil)
+	}
+	wg.Add(1)
+	rm.observe(0, 0, 1, 100, &wg)
+	wg.Wait()
+
+	// handleObserveResult edge branches: out-of-range replica, absent replica, DidFailover on non-0 replica, nil persisted.
+	rm.handleObserveResult(0, 5, 100, &gocbcore.ObserveVbResult{VbUUID: 100, PersistSeqNo: 30})
+	rm.handleObserveResult(0, 1, 100, &gocbcore.ObserveVbResult{VbUUID: 100, PersistSeqNo: 30, DidFailover: true})
+	rm.persistedSeqNos.Store(nil)
+	rm.handleObserveResult(0, 0, 100, &gocbcore.ObserveVbResult{VbUUID: 100, PersistSeqNo: 30})
+
+	// 2. extractSnapshotServerAddresses, extractTopologyFromSnapshot, getRevEpochAndID, isConfigSnapshotNewerThan, configWatch.
+	if addrs, ok := extractSnapshotServerAddresses(nil); ok || addrs != nil {
+		t.Fatal("expected nil snapshot extractSnapshotServerAddresses to fail")
+	}
+	if _, _, err := extractTopologyFromSnapshot(nil, []uint16{0}); err == nil {
+		t.Fatal("expected error from extractTopologyFromSnapshot(nil)")
+	}
+	emptySnap := &gocbcore.ConfigSnapshot{}
+	if addrs, ok := extractSnapshotServerAddresses(emptySnap); ok || addrs != nil {
+		t.Fatal("expected empty snapshot extractSnapshotServerAddresses to fail")
+	}
+	if _, _, err := rm.extractTopology(nil); err == nil {
+		t.Fatal("expected extractTopology error for nil ConfigSnapshot")
+	}
+	if rm.isConfigSnapshotNewerThan(nil) {
+		t.Fatal("expected equal rev (0,0) snapshot not newer")
+	}
+	rm.configWatchNotifyCh = nil
+	rm.triggerConfigWatch() // nil channel is no-op
+
+	// configWatch falls back to GetDcpAgentConfigSnapshot and calls reconfigureWithSnapshot.
+	snapCli := &configSnapClient{
+		agentErr: errors.New("agent unavailable"),
+		dcpSnap:  emptySnap,
+	}
+	rm2 := NewRollbackMitigation(snapCli, &config.Dcp{
+		ConnectionTimeout:  50 * time.Millisecond,
+		RollbackMitigation: config.RollbackMitigation{Interval: 10 * time.Millisecond},
+	}, []uint16{0}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	rm2.extractTopoFn = func(_ *gocbcore.ConfigSnapshot, vbIDs []uint16) (*vbTopology, bool, error) {
+		return &vbTopology{numReplicas: 0, chains: map[uint16][]string{0: {"n1"}}}, true, nil
+	}
+	rm2.observeVbFn = func(_ uint16, _ int, _ gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		cb(&gocbcore.ObserveVbResult{VbID: 0, VbUUID: 1, PersistSeqNo: 1}, nil)
+	}
+	rm2.configWatch()
+	if rm2.configSnapshot != emptySnap {
+		t.Fatal("expected configWatch to store snapshot from DCP fallback")
+	}
+	rm2.Stop()
+
+	// 3. waitFirstConfig returns errNilAgent and Start panics when agent is nil.
+	rmNil := NewRollbackMitigation(&mockClient{}, &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Interval: 10 * time.Millisecond},
+	}, []uint16{0}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	if err := rmNil.waitFirstConfig(); !errors.Is(err, errNilAgent) {
+		t.Fatalf("waitFirstConfig = %v, want errNilAgent", err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected Start to panic when waitFirstConfig fails")
+			}
+		}()
+		rmNil.Start()
+	}()
+}

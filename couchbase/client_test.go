@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,7 +19,9 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/connstr"
@@ -684,5 +687,336 @@ func TestClient_IdempotentCloseNilOffsetAndIncompleteSeqNosRetry(t *testing.T) {
 	}
 	if v, ok := res.Load(0); !ok || v != 10 {
 		t.Fatalf("unexpected seqNos result: v=%d ok=%v", v, ok)
+	}
+}
+
+func TestClient_RollbackFailoverSeqNoAndNilAgentBranches(t *testing.T) {
+	// 1. Nil-agent guards and utility methods across client.
+	c := NewClient(&config.Dcp{
+		Hosts:           []string{"couchbase://user:secret@cb1:11210"},
+		BucketName:      "b",
+		ScopeName:       "shop",
+		CollectionNames: []string{"orders"},
+	}).(*client)
+	if m := c.GetMetric(); m.StreamRollbacks != 0 {
+		t.Fatalf("expected 0 initial rollbacks, got %d", m.StreamRollbacks)
+	}
+	if c.getCollectionRegistry() != nil {
+		t.Fatal("expected nil initial registry")
+	}
+	closeReplacedAgents(nil, nil)
+	if got := sanitizeHostsForLog(nil); got != nil {
+		t.Fatalf("sanitizeHostsForLog(nil) = %v", got)
+	}
+	if got := getServiceEndpoint(nil, gocbcore.MemdService); got != "" {
+		t.Fatalf("getServiceEndpoint(nil) = %q", got)
+	}
+	if got := extractPipelineQueues(nil, true); got != nil {
+		t.Fatalf("extractPipelineQueues(nil) = %v", got)
+	}
+	if _, _, err := c.resolveSeqNoCollectionIDs(nil, true); err != nil {
+		t.Fatalf("resolveSeqNoCollectionIDs(nil) = %v", err)
+	}
+	if err := c.fetchNodeVBucketSeqNos(context.Background(), nil, 0, gocbcore.GetVbucketSeqnoOptions{}, nil); !errors.Is(err, errNilAgent) {
+		t.Fatalf("fetchNodeVBucketSeqNos(nil) = %v", err)
+	}
+	if _, err := c.getVBucketSeqNosOnce(context.Background(), false); !errors.Is(err, errNilAgent) {
+		t.Fatalf("getVBucketSeqNosOnce(nil) = %v", err)
+	}
+	if _, err := c.getFailOverLogsOnce(context.Background(), 0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("getFailOverLogsOnce(nil) = %v", err)
+	}
+	if _, err := c.GetFailOverLogs(0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("GetFailOverLogs(nil) = %v", err)
+	}
+	if err := c.openStreamAttempt(context.Background(), 0, 0, 0, 0, 0, 0, nil, gocbcore.OpenStreamOptions{}, false); !errors.Is(err, errNilAgent) {
+		t.Fatalf("openStreamAttempt(nil) = %v", err)
+	}
+	if opts := c.buildOpenStreamOptions(map[uint32]string{1: "a"}); opts.FilterOptions != nil {
+		t.Fatalf("expected empty options without dcpAgent, got %+v", opts)
+	}
+	if opts, err := c.buildOpenStreamOptionsFromFilter(StreamFilter{Mode: StreamFilterModeScope, ScopeID: 5}); err != nil || opts.FilterOptions != nil {
+		t.Fatalf("unexpected filter opts without dcpAgent: opts=%+v err=%v", opts, err)
+	}
+	if opts, err := buildOpenStreamOptionsForFilter(StreamFilter{Mode: StreamFilterModeScope, ScopeID: 5}, true); err != nil || opts.FilterOptions == nil || opts.FilterOptions.ScopeID != 5 {
+		t.Fatalf("unexpected scope filter opts: opts=%+v err=%v", opts, err)
+	}
+	if opts, err := buildOpenStreamOptionsForFilter(StreamFilter{Mode: StreamFilterModeCollections, CollectionIDs: []uint32{8, 9}}, true); err != nil || len(opts.FilterOptions.CollectionIDs) != 2 {
+		t.Fatalf("unexpected collections filter opts: opts=%+v err=%v", opts, err)
+	}
+	if err := c.OpenStreamWithFilter(0, StreamFilter{}, nil, nil); !errors.Is(err, errNilAgent) {
+		t.Fatalf("OpenStreamWithFilter(nil) = %v", err)
+	}
+	c.bestEffortCloseStream(0)
+	if err := c.CloseStream(0); !errors.Is(err, errNilAgent) {
+		t.Fatalf("CloseStream(nil) = %v", err)
+	}
+	if _, err := c.getCollectionID(context.Background(), "s", "c"); !errors.Is(err, errNilAgent) {
+		t.Fatalf("getCollectionID(nil) = %v", err)
+	}
+	if m, err := c.GetCollectionManifest(); m != nil || err != nil {
+		t.Fatalf("GetCollectionManifest(nil) = (%v, %v)", m, err)
+	}
+	if ids, err := c.GetCollectionIDs("s", []string{"c"}); err != nil || len(ids) != 0 {
+		t.Fatalf("GetCollectionIDs(nil) = (%v, %v)", ids, err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected GetNumVBuckets to panic with nil dcpAgent")
+			}
+		}()
+		c.GetNumVBuckets()
+	}()
+
+	// normalizeHostForSeed extra branches: http:// with secureConnection, bare host:11207, explicit port preserved.
+	if h, tls := normalizeHostForSeed("http://cb1", true); h != "couchbases://cb1" || !tls {
+		t.Fatalf("normalizeHostForSeed(http://cb1, true) = (%q, %v)", h, tls)
+	}
+	if h, tls := normalizeHostForSeed("cb1:11207", false); h != "couchbases://cb1:11207" || !tls {
+		t.Fatalf("normalizeHostForSeed(cb1:11207, false) = (%q, %v)", h, tls)
+	}
+	if h, tls := normalizeHostForSeed("couchbase://cb1:11210", true); h != "couchbase://cb1:11210" || tls {
+		t.Fatalf("normalizeHostForSeed(explicit port) = (%q, %v)", h, tls)
+	}
+
+	// 2. resolveSeqNoCollectionIDsWithSupport across Bucket, Scope, Collections, and no-registry modes.
+	manifest := &gocbcore.Manifest{
+		UID: 1,
+		Scopes: []gocbcore.ManifestScope{
+			{UID: 7, Name: "shop", Collections: []gocbcore.ManifestCollection{{UID: 11, Name: "orders"}, {UID: 12, Name: "items"}}},
+		},
+	}
+	colReg, _ := NewCollectionRegistry(&config.Dcp{ScopeName: "shop", CollectionNames: []string{"orders"}}, manifest, nil)
+	c.SetCollectionRegistry(colReg)
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || !ok || len(ids) != 1 || ids[0] != 11 {
+		t.Fatalf("collections seqNo IDs = (%v, %v, %v)", ids, ok, err)
+	}
+	scopeReg, _ := NewCollectionRegistry(&config.Dcp{ScopeName: "shop", CollectionNames: []string{config.WildcardCollectionName}}, manifest, nil)
+	c.SetCollectionRegistry(scopeReg)
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || !ok || len(ids) != 2 {
+		t.Fatalf("scope seqNo IDs = (%v, %v, %v)", ids, ok, err)
+	}
+	bucketReg, _ := NewCollectionRegistry(&config.Dcp{ScopeName: config.WildcardScopeName}, manifest, nil)
+	c.SetCollectionRegistry(bucketReg)
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || ok || ids != nil {
+		t.Fatalf("bucket seqNo IDs = (%v, %v, %v)", ids, ok, err)
+	}
+	c.SetCollectionRegistry(nil)
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || ok || len(ids) != 0 {
+		t.Fatalf("fallback without registry = (%v, %v, %v)", ids, ok, err)
+	}
+
+	// 3. GetVBucketSeqNos wrapper and GetFailOverLogs / GetFailOverLogsWithContext retry & cancellation.
+	c.vbSeqNosRetryDelay = time.Millisecond
+	c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+		m := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		m.Store(0, 75)
+		return m, nil
+	}
+	if seqs, err := c.GetVBucketSeqNos(false); err != nil || seqs.Count() != 1 {
+		t.Fatalf("GetVBucketSeqNos = (%v, %v)", seqs, err)
+	}
+
+	c.failoverLogRetryDelay = time.Millisecond
+	var flAttempts int
+	c.failoverLogsOnceFn = func(_ context.Context, _ uint16) ([]gocbcore.FailoverEntry, error) {
+		flAttempts++
+		if flAttempts == 1 {
+			return nil, gocbcore.ErrTemporaryFailure
+		}
+		return []gocbcore.FailoverEntry{{VbUUID: 500, SeqNo: 50}, {VbUUID: 400, SeqNo: 0}}, nil
+	}
+	entries, err := c.GetFailOverLogs(0)
+	if err != nil || len(entries) != 2 || flAttempts != 2 {
+		t.Fatalf("GetFailOverLogs retry = (entries=%v attempts=%d err=%v)", entries, flAttempts, err)
+	}
+
+	cxlCtx, cancelFL := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancelFL()
+	c.failoverLogRetryDelay = 5 * time.Second
+	c.failoverLogsOnceFn = func(_ context.Context, _ uint16) ([]gocbcore.FailoverEntry, error) {
+		return nil, gocbcore.ErrTemporaryFailure
+	}
+	if _, err := c.GetFailOverLogsWithContext(cxlCtx, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from GetFailOverLogsWithContext, got %v", err)
+	}
+
+	// 4. openStreamWithOptions & openStreamWithRollback: nil observer, finite clamping, nested rollback, max attempts.
+	obs := NewObserver(&config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}, 0, 100,
+		func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {}, nil, tracing.NewTracerComponent())
+	c.failoverLogRetryDelay = time.Millisecond
+	c.failoverLogsOnceFn = func(_ context.Context, _ uint16) ([]gocbcore.FailoverEntry, error) {
+		return []gocbcore.FailoverEntry{{VbUUID: 500, SeqNo: 50}, {VbUUID: 400, SeqNo: 0}}, nil
+	}
+
+	var gotClampedLatest gocbcore.SeqNo
+	var openAttemptCalls int
+	c.openStreamAttemptFn = func(
+		_ context.Context, _ uint16, _ gocbcore.VbUUID, _ gocbcore.SeqNo, latest gocbcore.SeqNo,
+		_, _ gocbcore.SeqNo, _ Observer, _ gocbcore.OpenStreamOptions, rolledBack bool,
+	) error {
+		openAttemptCalls++
+		if openAttemptCalls == 1 {
+			return gocbcore.DCPRollbackError{SeqNo: 60}
+		}
+		if !rolledBack {
+			t.Error("expected rolledBack=true on rollback retry")
+		}
+		gotClampedLatest = latest
+		return nil
+	}
+	if err := c.openStreamWithOptions(context.Background(), 0, gocbcore.OpenStreamOptions{}, nil, obs); err == nil {
+		t.Fatal("expected error for nil offset")
+	}
+	if err := c.openStreamWithOptions(context.Background(), 0, gocbcore.OpenStreamOptions{}, &models.Offset{}, nil); err == nil {
+		t.Fatal("expected error for nil observer")
+	}
+	err = c.openStreamWithOptions(context.Background(), 0, gocbcore.OpenStreamOptions{}, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 10, EndSeqNo: 90},
+		VbUUID:         400,
+		SeqNo:          80,
+		LatestSeqNo:    100, // finite mode: serverSeq=75 clamps attemptLatestSeqNo to 75!
+	}, obs)
+	if err != nil || gotClampedLatest != 75 || c.GetMetric().StreamRollbacks != 1 {
+		t.Fatalf("finite rollback clamp failed: err=%v latest=%d rollbacks=%d", err, gotClampedLatest, c.GetMetric().StreamRollbacks)
+	}
+
+	// Exceeding maxRollbackAttempts returns explicit error.
+	c.openStreamAttemptFn = func(
+		_ context.Context, _ uint16, _ gocbcore.VbUUID, _, _, _, _ gocbcore.SeqNo,
+		_ Observer, _ gocbcore.OpenStreamOptions, _ bool,
+	) error {
+		return gocbcore.DCPRollbackError{SeqNo: 10}
+	}
+	if err := c.openStreamWithRollback(context.Background(), 0, 50, 20, gocbcore.SeqNo(helpers.MaxIntValue), obs, gocbcore.OpenStreamOptions{}); err == nil {
+		t.Fatal("expected max rollback attempts error")
+	}
+
+	// Finite rollback error when vbID missing from seqNos snapshot or GetVBucketSeqNos fails.
+	c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+		return wrapper.CreateConcurrentSwissMap[uint16, uint64](2), nil
+	}
+	if err := c.openStreamWithRollback(context.Background(), 0, 50, 20, 100, obs, gocbcore.OpenStreamOptions{}); err == nil {
+		t.Fatal("expected error when vbID missing from seqNos during finite rollback")
+	}
+	c.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+		return nil, gocbcore.ErrShutdown
+	}
+	if err := c.openStreamWithRollback(context.Background(), 0, 50, 20, 100, obs, gocbcore.OpenStreamOptions{}); !errors.Is(err, gocbcore.ErrShutdown) {
+		t.Fatalf("expected ErrShutdown from seqNos during finite rollback, got %v", err)
+	}
+}
+
+func TestClient_ConnectDcpConnectAndDocOpHelpers(t *testing.T) {
+	// Allocate a guaranteed-unused localhost port for fast connection timeout tests.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	// CreateAgent: empty hosts -> gocbcore.CreateAgent error; closed port -> WaitUntilReady timeout.
+	if _, err := CreateAgent(nil, "b", "u", "p", false, "", 16, 1, 1024, 25*time.Millisecond); err == nil {
+		t.Fatal("expected error from CreateAgent with empty hosts")
+	}
+	if _, err := CreateAgent(
+		[]string{"http://" + closedAddr}, "b", "u", "p", false, "", 16, 1, 1024, 30*time.Millisecond,
+	); err == nil {
+		t.Fatal("expected timeout error from CreateAgent on closed port")
+	}
+
+	// Connect (including metadata buffer/timeout promotion branch) and createMetadataAgent reuse vs separate.
+	cfg := &config.Dcp{
+		Hosts:                []string{"http://" + closedAddr},
+		BucketName:           "source",
+		Username:             "u",
+		Password:             "p",
+		ConnectionBufferSize: 1024,
+		ConnectionTimeout:    25 * time.Millisecond,
+		Dcp: config.ExternalDcp{
+			BufferSize:           1024,
+			ConnectionBufferSize: 1024,
+			ConnectionTimeout:    30 * time.Millisecond,
+			Group:                config.DCPGroup{Name: "grp"},
+		},
+		Metadata: config.Metadata{
+			Type: config.MetadataTypeCouchbase,
+			Config: map[string]string{
+				"bucket":               "source",
+				"hosts":                "http://" + closedAddr,
+				"username":             "u",
+				"password":             "p",
+				"connectionBufferSize": "4096",
+				"connectionTimeout":    "35ms",
+			},
+		},
+	}
+	c := NewClient(cfg).(*client)
+	if err := c.Connect(); err == nil {
+		t.Fatal("expected Connect error on closed port")
+	}
+
+	// createMetadataAgent: reuse source agent path vs separate agent error path.
+	reuseCfg := &config.CouchbaseMetadata{
+		Bucket:   "source",
+		Hosts:    []string{"http://" + closedAddr},
+		Username: "u",
+		Password: "p",
+	}
+	if ag, err := c.createMetadataAgent(nil, reuseCfg); err != nil || ag != nil {
+		t.Fatalf("expected createMetadataAgent reuse path (nil, nil), got (%v, %v)", ag, err)
+	}
+	separateCfg := &config.CouchbaseMetadata{
+		Bucket:            "other-meta",
+		Hosts:             nil,
+		Username:          "u",
+		Password:          "p",
+		ConnectionTimeout: 25 * time.Millisecond,
+	}
+	if _, err := c.createMetadataAgent(nil, separateCfg); err == nil {
+		t.Fatal("expected error from createMetadataAgent with separate empty hosts")
+	}
+
+	// DcpConnect / DcpConnectWithOptions: empty hosts error + WaitUntilReady timeout error.
+	cEmpty := NewClient(&config.Dcp{
+		BucketName: "source",
+		Dcp: config.ExternalDcp{
+			BufferSize:           1024,
+			ConnectionBufferSize: 1024,
+			ConnectionTimeout:    25 * time.Millisecond,
+			Group:                config.DCPGroup{Name: "grp"},
+		},
+	}).(*client)
+	if err := cEmpty.DcpConnect(true, false); err == nil {
+		t.Fatal("expected error from DcpConnect with empty hosts")
+	}
+	if err := c.DcpConnect(false, true); err == nil {
+		t.Fatal("expected timeout error from DcpConnect on closed port")
+	}
+
+	// doc_op helpers: resolveDocOpDeadline & extractMutateInErr.
+	if d := resolveDocOpDeadline(context.TODO()); time.Until(d) <= 0 {
+		t.Fatalf("expected future default deadline, got %v", d)
+	}
+	wantDL := time.Now().Add(2 * time.Second)
+	dlCtx, dlCancel := context.WithDeadline(context.Background(), wantDL)
+	defer dlCancel()
+	if got := resolveDocOpDeadline(dlCtx); !got.Equal(wantDL) {
+		t.Fatalf("resolveDocOpDeadline = %v, want %v", got, wantDL)
+	}
+	if err := extractMutateInErr(nil, gocbcore.ErrDocumentExists); !errors.Is(err, gocbcore.ErrDocumentExists) {
+		t.Fatalf("expected ErrDocumentExists, got %v", err)
+	}
+	if err := extractMutateInErr(&gocbcore.MutateInResult{
+		Ops: []gocbcore.SubDocResult{{}, {Err: gocbcore.ErrPathExists}},
+	}, nil); !errors.Is(err, gocbcore.ErrPathExists) {
+		t.Fatalf("expected subdoc ErrPathExists, got %v", err)
+	}
+	if err := extractMutateInErr(&gocbcore.MutateInResult{
+		Ops: []gocbcore.SubDocResult{{}},
+	}, nil); err != nil {
+		t.Fatalf("expected nil from clean MutateInResult, got %v", err)
 	}
 }

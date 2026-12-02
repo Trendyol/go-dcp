@@ -297,4 +297,51 @@ func TestDecodeDcpPayloadZeroCopy_AndPool(t *testing.T) {
 	if _, _, _, _, _, err := decodeDcpPayloadZeroCopy(oomVarint, uint8(memd.DatatypeFlagCompressed), nil); err == nil {
 		t.Fatal("expected oversized snappy decoded length to be rejected in decodeDcpPayloadZeroCopy")
 	}
+
+	// internXattrKey covers all interned constants and non-interned fallback.
+	for _, k := range []string{"_txn", "cbgo", "_sync", "_eventing", "$document", "other_key"} {
+		if got := internXattrKey([]byte(k)); got != k {
+			t.Fatalf("internXattrKey(%q) = %q", k, got)
+		}
+	}
+
+	// Zero-copy edge cases: empty compressed/xattr payload, empty xattr section, empty body, and all malformed cases.
+	body, xattrSec, outDT, _, usedComp, err = decodeDcpPayloadZeroCopy(nil, uint8(memd.DatatypeFlagXattrs), nil)
+	if err != nil || body != nil || xattrSec != nil || usedComp || outDT != 0 {
+		t.Fatalf("unexpected empty xattr zero-copy result: body=%v xattr=%v dt=%d err=%v", body, xattrSec, outDT, err)
+	}
+	emptyXattrWithBody := []byte{0, 0, 0, 0, 'o', 'k'}
+	body, xattrSec, outDT, _, _, err = decodeDcpPayloadZeroCopy(emptyXattrWithBody, uint8(memd.DatatypeFlagXattrs), nil)
+	if err != nil || xattrSec != nil || string(body) != "ok" || outDT != 0 {
+		t.Fatalf("unexpected empty-section zero-copy result: body=%q xattr=%v dt=%d err=%v", body, xattrSec, outDT, err)
+	}
+	xattrOnly := buildRawXattrPayload([]xattrPair{{key: "_txn", val: []byte("1")}}, nil)
+	body, xattrSec, _, _, _, err = decodeDcpPayloadZeroCopy(xattrOnly, uint8(memd.DatatypeFlagXattrs), nil)
+	if err != nil || body != nil || len(xattrSec) == 0 {
+		t.Fatalf("unexpected xattr-only zero-copy result: body=%v xattrLen=%d err=%v", body, len(xattrSec), err)
+	}
+	compressedPlain := snappy.Encode(nil, []byte(`{"k":1}`))
+	body, xattrSec, outDT, _, usedComp, err = decodeDcpPayloadZeroCopy(
+		compressedPlain, uint8(memd.DatatypeFlagCompressed|memd.DatatypeFlagJSON), nil,
+	)
+	if err != nil || !usedComp || xattrSec != nil || string(body) != `{"k":1}` || outDT != uint8(memd.DatatypeFlagJSON) {
+		t.Fatalf("unexpected compressed-only zero-copy result: body=%q dt=%d err=%v", body, outDT, err)
+	}
+	// Malformed snappy + malformed xattr entries in splitAndValidateXattrs.
+	badInputs := []struct {
+		payload []byte
+		dt      uint8
+	}{
+		{[]byte{0x04, 0xff, 0xff, 0xff, 0xff}, uint8(memd.DatatypeFlagCompressed)},
+		{[]byte{0x00, 0x00, 0x01, 0x00, 0x01, 0x02}, uint8(memd.DatatypeFlagXattrs)},
+		{[]byte{0x00, 0x00, 0x00, 0x02, 0x00, 0x01}, uint8(memd.DatatypeFlagXattrs)},
+		{[]byte{0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00}, uint8(memd.DatatypeFlagXattrs)},
+		{[]byte{0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00}, uint8(memd.DatatypeFlagXattrs)},
+		{[]byte{0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 'k', 0x00, 'v', '1'}, uint8(memd.DatatypeFlagXattrs)},
+	}
+	for i, tc := range badInputs {
+		if _, _, _, _, _, err := decodeDcpPayloadZeroCopy(tc.payload, tc.dt, nil); err == nil {
+			t.Fatalf("case %d: expected zero-copy decode error", i)
+		}
+	}
 }

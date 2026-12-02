@@ -906,17 +906,16 @@ func extractSnapshotServerAddresses(snapshot *gocbcore.ConfigSnapshot) ([]string
 	if snapshot == nil {
 		return nil, false
 	}
-	numServers, err := snapshot.NumServers()
-	if err != nil || numServers < 0 {
-		return nil, false
-	}
-
 	rv := reflect.ValueOf(snapshot)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return nil, false
 	}
 	state := rv.Elem().FieldByName("state")
 	if !state.IsValid() || state.Kind() != reflect.Pointer || state.IsNil() {
+		return nil, false
+	}
+	numServers, err := snapshot.NumServers()
+	if err != nil || numServers < 0 {
 		return nil, false
 	}
 	pipelines := state.Elem().FieldByName("pipelines")

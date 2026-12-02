@@ -1,6 +1,7 @@
 package couchbase
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -1193,5 +1194,150 @@ func TestObserver_PrefetchHintsResolveNewScopeAndCollectionImmediately(t *testin
 		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 3, ScopeID: 9, CollectionID: 15, Key: []byte("orders")},
 	}); !first {
 		t.Fatal("expected worker-side ApplyCollectionCreated to remain first=true")
+	}
+}
+
+type observerTestSpan struct {
+	ended atomic.Bool
+}
+
+func (s *observerTestSpan) End()                                { s.ended.Store(true) }
+func (s *observerTestSpan) Context() tracing.RequestSpanContext { return tracing.RequestSpanContext{} }
+func (s *observerTestSpan) SetAttribute(string, interface{})    {}
+func (s *observerTestSpan) AddEvent(string, time.Time)          {}
+
+type observerTestTracer struct {
+	spans atomic.Int32
+}
+
+func (tr *observerTestTracer) RequestSpan(tracing.RequestSpanContext, string) tracing.RequestSpan {
+	tr.spans.Add(1)
+	return &observerTestSpan{}
+}
+
+func TestObserver_TypedHandlersAttemptForwardingAndLifecycleBranches(t *testing.T) {
+	// 1. Typed mutation/deletion/expiration with PoolSnappy=true & false, active tracing, decode errors, and closed skip.
+	tr := &observerTestTracer{}
+	_ = tracing.RegisterRequestTracer(tr)
+	t.Cleanup(func() { _ = tracing.RegisterRequestTracer(&tracing.NoopTracer{}) })
+	activeTC := tracing.NewTracerComponent()
+
+	cfg := &config.Dcp{
+		ScopeName:          "shop",
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+	}
+
+	var mutCount, delCount, expCount int
+	var pooledReleaseCount int
+	obs := NewObserver(
+		cfg, 3, 100,
+		func(models.ListenerArgs) {},
+		func(models.DcpStreamEndContext) {},
+		map[uint32]string{7: "orders"},
+		activeTC,
+	).(*observer)
+	obs.observerLabels = nil // exercises lazy label init inside startActiveTrace
+
+	var openRes StreamOpenResult
+	obs.SetStreamOpenHandler(func(res StreamOpenResult) { openRes = res })
+	obs.OnStreamOpen(StreamOpenResult{VbID: 3, VbUUID: 99, SeqNo: 5})
+	if openRes.VbID != 3 || openRes.VbUUID != 99 {
+		t.Fatalf("OnStreamOpen did not invoke handler: %+v", openRes)
+	}
+
+	obs.SetTypedEventHandlers(TypedEventHandlers{
+		PoolSnappy: true,
+		OnMutation: func(ev *models.MutationEvent, _ bool, pooled *[]byte) {
+			mutCount++
+			if pooled != nil {
+				pooledReleaseCount++
+				ReleaseSnappyBuffer(pooled)
+			}
+		},
+		OnDeletion: func(ev *models.DeletionEvent, _ bool, pooled *[]byte) {
+			delCount++
+			if pooled != nil {
+				pooledReleaseCount++
+				ReleaseSnappyBuffer(pooled)
+			}
+		},
+		OnExpiration: func(ev *models.ExpirationEvent, _ bool) {
+			expCount++
+		},
+	})
+
+	obs.SetVbUUID(99)
+	obs.SnapshotMarker(models.DcpSnapshotMarker{VbID: 3, StartSeqNo: 1, EndSeqNo: 50})
+	nowCas := uint64(time.Now().UnixNano())
+	compressed := snappy.Encode(nil, []byte(`{"ok":true}`))
+
+	// PoolSnappy=true: valid compressed, plain uncompressed, and malformed compressed error path.
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 1, CollectionID: 7, Value: compressed, Datatype: uint8(memd.DatatypeFlagCompressed), Cas: nowCas})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 2, CollectionID: 7, Value: []byte(`{"a":1}`), Cas: nowCas})
+	obs.Mutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 3, CollectionID: 7, Value: []byte{0xff, 0xff, 0xff, 0xff}, Datatype: uint8(memd.DatatypeFlagCompressed), Cas: nowCas})
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 4, CollectionID: 7, Value: compressed, Datatype: uint8(memd.DatatypeFlagCompressed), Cas: nowCas})
+	obs.Expiration(gocbcore.DcpExpiration{VbID: 3, SeqNo: 5, CollectionID: 7, Cas: nowCas})
+
+	// PoolSnappy=false: valid compressed (reuses observer snappyBuf), oversized (>256 KiB resets snappyBuf), and decode error.
+	obs.typedHandlers.PoolSnappy = false
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 6, CollectionID: 7, Value: compressed, Datatype: uint8(memd.DatatypeFlagCompressed), Cas: nowCas})
+	bigCompressed := snappy.Encode(nil, bytes.Repeat([]byte("a"), maxPooledSnappyBufCap+64))
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 7, CollectionID: 7, Value: bigCompressed, Datatype: uint8(memd.DatatypeFlagCompressed), Cas: nowCas})
+	obs.Deletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 8, CollectionID: 7, Value: []byte{0xff, 0xff, 0xff, 0xff}, Datatype: uint8(memd.DatatypeFlagCompressed), Cas: nowCas})
+
+	if mutCount != 3 || delCount != 4 || expCount != 1 || pooledReleaseCount != 2 {
+		t.Fatalf("unexpected typed counts: mut=%d del=%d exp=%d pooled=%d", mutCount, delCount, expCount, pooledReleaseCount)
+	}
+	if tr.spans.Load() == 0 {
+		t.Fatal("expected active tracer spans from typed events")
+	}
+
+	// 2. Exercise all attemptStreamObserver forwarding methods (live + stale generation) and WaitInFlight.
+	var legacyCount atomic.Int32
+	obs2 := NewObserver(
+		cfg, 3, 100,
+		func(models.ListenerArgs) { legacyCount.Add(1) },
+		func(models.DcpStreamEndContext) {},
+		nil,
+		tracing.NewTracerComponent(),
+	).(*observer)
+	attempt1, gen1 := obs2.bindStreamAttempt()
+	if !obs2.setVbUUIDForAttempt(gen1, 10) {
+		t.Fatal("expected setVbUUIDForAttempt(gen1) true")
+	}
+	attempt1.SnapshotMarker(gocbcore.DcpSnapshotMarker{VbID: 3, StartSeqNo: 1, EndSeqNo: 50})
+	attempt1.Deletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 1, Cas: nowCas})
+	attempt1.Expiration(gocbcore.DcpExpiration{VbID: 3, SeqNo: 2, Cas: nowCas})
+	attempt1.CreateScope(gocbcore.DcpScopeCreation{VbID: 3, SeqNo: 3, ScopeID: 2, Key: []byte("s2")})
+	attempt1.CreateCollection(gocbcore.DcpCollectionCreation{VbID: 3, SeqNo: 4, ScopeID: 2, CollectionID: 8, Key: []byte("c8")})
+	attempt1.ModifyCollection(gocbcore.DcpCollectionModification{VbID: 3, SeqNo: 5, CollectionID: 8})
+	attempt1.FlushCollection(gocbcore.DcpCollectionFlush{VbID: 3, SeqNo: 6, CollectionID: 8})
+	attempt1.DeleteCollection(gocbcore.DcpCollectionDeletion{VbID: 3, SeqNo: 7, ScopeID: 2, CollectionID: 8})
+	attempt1.DeleteScope(gocbcore.DcpScopeDeletion{VbID: 3, SeqNo: 8, ScopeID: 2})
+	attempt1.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 3, SeqNo: 9})
+	attempt1.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotStart})
+	attempt1.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 3, SnapshotType: models.OSOSnapshotEnd})
+
+	if legacyCount.Load() < 10 {
+		t.Fatalf("expected attemptStreamObserver to forward all events, got %d", legacyCount.Load())
+	}
+
+	// Newer generation invalidates gen1 setVbUUIDForAttempt and drops stale events.
+	_, gen2 := obs2.bindStreamAttempt()
+	if obs2.setVbUUIDForAttempt(gen1, 11) {
+		t.Fatal("expected stale gen1 setVbUUIDForAttempt to return false")
+	}
+	if !obs2.setVbUUIDForAttempt(gen2, 20) {
+		t.Fatal("expected current gen2 setVbUUIDForAttempt to return true")
+	}
+
+	// Closed observer skips typed events and WaitInFlight drains cleanly.
+	obs.Close()
+	obs.WaitInFlight()
+	obs.handleTypedMutation(gocbcore.DcpMutation{VbID: 3, SeqNo: 9}, time.Now())
+	obs.handleTypedDeletion(gocbcore.DcpDeletion{VbID: 3, SeqNo: 10}, time.Now())
+	obs.handleTypedExpiration(gocbcore.DcpExpiration{VbID: 3, SeqNo: 11}, time.Now())
+	if obs.sendOrSkip(models.ListenerArgs{}, eventNameMutation) {
+		t.Fatal("expected sendOrSkip false on closed observer")
 	}
 }

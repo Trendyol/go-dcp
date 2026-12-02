@@ -424,3 +424,121 @@ func TestCollectionRegistry_SlidingEvictionBoundedTombstonesAndSelfHealingNames(
 		}
 	})
 }
+
+func TestCollectionRegistry_CoverageEdgeBranches(t *testing.T) {
+	// 1. HasActiveTargets across untracked, bucket, scope (active/deleted), and collections modes.
+	bucketReg, err := NewCollectionRegistry(&config.Dcp{ScopeName: config.WildcardScopeName}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bucketReg.HasActiveTargets() {
+		t.Fatal("untracked registry should report HasActiveTargets=true")
+	}
+	bucketReg.SyncManifest(nil) // nil manifest is no-op
+	bucketReg.SyncManifest(&gocbcore.Manifest{UID: 5})
+	if !bucketReg.HasActiveTargets() {
+		t.Fatal("bucket mode should report HasActiveTargets=true")
+	}
+	bucketReg.SyncManifest(&gocbcore.Manifest{UID: 3}) // stale manifest UID ignored
+
+	scopeReg, err := NewCollectionRegistry(&config.Dcp{
+		ScopeName:       "shop",
+		CollectionNames: []string{config.WildcardCollectionName},
+	}, &gocbcore.Manifest{
+		UID:    1,
+		Scopes: []gocbcore.ManifestScope{{UID: 7, Name: "shop", Collections: []gocbcore.ManifestCollection{{UID: 11, Name: "items"}}}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !scopeReg.HasActiveTargets() {
+		t.Fatal("active scope should report HasActiveTargets=true")
+	}
+	if scopeReg.ResolveScope(0) != config.DefaultScopeName {
+		t.Fatal("scopeID 0 must resolve to _default")
+	}
+	if scopeReg.ResolveScope(7) != "shop" {
+		t.Fatal("target scopeID 7 must resolve to shop")
+	}
+	if scopeReg.ResolveScope(999) != "shop" {
+		t.Fatalf("unknown scope fallback = %q, want shop", scopeReg.ResolveScope(999))
+	}
+
+	// Fallback path when readView is nil exercises locked ResolveCollection / ResolveScope.
+	scopeReg.readView.Store(nil)
+	if sc, col := scopeReg.ResolveCollection(11); sc != "shop" || col != "items" {
+		t.Fatalf("slow-path ResolveCollection(11) = %s.%s", sc, col)
+	}
+	if sc, col := scopeReg.ResolveCollection(9999); sc != "shop" || col != DefaultCollectionName {
+		t.Fatalf("slow-path unknown ResolveCollection = %s.%s", sc, col)
+	}
+	if sc := scopeReg.ResolveScope(7); sc != "shop" {
+		t.Fatalf("slow-path ResolveScope(7) = %q", sc)
+	}
+	if sc := scopeReg.ResolveScope(0); sc != config.DefaultScopeName {
+		t.Fatalf("slow-path ResolveScope(0) = %q", sc)
+	}
+	if sc := scopeReg.ResolveScope(888); sc != "shop" {
+		t.Fatalf("slow-path unknown ResolveScope = %q", sc)
+	}
+
+	// Deleted scope & collection tombstones with empty names fall back cleanly.
+	scopeReg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+		DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 2, ScopeID: 7, CollectionID: 77},
+	})
+	scopeReg.ApplyScopeDeleted(models.DcpScopeDeletion{
+		DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 3, ScopeID: 7},
+	})
+	if scopeReg.HasActiveTargets() {
+		t.Fatal("deleted target scope should report HasActiveTargets=false")
+	}
+	if sc, col := scopeReg.ResolveCollection(77); sc != "shop" || col != DefaultCollectionName {
+		t.Fatalf("deleted empty-name collection fallback = %s.%s", sc, col)
+	}
+	scopeReg.readView.Store(nil)
+	if sc, col := scopeReg.ResolveCollection(77); sc != "shop" || col != DefaultCollectionName {
+		t.Fatalf("slow-path deleted collection fallback = %s.%s", sc, col)
+	}
+
+	// 2. RegisterScopeName & RegisterCollectionMeta nil/empty/active/deleted/historical branches.
+	var nilReg *CollectionRegistry
+	nilReg.RegisterScopeName(1, "s", 1)
+	nilReg.RegisterCollectionMeta(1, 1, "c", 0, 1)
+	bucketReg.RegisterScopeName(1, "", 1)
+	bucketReg.RegisterCollectionMeta(1, 1, "", 0, 1)
+
+	bucketReg.RegisterScopeName(20, "live-scope", 10)
+	bucketReg.RegisterScopeName(20, "live-scope", 10) // already active
+	bucketReg.RegisterCollectionMeta(20, 200, "live-col", 5, 10)
+	bucketReg.RegisterCollectionMeta(20, 200, "live-col", 5, 10) // already active
+
+	// Historical missing manifest UID (<= syncedManifestUID=5) stores in deleted tombstone instead of active.
+	bucketReg.RegisterScopeName(21, "hist-scope", 4)
+	bucketReg.RegisterCollectionMeta(21, 201, "hist-col", 10, 4)
+	if sc, col := bucketReg.ResolveCollection(201); sc != "hist-scope" || col != "hist-col" {
+		t.Fatalf("historical tombstone resolution = %s.%s", sc, col)
+	}
+
+	// Out-of-order tombstone healing via RegisterScopeName / RegisterCollectionMeta.
+	bucketReg.ApplyCollectionDeleted(models.DcpCollectionDeletion{
+		DcpCollectionDeletion: &gocbcore.DcpCollectionDeletion{ManifestUID: 20, ScopeID: 30, CollectionID: 300},
+	})
+	bucketReg.ApplyScopeDeleted(models.DcpScopeDeletion{
+		DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 20, ScopeID: 30},
+	})
+	bucketReg.RegisterScopeName(30, "healed-scope", 19)
+	bucketReg.RegisterCollectionMeta(30, 300, "healed-col", 60, 19)
+	if sc, col := bucketReg.ResolveCollection(300); sc != "healed-scope" || col != "healed-col" {
+		t.Fatalf("healed prefetch tombstone = %s.%s", sc, col)
+	}
+
+	// 3. putDeletedScopeLocked FIFO eviction over maxDeletedTombstones.
+	for i := range maxDeletedTombstones + 10 {
+		bucketReg.ApplyScopeDeleted(models.DcpScopeDeletion{
+			DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: uint64(100 + i), ScopeID: uint32(5000 + i)},
+		})
+	}
+	if len(bucketReg.deletedScopes) > maxDeletedTombstones {
+		t.Fatalf("deletedScopes exceeded cap: %d", len(bucketReg.deletedScopes))
+	}
+}

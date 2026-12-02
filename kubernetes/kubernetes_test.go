@@ -374,9 +374,17 @@ func TestLeaderElector_BecomesFollowerWhenLeaseHeldByOther(t *testing.T) {
 		t.Fatal("timed out waiting for OnBecomeFollower")
 	}
 
-	fc.mu.Lock()
-	role := fc.labels["role"]
-	fc.mu.Unlock()
+	deadline := time.Now().Add(time.Second)
+	var role string
+	for time.Now().Before(deadline) {
+		fc.mu.Lock()
+		role = fc.labels["role"]
+		fc.mu.Unlock()
+		if role == "follower" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if role != "follower" {
 		cancel()
 		t.Fatalf("role label = %q, want follower", role)

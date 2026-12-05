@@ -170,3 +170,97 @@ func TestStatus_AvoidsFalse503DuringClosingRaceAndUsesAtomicSnapshot(t *testing.
 		}
 	})
 }
+
+type closableStatusStream struct {
+	atomicStatusStream
+	closed bool
+}
+
+func (s *closableStatusStream) IsClosed() bool { return s.closed }
+
+func TestLivezAndReadyz(t *testing.T) {
+	t.Run("livez stays 200 without pinging couchbase and returns 503 when closed or shutting down", func(t *testing.T) {
+		st := &closableStatusStream{atomicStatusStream: atomicStatusStream{open: false}}
+		doneCh := make(chan struct{})
+		a := &api{
+			client: &fakeClient{pingErr: errors.New("couchbase down")},
+			stream: st,
+			doneCh: doneCh,
+		}
+		app := fiber.New()
+		app.Get("/livez", a.livez)
+
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/livez", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("/livez while open=false & pingErr!=nil = %d, want 200", resp.StatusCode)
+		}
+
+		st.closed = true
+		resp, err = app.Test(httptest.NewRequest(fiber.MethodGet, "/livez", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != fiber.StatusServiceUnavailable {
+			t.Fatalf("/livez when stream closed = %d, want 503", resp.StatusCode)
+		}
+
+		st.closed = false
+		close(doneCh)
+		resp, err = app.Test(httptest.NewRequest(fiber.MethodGet, "/livez", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != fiber.StatusServiceUnavailable {
+			t.Fatalf("/livez when shutting down = %d, want 503", resp.StatusCode)
+		}
+	})
+
+	readyCases := []struct {
+		name       string
+		pingErr    error
+		mode       dcp.DcpMode
+		open       bool
+		closed     bool
+		active     int32
+		expected   int32
+		wantStatus int
+	}{
+		{name: "503 before stream opens or during full rebalance", open: false, wantStatus: fiber.StatusServiceUnavailable},
+		{name: "503 when stream permanently closed", open: true, closed: true, active: 2, expected: 2, wantStatus: fiber.StatusServiceUnavailable},
+		{name: "503 when active streams below expected in infinite mode", open: true, active: 2, expected: 4, wantStatus: fiber.StatusServiceUnavailable},
+		{name: "503 when couchbase ping fails", open: true, active: 4, expected: 4, pingErr: errors.New("down"), wantStatus: fiber.StatusServiceUnavailable},
+		{name: "200 when open with all streams active", open: true, active: 4, expected: 4, wantStatus: fiber.StatusOK},
+		{name: "200 when open with zero assigned vBuckets", open: true, active: 0, expected: 0, wantStatus: fiber.StatusOK},
+		{name: "200 in finite mode with partially completed streams", mode: dcp.DcpModeFinite, open: true, active: 1, expected: 4, wantStatus: fiber.StatusOK},
+	}
+
+	for _, tc := range readyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &api{
+				config: &dcp.Dcp{Dcp: dcp.ExternalDcp{Mode: tc.mode}},
+				client: &fakeClient{pingErr: tc.pingErr},
+				stream: &closableStatusStream{
+					atomicStatusStream: atomicStatusStream{open: tc.open, active: tc.active, expected: tc.expected},
+					closed:             tc.closed,
+				},
+			}
+			app := fiber.New()
+			app.Get("/readyz", a.readyz)
+
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/readyz", nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("got status %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}

@@ -28,7 +28,7 @@ The `couchbase` package handles:
     *   If Couchbase returns `gocbcore.DCPRollbackError`, `openStreamWithRollback` automatically fetches the vBucket's failover log (`GetFailOverLogs`), selects the matching `VbUUID` for the server's rollback sequence number (`selectRollbackVbUUID`, falling back to `(0, 0)` if the failover table is truncated), and retries (including nested rollbacks up to `maxRollbackAttempts`).
     *   On successful open, retires ancestor `VbUUID`s from the returned failover log on the `Observer` and updates its active `VbUUID`.
 *   **Cluster Inspection & Health:**
-    *   `Ping()` checks KV and management endpoints (used by `HealthCheck` and `GET /status`).
+    *   `Ping()` checks KV and management endpoints (used by background `HealthCheck`); `PingKVWithContext()` checks KV endpoints only (used by HTTP `GET /readyz` and `GET /status` probes).
     *   `GetVBucketSeqNos(awareCollection)`, `GetFailOverLogs(vbID)`, `GetNumVBuckets()`, `GetCollectionIDs(scope, collections)`, `GetAgentConfigSnapshot()`, `GetDcpAgentConfigSnapshot()`, and `GetAgentQueues()` (for Prometheus queue gauges).
 *   **TLS & Safe Logging:** Supports `secureConnection` + `rootCAPath` (with IPv6-safe host resolution) and masks credentials embedded in host URLs before logging.
 

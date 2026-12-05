@@ -322,7 +322,7 @@ func hasInvalidMetricPathChars(path string) bool {
 
 func isReservedAPIPath(path string) bool {
 	switch path {
-	case "/status", "/rebalance", "/states/offset", "/states/followers", "/membership/info", "/debug/pprof":
+	case "/status", "/livez", "/readyz", "/rebalance", "/states/offset", "/states/followers", "/membership/info", "/debug/pprof":
 		return true
 	default:
 		return strings.HasPrefix(path, "/debug/pprof/")

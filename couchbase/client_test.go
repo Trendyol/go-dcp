@@ -1074,4 +1074,23 @@ func TestClient_ConnectDcpConnectAndDocOpHelpers(t *testing.T) {
 			t.Fatalf("expected 1 attempt for %v without spin-retry, got %d", missingErr, attempts.Load())
 		}
 	}
+
+	// PingKVWithContext returns errNilAgent when agent is nil and buildPingResult checks only requested services.
+	nilCli := NewClient(&config.Dcp{}).(*client)
+	if _, err := nilCli.PingKVWithContext(context.Background()); !errors.Is(err, errNilAgent) {
+		t.Fatalf("expected errNilAgent from PingKVWithContext, got %v", err)
+	}
+	kvOnlyRes := &gocbcore.PingResult{
+		Services: map[gocbcore.ServiceType][]gocbcore.EndpointPingResult{
+			gocbcore.MemdService: {{Endpoint: "10.0.0.1:11210", State: gocbcore.PingStateOK}},
+			gocbcore.MgmtService: {{Endpoint: "10.0.0.1:8091", State: gocbcore.PingStateError, Error: errors.New("mgmt down")}},
+		},
+	}
+	pr, err := buildPingResult(kvOnlyRes, []gocbcore.ServiceType{gocbcore.MemdService}, nil)
+	if err != nil || pr.MemdEndpoint != "10.0.0.1:11210" {
+		t.Fatalf("expected KV-only ping to succeed when Mgmt is down, got pr=%+v err=%v", pr, err)
+	}
+	if _, err := buildPingResult(kvOnlyRes, []gocbcore.ServiceType{gocbcore.MemdService, gocbcore.MgmtService}, nil); err == nil {
+		t.Fatal("expected KV+Mgmt ping to fail when Mgmt is down")
+	}
 }

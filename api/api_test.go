@@ -105,6 +105,7 @@ func TestAPI_Endpoints(t *testing.T) {
 	defer a.UnregisterMetricCollectors()
 
 	// /status OK and 503 without leaking internal error details
+	a.pingCacheTTL = 0
 	code, body := doRequest(t, a, http.MethodGet, "/status", nil)
 	if code != http.StatusOK || body != "OK" {
 		t.Fatalf("/status = %d %q, want 200 OK", code, body)
@@ -580,6 +581,8 @@ func TestAPI_SharedServerMultiInstanceEndpoints(t *testing.T) {
 	}
 
 	// /status returns 200 when all healthy, 503 if any fails, and supports ?group= filter.
+	a1.pingCacheTTL = 0
+	a2.pingCacheTTL = 0
 	code, body := doRequest(t, a1, http.MethodGet, "/status", nil)
 	if code != http.StatusOK || body != "OK" {
 		t.Fatalf("/status all healthy = %d %q", code, body)
@@ -919,6 +922,8 @@ func TestAPI_EdgeAndSharedServerFallbackBranches(t *testing.T) {
 	// Filtered 404s across shared handlers.
 	for _, ep := range []struct{ method, path string }{
 		{http.MethodGet, "/status?group=nope"},
+		{http.MethodGet, "/livez?group=nope"},
+		{http.MethodGet, "/readyz?group=nope"},
 		{http.MethodGet, "/rebalance?group=nope"},
 		{http.MethodGet, "/states/offset?group=nope"},
 		{http.MethodGet, "/states/followers?group=nope"},
@@ -1106,5 +1111,124 @@ func TestAPI_SharedServerCaseInsensitiveMetricPathsPatternSafetyAndEmptyLabels(t
 	fpWithout := labelsFingerprint(prometheus.Labels{"bucket": "b", "group": "g"})
 	if fpWithEmpty != fpWithout {
 		t.Fatalf("expected identical fingerprint for empty vs absent label, got %q vs %q", fpWithEmpty, fpWithout)
+	}
+}
+
+type kvCountingPingClient struct {
+	couchbase.Client
+	kvCalls   atomic.Int32
+	fullCalls atomic.Int32
+	delay     time.Duration
+	kvErr     atomic.Pointer[error]
+}
+
+func (c *kvCountingPingClient) Ping() (*models.PingResult, error) {
+	c.fullCalls.Add(1)
+	return &models.PingResult{}, errors.New("unexpected full Ping call")
+}
+
+func (c *kvCountingPingClient) PingWithContext(_ context.Context) (*models.PingResult, error) {
+	c.fullCalls.Add(1)
+	return &models.PingResult{}, errors.New("unexpected full PingWithContext call")
+}
+
+func (c *kvCountingPingClient) PingKVWithContext(ctx context.Context) (*models.PingResult, error) {
+	c.kvCalls.Add(1)
+	if c.delay > 0 {
+		timer := time.NewTimer(c.delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if p := c.kvErr.Load(); p != nil {
+		return nil, *p
+	}
+	return &models.PingResult{MemdEndpoint: "127.0.0.1:11210"}, nil
+}
+
+func TestAPI_ProbeCachingKVPreferenceDisabledHealthCheckAndParallelMultiInstance(t *testing.T) {
+	// 1. /status, /livez, /readyz stay registered even when healthCheck.disabled=true,
+	// prefer PingKVWithContext, and share the short TTL cache across /status and /readyz.
+	kvCli := &kvCountingPingClient{}
+	cfg := &config.Dcp{
+		BucketName:  "b1",
+		HealthCheck: config.HealthCheck{Disabled: true},
+		Dcp:         config.ExternalDcp{Group: config.DCPGroup{Name: "g1"}},
+	}
+	st := &atomicStatusStream{open: true, active: 2, expected: 2}
+	a := NewAPI(cfg, kvCli, st, nil, nil, EventBus.New()).(*api)
+	defer a.Shutdown()
+	a.pingCacheTTL = 80 * time.Millisecond
+
+	if code, _ := doRequest(t, a, http.MethodGet, "/livez", nil); code != http.StatusOK {
+		t.Fatalf("/livez = %d, want 200", code)
+	}
+	if kvCli.kvCalls.Load() != 0 || kvCli.fullCalls.Load() != 0 {
+		t.Fatalf("/livez must not call Couchbase ping, got kv=%d full=%d", kvCli.kvCalls.Load(), kvCli.fullCalls.Load())
+	}
+
+	if code, _ := doRequest(t, a, http.MethodGet, "/status", nil); code != http.StatusOK {
+		t.Fatalf("/status with healthCheck.disabled=true = %d, want 200", code)
+	}
+	// Staggered /readyz within TTL hits cache without issuing another ping.
+	if code, _ := doRequest(t, a, http.MethodGet, "/readyz", nil); code != http.StatusOK {
+		t.Fatalf("/readyz = %d, want 200", code)
+	}
+	if kvCli.kvCalls.Load() != 1 || kvCli.fullCalls.Load() != 0 {
+		t.Fatalf("expected 1 cached KV-only ping, got kv=%d full=%d", kvCli.kvCalls.Load(), kvCli.fullCalls.Load())
+	}
+
+	// After TTL expires, next probe executes a fresh KV ping and observes failure.
+	time.Sleep(100 * time.Millisecond)
+	downErr := errors.New("kv unreachable")
+	kvCli.kvErr.Store(&downErr)
+	if code, _ := doRequest(t, a, http.MethodGet, "/status", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("/status after TTL expiry = %d, want 503", code)
+	}
+	if code, _ := doRequest(t, a, http.MethodGet, "/readyz", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz after TTL expiry = %d, want 503", code)
+	}
+	// /livez still returns 200 while Couchbase is unreachable.
+	if code, _ := doRequest(t, a, http.MethodGet, "/livez", nil); code != http.StatusOK {
+		t.Fatalf("/livez while Couchbase down = %d, want 200", code)
+	}
+	if kvCli.kvCalls.Load() != 2 {
+		t.Fatalf("expected 2 total KV pings (failure cached), got %d", kvCli.kvCalls.Load())
+	}
+
+	// 2. Multi-instance /status and /readyz execute concurrently across shared-server instances.
+	port := allocateFreePort(t)
+	mkInst := func(group string) *api {
+		return NewAPI(&config.Dcp{
+			BucketName: "b",
+			API:        config.API{Port: port},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: group}},
+		}, &kvCountingPingClient{delay: 80 * time.Millisecond}, &atomicStatusStream{open: true, active: 1, expected: 1}, nil, nil, EventBus.New()).(*api)
+	}
+	i1, i2, i3 := mkInst("p1"), mkInst("p2"), mkInst("p3")
+	defer i1.Shutdown()
+	defer i2.Shutdown()
+	defer i3.Shutdown()
+	i1.pingCacheTTL = 0
+	i2.pingCacheTTL = 0
+	i3.pingCacheTTL = 0
+
+	start := time.Now()
+	if code, _ := doRequest(t, i1, http.MethodGet, "/status", nil); code != http.StatusOK {
+		t.Fatalf("multi-instance /status = %d, want 200", code)
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("expected concurrent multi-instance /status (<200ms for 3x80ms), took %s", elapsed)
+	}
+
+	start = time.Now()
+	if code, _ := doRequest(t, i1, http.MethodGet, "/readyz", nil); code != http.StatusOK {
+		t.Fatalf("multi-instance /readyz = %d, want 200", code)
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("expected concurrent multi-instance /readyz (<200ms for 3x80ms), took %s", elapsed)
 	}
 }

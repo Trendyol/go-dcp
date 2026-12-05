@@ -20,24 +20,32 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
 
 ## Endpoints
 
-1.  **`GET /status`** *(registered when `healthCheck.disabled` is `false` — the default)*
-    *   Pings Couchbase via `client.Ping()` and, in `infinite` mode while the stream is open, atomically verifies active DCP streams match assigned vBuckets (skipped while closed during rebalances and in `finite` mode where streams finish naturally).
-    *   Returns `200 OK` with body `OK` when healthy, or `503 Service Unavailable` if the ping fails (`unhealthy`) or fewer than the assigned vBucket streams are active. Ideal for Kubernetes liveness/readiness probes.
+1.  **`GET /livez`** *(recommended for Kubernetes `livenessProbe`)*
+    *   Purely local in-process check with **no** external Couchbase network ping, avoiding cascading pod restarts during Couchbase blips or failovers.
+    *   Returns `200 OK` (`OK`) while the instance is running, or `503 Service Unavailable` when shutting down or the stream is permanently closed. Always registered when `api.disabled` is `false` (independent of `healthCheck.disabled`).
 
-2.  **`GET /rebalance`**
+2.  **`GET /readyz`** *(recommended for Kubernetes `readinessProbe`)*
+    *   Requires the DCP stream to be open (returns `503` during initial startup, rebalance barrier waits, checkpoint loading, and full rebalance close/reopen), atomically verifies active DCP streams match assigned vBuckets in `infinite` mode (skipped in `finite` mode where streams complete naturally), and checks Couchbase KV (`MemdService`) connectivity via a `singleflight`-deduplicated, `2s`-TTL cached ping (`2s` timeout, or `healthCheck.timeout` if shorter).
+    *   Always registered when `api.disabled` is `false` (independent of `healthCheck.disabled`).
+
+3.  **`GET /status`** *(backward-compatible combined status endpoint)*
+    *   Runs the same `singleflight`-deduplicated, `2s`-TTL cached KV-only Couchbase ping (`PingKVWithContext`) and, in `infinite` mode while the stream is open, atomically verifies active DCP streams match assigned vBuckets (skipped while closed during startup/rebalances and in `finite` mode).
+    *   Returns `200 OK` with body `OK` when healthy, or `503 Service Unavailable` if shutting down, permanently closed, KV ping fails (`unhealthy`), or fewer than the assigned vBucket streams are active. Always registered when `api.disabled` is `false` (independent of `healthCheck.disabled`).
+
+4.  **`GET /rebalance`**
     *   Triggers `stream.Rebalance()` on the active stream.
     *   Returns `200 OK` (`OK`) when triggered, or `rebalance skipped, stream is not open` if the stream is not currently open.
 
-3.  **`PUT /membership/info`** *(registered only when `dcp.group.membership.type` is `dynamic`)*
+5.  **`PUT /membership/info`** *(registered only when `dcp.group.membership.type` is `dynamic`)*
     *   Accepts JSON `{"memberNumber": 1, "totalMembers": 3}`.
     *   Validates `1 <= memberNumber <= totalMembers <= 4096`; returns `400 Bad Request` on malformed JSON or out-of-range values.
     *   If the membership changed, publishes the update on the event bus and triggers an immediate rebalance (`rebalanceDelay` is `0s` for `dynamic` membership).
 
-4.  **`GET /metrics`** *(path configurable via `metric.path`)*
+6.  **`GET /metrics`** *(path configurable via `metric.path`)*
     *   Exposes Prometheus metrics in standard exposition format (Go runtime and process collectors, HTTP metrics, all `cbgo_*` metrics, and any custom collectors registered via `connector.SetMetricCollectors(...)`).
     *   Every `go-dcp` instance's metrics are automatically labeled with `bucket` (`bucketName`), `group` (`dcp.group.name`), and any custom `metric.labels`. When multiple `go-dcp` instances run in the same process on the same `api.port`, all of their metrics are served together on the shared `/metrics` endpoint with their labels separating each instance.
 
-5.  **`GET /states/offset`** *(registered only when `debug: true`)*
+7.  **`GET /states/offset`** *(registered only when `debug: true`)*
     *   Returns the current in-memory offsets (`map[uint16]*models.Offset`) for assigned vBuckets as JSON (or `offset could not get, stream is not open` if the stream is closed):
 
     ```json
@@ -52,10 +60,10 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
     }
     ```
 
-6.  **`GET /states/followers`** *(registered only when `debug: true`)*
+8.  **`GET /states/followers`** *(registered only when `debug: true`)*
     *   Returns the list of discovered followers when leader-election service discovery (`kubernetesHa` / `leaderElection.enabled: true`) is active; otherwise returns `service discovery is not enabled`.
 
-7.  **`GET /debug/pprof/*`** *(registered only when `debug: true`)*
+9.  **`GET /debug/pprof/*`** *(registered only when `debug: true`)*
     *   Standard Go `pprof` profiling endpoints exposed via Fiber's `pprof` middleware.
 
 ## Prometheus Metrics Highlights
@@ -76,7 +84,7 @@ See the complete metric reference in the [README](../README.md#exposed-metrics),
 
 The API is built on [Fiber v2](https://gofiber.io/) with production defaults (`ReadTimeout: 10s`, `WriteTimeout: 10s`, `IdleTimeout: 30s`, `BodyLimit: 1MB`, `recover` panic-recovery middleware, and graceful shutdown with a 5s timeout).
 
-Multiple `go-dcp` instances running inside the same Go process on the same `api.port` automatically share a single reference-counted Fiber server and composite Prometheus gatherer (`api/shared_server.go`). Each instance keeps its own isolated `prometheus.Registry` wrapped with its distinguishing labels (`bucket`, `group`, custom `metric.labels`, and an automatic `dcp_instance` fallback if two instances still collide), while Go runtime, process, and HTTP server metrics are registered once on the shared base registry. When one instance shuts down, only its collectors and endpoints are detached; the shared HTTP server remains up until the last instance on that port shuts down. Multi-instance operational endpoints (`/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/membership/info`) also accept optional `?group=` and `?bucket=` query parameters to target a specific instance.
+Multiple `go-dcp` instances running inside the same Go process on the same `api.port` automatically share a single reference-counted Fiber server and composite Prometheus gatherer (`api/shared_server.go`). Each instance keeps its own isolated `prometheus.Registry` wrapped with its distinguishing labels (`bucket`, `group`, custom `metric.labels`, and an automatic `dcp_instance` fallback if two instances still collide), while Go runtime, process, and HTTP server metrics are registered once on the shared base registry. When one instance shuts down, only its collectors and endpoints are detached; the shared HTTP server remains up until the last instance on that port shuts down. Multi-instance operational endpoints (`/livez`, `/readyz`, `/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/membership/info`) also accept optional `?group=` and `?bucket=` query parameters to target a specific instance. Multi-instance `/status` and `/readyz` checks execute concurrently across matched instances.
 
 ```mermaid
 sequenceDiagram
@@ -86,9 +94,12 @@ sequenceDiagram
     Participant Stream as Stream Manager
     Participant Metrics as Metric Collector
 
-    alt GET /status
-        Client->>API: GET /status
-        API->>CBCli: Ping()
+    alt GET /livez
+        Client->>API: GET /livez
+        API-->>Client: 200 OK / 503 (local process & stream liveness only)
+    else GET /readyz or GET /status
+        Client->>API: GET /readyz or GET /status
+        API->>CBCli: PingKVWithContext() (singleflight + 2s TTL cache)
         CBCli-->>API: OK or error
         API-->>Client: 200 OK / 503 unhealthy
     else GET /metrics

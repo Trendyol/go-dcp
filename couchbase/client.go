@@ -231,7 +231,44 @@ func (s *client) PingWithContext(ctx context.Context) (*models.PingResult, error
 	return s.pingWithContext(ctx)
 }
 
+// PingKVWithContext checks KV (MemdService) connectivity only, used by HTTP
+// readiness/status probes so transient management API (:8091) hiccups do not
+// mark healthy DCP consumers unhealthy.
+func (s *client) PingKVWithContext(ctx context.Context) (*models.PingResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.pingServicesWithContext(ctx, gocbcore.MemdService)
+}
+
 func (s *client) pingWithContext(parentCtx context.Context) (*models.PingResult, error) {
+	return s.pingServicesWithContext(parentCtx, gocbcore.MemdService, gocbcore.MgmtService)
+}
+
+func buildPingResult(result *gocbcore.PingResult, serviceTypes []gocbcore.ServiceType, err error) (models.PingResult, error) {
+	var pr models.PingResult
+	if err != nil {
+		return pr, err
+	}
+	for _, svc := range serviceTypes {
+		switch svc {
+		case gocbcore.MemdService:
+			pr.MemdEndpoint = getServiceEndpoint(result, gocbcore.MemdService)
+			if pr.MemdEndpoint == "" {
+				err = errors.New("some services are not healthy")
+			}
+		case gocbcore.MgmtService:
+			pr.MgmtEndpoint = getServiceEndpoint(result, gocbcore.MgmtService)
+			if pr.MgmtEndpoint == "" {
+				err = errors.New("some services are not healthy")
+			}
+		default:
+		}
+	}
+	return pr, err
+}
+
+func (s *client) pingServicesWithContext(parentCtx context.Context, serviceTypes ...gocbcore.ServiceType) (*models.PingResult, error) {
 	agent := s.GetAgent()
 	if agent == nil {
 		return nil, errNilAgent
@@ -257,26 +294,12 @@ func (s *client) pingWithContext(parentCtx context.Context) (*models.PingResult,
 	_, err := agent.Ping(gocbcore.PingOptions{
 		KVDeadline:   deadline,
 		MgmtDeadline: deadline,
-		ServiceTypes: []gocbcore.ServiceType{
-			gocbcore.MemdService,
-			gocbcore.MgmtService,
-		},
+		ServiceTypes: serviceTypes,
 	}, func(result *gocbcore.PingResult, err error) {
 		printLatenciesOfServiceEndpoints(result)
 
-		var pr models.PingResult
-		if err == nil {
-			pr.MemdEndpoint = getServiceEndpoint(result, gocbcore.MemdService)
-			pr.MgmtEndpoint = getServiceEndpoint(result, gocbcore.MgmtService)
-		}
-
-		if pr.MemdEndpoint == "" || pr.MgmtEndpoint == "" {
-			if err == nil {
-				err = errors.New("some services are not healthy")
-			}
-		}
-
-		outcomeCh <- pingOutcome{result: &pr, err: err}
+		pr, checkErr := buildPingResult(result, serviceTypes, err)
+		outcomeCh <- pingOutcome{result: &pr, err: checkErr}
 		opm.Resolve()
 	})
 

@@ -1192,4 +1192,13 @@ func TestConfig_WhitespaceNormalizationMetricPathUTF8AndBufferSizes(t *testing.T
 	if err := tightLease.Validate(); err == nil {
 		t.Fatal("expected leaseDuration == renewDeadline + retryPeriod to fail Validate")
 	}
+
+	// /livez and /readyz are reserved API probe routes (case-insensitive).
+	for _, p := range []string{"/livez", "/Livez", "/readyz", "/READYZ", "readyz/"} {
+		cfg := &Dcp{Metric: Metric{Path: p}}
+		cfg.ApplyDefaultsWithoutLogging()
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected metric.path %q to fail Validate as reserved API route", p)
+		}
+	}
 }

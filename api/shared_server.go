@@ -182,6 +182,8 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 	})
 
 	app.Get("/status", srv.handleStatus)
+	app.Get("/livez", srv.handleLivez)
+	app.Get("/readyz", srv.handleReadyz)
 	app.Get("/rebalance", srv.handleRebalance)
 	app.Get("/states/offset", srv.handleOffset)
 	app.Get("/states/followers", srv.handleFollowers)
@@ -545,28 +547,51 @@ func (s *sharedServer) matchingInstances(c *fiber.Ctx, predicate func(*api) bool
 	})
 }
 
-func (s *sharedServer) handleStatus(c *fiber.Ctx) error {
-	targets, release := s.matchingInstances(c, func(inst *api) bool {
-		return inst.healthCheckEnabled()
-	})
+func (s *sharedServer) runProbe(c *fiber.Ctx, parallel bool, check func(*api) error) error {
+	targets, release := s.matchingInstances(c, nil)
 	defer release()
 	if len(targets) == 0 {
 		return fiber.ErrNotFound
 	}
 	if len(targets) == 1 {
-		return targets[0].status(c)
+		return writeProbeResult(c, "", check(targets[0]))
 	}
 
-	for _, inst := range targets {
-		if err := inst.checkHealth(); err != nil {
-			var fiberErr *fiber.Error
-			if errors.As(err, &fiberErr) {
-				return fiber.NewError(fiberErr.Code, fmt.Sprintf("%s: %s", inst.instanceID, fiberErr.Message))
-			}
-			return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
+	errs := make([]error, len(targets))
+	if parallel {
+		var wg sync.WaitGroup
+		for i, inst := range targets {
+			wg.Add(1)
+			go func(idx int, target *api) {
+				defer wg.Done()
+				errs[idx] = check(target)
+			}(i, inst)
+		}
+		wg.Wait()
+	} else {
+		for i, inst := range targets {
+			errs[i] = check(inst)
+		}
+	}
+
+	for i, err := range errs {
+		if err != nil {
+			return writeProbeResult(c, targets[i].instanceID, err)
 		}
 	}
 	return c.SendString("OK")
+}
+
+func (s *sharedServer) handleStatus(c *fiber.Ctx) error {
+	return s.runProbe(c, true, (*api).checkHealth)
+}
+
+func (s *sharedServer) handleLivez(c *fiber.Ctx) error {
+	return s.runProbe(c, false, (*api).checkLiveness)
+}
+
+func (s *sharedServer) handleReadyz(c *fiber.Ctx) error {
+	return s.runProbe(c, true, (*api).checkReadiness)
 }
 
 func (s *sharedServer) handleRebalance(c *fiber.Ctx) error {

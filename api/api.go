@@ -27,7 +27,8 @@ const (
 	defaultAPIWriteTimeout    = 10 * time.Second
 	defaultAPIIdleTimeout     = 30 * time.Second
 	defaultAPIShutdownTimeout = 5 * time.Second
-	defaultStatusPingTimeout  = 5 * time.Second
+	defaultStatusPingTimeout  = 2 * time.Second
+	defaultStatusPingCacheTTL = 2 * time.Second
 	defaultAPIBodyLimit       = 1024 * 1024
 )
 
@@ -55,6 +56,10 @@ type api struct {
 	instanceID       string
 	metricPath       string
 	pingGroup        singleflight.Group
+	pingCacheMu      sync.Mutex
+	pingCacheErr     error
+	pingCacheUntil   time.Time
+	pingCacheTTL     time.Duration
 	inFlight         sync.WaitGroup
 	membershipInfoMu sync.Mutex
 	lifecycleMu      sync.Mutex
@@ -103,8 +108,16 @@ func (s *api) isDebug() bool {
 	return s.config != nil && s.config.Debug
 }
 
-func (s *api) healthCheckEnabled() bool {
-	return s.config == nil || !s.config.HealthCheck.Disabled
+func (s *api) isShuttingDown() bool {
+	if s.doneCh == nil {
+		return false
+	}
+	select {
+	case <-s.doneCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *api) isDynamicMembership() bool {
@@ -127,6 +140,10 @@ func (s *api) bucketName() string {
 
 type streamStatusProvider interface {
 	ActiveStreamStatus() (open bool, active int32, expected int32)
+}
+
+type streamClosedProvider interface {
+	IsClosed() bool
 }
 
 func (s *api) activeStreamStatus() (bool, int32, int32) {
@@ -157,6 +174,10 @@ type pingWithContextClient interface {
 	PingWithContext(ctx context.Context) (*models.PingResult, error)
 }
 
+type pingKVWithContextClient interface {
+	PingKVWithContext(ctx context.Context) (*models.PingResult, error)
+}
+
 func (s *api) statusPingTimeout() time.Duration {
 	if s.config != nil && s.config.HealthCheck.Timeout > 0 && s.config.HealthCheck.Timeout < defaultStatusPingTimeout {
 		return s.config.HealthCheck.Timeout
@@ -164,66 +185,162 @@ func (s *api) statusPingTimeout() time.Duration {
 	return defaultStatusPingTimeout
 }
 
+func (s *api) cachedPingResult() (ok bool, err error) {
+	s.pingCacheMu.Lock()
+	defer s.pingCacheMu.Unlock()
+	if s.pingCacheTTL > 0 && time.Now().Before(s.pingCacheUntil) {
+		return true, s.pingCacheErr
+	}
+	return false, nil
+}
+
+func (s *api) storePingResult(err error) {
+	if s.isShuttingDown() {
+		return
+	}
+	s.pingCacheMu.Lock()
+	if s.pingCacheTTL > 0 {
+		s.pingCacheErr = err
+		s.pingCacheUntil = time.Now().Add(s.pingCacheTTL)
+	}
+	s.pingCacheMu.Unlock()
+}
+
+func (s *api) executePingWithTimeout(fn func(ctx context.Context) (*models.PingResult, error)) error {
+	ctx, cancel := context.WithTimeout(context.Background(), s.statusPingTimeout())
+	done := make(chan struct{})
+	if s.doneCh != nil {
+		go func() {
+			select {
+			case <-s.doneCh:
+				cancel()
+			case <-done:
+			}
+		}()
+	}
+	_, err := fn(ctx)
+	close(done)
+	cancel()
+	return err
+}
+
 func (s *api) pingForHealth() error {
+	if s.isShuttingDown() {
+		return context.Canceled
+	}
+	if ok, err := s.cachedPingResult(); ok {
+		return err
+	}
+
 	_, err, _ := s.pingGroup.Do("ping", func() (any, error) {
-		select {
-		case <-s.doneCh:
+		if s.isShuttingDown() {
 			return nil, context.Canceled
+		}
+		if ok, cachedErr := s.cachedPingResult(); ok {
+			return nil, cachedErr
+		}
+
+		var err error
+		switch cli := s.client.(type) {
+		case pingKVWithContextClient:
+			err = s.executePingWithTimeout(cli.PingKVWithContext)
+		case pingWithContextClient:
+			err = s.executePingWithTimeout(cli.PingWithContext)
 		default:
+			_, err = s.client.Ping()
 		}
-		if ctxClient, ok := s.client.(pingWithContextClient); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), s.statusPingTimeout())
-			done := make(chan struct{})
-			go func() {
-				select {
-				case <-s.doneCh:
-					cancel()
-				case <-done:
-				}
-			}()
-			_, err := ctxClient.PingWithContext(ctx)
-			close(done)
-			cancel()
-			return nil, err
-		}
-		_, err := s.client.Ping()
+
+		s.storePingResult(err)
 		return nil, err
 	})
 	return err
 }
 
-func (s *api) checkHealth() error {
-	if err := s.pingForHealth(); err != nil {
-		logger.Log.Warn("status health check failed", "instance", s.instanceID, "error", err)
-		return errPingFailed
+func (s *api) checkLiveness() error {
+	if s.isShuttingDown() {
+		return fiber.NewError(fiber.StatusServiceUnavailable, "shutting down")
 	}
+	if cp, ok := s.stream.(streamClosedProvider); ok && cp.IsClosed() {
+		return fiber.NewError(fiber.StatusServiceUnavailable, "stream is closed")
+	}
+	return nil
+}
 
+func (s *api) checkActiveStreams(requireOpen bool) error {
+	open, activeStreams, expected := s.activeStreamStatus()
+	if !open {
+		if requireOpen {
+			return fiber.NewError(fiber.StatusServiceUnavailable, "stream is not open")
+		}
+		return nil
+	}
 	// In finite mode, vBucket streams naturally finish one by one as they reach
 	// their endSeqNo, so activeStreams < expected is normal progress, not unhealthy.
 	if s.config != nil && s.config.IsDcpModeFinite() {
 		return nil
 	}
-
-	if open, activeStreams, expected := s.activeStreamStatus(); open && activeStreams < expected {
+	if activeStreams < expected {
 		return fiber.NewError(
 			fiber.StatusServiceUnavailable,
 			fmt.Sprintf("only %d/%d dcp streams are active", activeStreams, expected),
 		)
 	}
-
 	return nil
 }
 
-func (s *api) status(c *fiber.Ctx) error {
-	if err := s.checkHealth(); err != nil {
-		var fiberErr *fiber.Error
-		if errors.As(err, &fiberErr) {
-			return fiberErr
-		}
-		return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
+func (s *api) checkReadiness() error {
+	if err := s.checkLiveness(); err != nil {
+		return err
 	}
+	if err := s.checkActiveStreams(true); err != nil {
+		return err
+	}
+	if s.client != nil {
+		if err := s.pingForHealth(); err != nil {
+			logger.Log.Warn("readiness health check failed", "instance", s.instanceID, "error", err)
+			return errPingFailed
+		}
+	}
+	return nil
+}
 
-	return c.SendString("OK")
+func (s *api) checkHealth() error {
+	if err := s.checkLiveness(); err != nil {
+		return err
+	}
+	if s.client != nil {
+		if err := s.pingForHealth(); err != nil {
+			logger.Log.Warn("status health check failed", "instance", s.instanceID, "error", err)
+			return errPingFailed
+		}
+	}
+	return s.checkActiveStreams(false)
+}
+
+func writeProbeResult(c *fiber.Ctx, instancePrefix string, err error) error {
+	if err == nil {
+		return c.SendString("OK")
+	}
+	var fiberErr *fiber.Error
+	if errors.As(err, &fiberErr) {
+		if instancePrefix != "" {
+			return fiber.NewError(fiberErr.Code, fmt.Sprintf("%s: %s", instancePrefix, fiberErr.Message))
+		}
+		return fiberErr
+	}
+	return c.Status(fiber.StatusServiceUnavailable).SendString("unhealthy")
+}
+
+func (s *api) status(c *fiber.Ctx) error {
+	return writeProbeResult(c, "", s.checkHealth())
+}
+
+func (s *api) livez(c *fiber.Ctx) error {
+	return writeProbeResult(c, "", s.checkLiveness())
+}
+
+func (s *api) readyz(c *fiber.Ctx) error {
+	return writeProbeResult(c, "", s.checkReadiness())
 }
 
 func (s *api) offset(c *fiber.Ctx) error {
@@ -309,6 +426,7 @@ func NewAPI(config *dcp.Dcp,
 		registerer:       metric.WrapWithRegisterer(registry),
 		bus:              bus,
 		doneCh:           make(chan struct{}),
+		pingCacheTTL:     defaultStatusPingCacheTTL,
 	}
 
 	if err := inst.registerer.RegisterAll(collectors); err != nil {

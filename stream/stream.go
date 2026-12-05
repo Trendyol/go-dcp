@@ -3158,6 +3158,10 @@ func (s *stream) ActiveStreamStatus() (bool, int32, int32) {
 	return true, s.activeStreams.Load(), int32(s.offsets.Count())
 }
 
+func (s *stream) IsClosed() bool {
+	return s.closed.Load()
+}
+
 func (s *stream) rebalanceDelay() time.Duration {
 	if s.config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
 		return 0

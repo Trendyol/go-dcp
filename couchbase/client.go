@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -968,6 +969,24 @@ func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awa
 			// Bucket-wide streams measure bucket-level seqNos directly.
 			return nil, false, nil
 		}
+	}
+
+	if s.config.HasMultiScopes() && !s.config.IsAllScopes() {
+		collectionIDs := make([]uint32, 0)
+		for _, sf := range s.config.Scopes {
+			if slices.Contains(sf.Collections, config.WildcardCollectionName) {
+				continue
+			}
+			cIds, cidErr := s.GetCollectionIDs(sf.Name, sf.Collections)
+			if cidErr != nil {
+				return nil, false, cidErr
+			}
+			for collectionID := range cIds {
+				collectionIDs = append(collectionIDs, collectionID)
+			}
+		}
+		slices.Sort(collectionIDs)
+		return collectionIDs, len(collectionIDs) > 0, nil
 	}
 
 	if !s.config.IsAllScopes() && !s.config.IsAllCollections() && len(s.config.CollectionNames) > 0 {

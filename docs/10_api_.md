@@ -22,7 +22,7 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
 
 1.  **`GET /livez`** *(recommended for Kubernetes `livenessProbe`)*
     *   Purely local in-process check with **no** external Couchbase network ping, avoiding cascading pod restarts during Couchbase blips or failovers.
-    *   Returns `200 OK` (`OK`) while the instance is running, or `503 Service Unavailable` when shutting down or the stream is permanently closed. Always registered when `api.disabled` is `false` (independent of `healthCheck.disabled`).
+    *   Returns `200 OK` (`OK`) while the instance is running, or `503 Service Unavailable` when shutting down, the stream is permanently closed, or `healthCheck.maxAckAge > 0` and the oldest unacked delivered event exceeds that threshold. Always registered when `api.disabled` is `false` (independent of `healthCheck.disabled`).
 
 2.  **`GET /readyz`** *(recommended for Kubernetes `readinessProbe`)*
     *   Requires the DCP stream to be open (returns `503` during initial startup, rebalance barrier waits, checkpoint loading, and full rebalance close/reopen), atomically verifies active DCP streams match assigned vBuckets in `infinite` mode (skipped in `finite` mode where streams complete naturally), and checks Couchbase KV (`MemdService`) connectivity via a `singleflight`-deduplicated, `2s`-TTL cached ping (`2s` timeout, or `healthCheck.timeout` if shorter).
@@ -63,7 +63,14 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
 8.  **`GET /states/followers`** *(registered only when `debug: true`)*
     *   Returns the list of discovered followers when leader-election service discovery (`kubernetesHa` / `leaderElection.enabled: true`) is active; otherwise returns `service discovery is not enabled`.
 
-9.  **`GET /debug/pprof/*`** *(registered only when `debug: true`)*
+9.  **`GET /states/lag`** *(registered only when `debug: true`)*
+    *   Returns a structured JSON `LagSnapshot` with `open`, `activeStreams`, `expectedStreams`, `totalLag`, `unackedEvents`, `oldestUnackedAgeSeconds`, and per-vBucket `vbID`, `vbUUID`, `seqNo`, `highSeqNo`, and `lag` (high seqNos fetched via `singleflight` with a `3s` timeout). Multi-instance requests run concurrently across matched instances.
+
+10. **`POST /checkpoints/reset`** *(registered only when `debug: true`)*
+    *   Accepts JSON `{"mode": "clear"|"earliest"|"latest"|"offsets", "vBuckets": [0, 1], "allVBuckets": false, "offsets": {"0": {"seqNo": 100, "vbUUID": 12345}}}`.
+    *   Atomically closes the stream without saving stale offsets, applies the reset (preserving untouched vBuckets on full-state `file` metadata), and reopens the stream if it was running. Rejects `metadata.readOnly: true` (`400 Bad Request`) and requires `?group=` or `?bucket=` when multiple debug instances share a port.
+
+11. **`GET /debug/pprof/*`** *(registered only when `debug: true`)*
     *   Standard Go `pprof` profiling endpoints exposed via Fiber's `pprof` middleware.
 
 ## Prometheus Metrics Highlights
@@ -73,7 +80,7 @@ The `metric/collector.go` collector exposes per-vBucket and instance-level metri
 *   **Event counters (per `vbId`):** `cbgo_mutation_total`, `cbgo_deletion_total`, `cbgo_expiration_total`
 *   **Sequence numbers & lag (per `vbId` + total):** `cbgo_seq_no_current`, `cbgo_start_seq_no_current`, `cbgo_end_seq_no_current`, `cbgo_persist_seq_no_current`, `cbgo_lag_current`, `cbgo_total_lag_current`
 *   **Agent queues & rollbacks:** `cbgo_agent_queue_current`, `cbgo_agent_queue_max` (`address`, `is_dcp`), `cbgo_stream_rollback_total`
-*   **Latency, throughput & stream state:** `cbgo_process_latency_ms_current`, `cbgo_dcp_latency_ms_current`, `cbgo_process_latency_seconds` (histogram), `cbgo_dcp_latency_seconds` (histogram), `cbgo_processed_bytes_total` (`type` label), `cbgo_rebalance_current`, `cbgo_rebalancing_current`, `cbgo_rebalance_duration_ms_current`, `cbgo_active_stream_current`, `cbgo_unacked_event_current`, `cbgo_stream_end_total` (`reason` label), `cbgo_oso_snapshot_total`, `cbgo_prefetch_queue_events_current`, `cbgo_prefetch_queue_bytes_current`, `cbgo_prefetch_queue_bytes_max`
+*   **Latency, throughput & stream state:** `cbgo_process_latency_ms_current`, `cbgo_dcp_latency_ms_current`, `cbgo_process_latency_seconds` (histogram), `cbgo_dcp_latency_seconds` (histogram), `cbgo_processed_bytes_total` (`type` label), `cbgo_rebalance_current`, `cbgo_rebalancing_current`, `cbgo_rebalance_duration_ms_current`, `cbgo_active_stream_current`, `cbgo_unacked_event_current`, `cbgo_oldest_unacked_age_seconds`, `cbgo_stream_end_total` (`reason` label), `cbgo_oso_snapshot_total`, `cbgo_prefetch_queue_events_current`, `cbgo_prefetch_queue_bytes_current`, `cbgo_prefetch_queue_bytes_max`
 *   **Membership & vBucket assignment:** `cbgo_total_members_current`, `cbgo_member_number_current`, `cbgo_membership_type_current` (`type` label, value `1`), `cbgo_vbucket_assignment_strategy_current` (`strategy` label, value `1`), `cbgo_vbucket_count_current`, `cbgo_assigned_vbucket_count_current`, `cbgo_vbucket_range_start_current`, `cbgo_vbucket_range_end_current`, `cbgo_membership_dead_pruned_total`, `cbgo_membership_self_reregister_total`, `cbgo_membership_error_total` (`op` label)
 *   **Checkpointing:** `cbgo_offset_write_current`, `cbgo_offset_write_latency_ms_current`, `cbgo_checkpoint_save_total` (`status` label), `cbgo_checkpoint_corrupted_reset_total`
 *   **Collections & scopes:** `cbgo_collection_event_total` (`type` label), `cbgo_collection_manifest_uid_current`, `cbgo_active_collection_count_current`
@@ -84,7 +91,7 @@ See the complete metric reference in the [README](../README.md#exposed-metrics),
 
 The API is built on [Fiber v2](https://gofiber.io/) with production defaults (`ReadTimeout: 10s`, `WriteTimeout: 10s`, `IdleTimeout: 30s`, `BodyLimit: 1MB`, `recover` panic-recovery middleware, and graceful shutdown with a 5s timeout).
 
-Multiple `go-dcp` instances running inside the same Go process on the same `api.port` automatically share a single reference-counted Fiber server and composite Prometheus gatherer (`api/shared_server.go`). Each instance keeps its own isolated `prometheus.Registry` wrapped with its distinguishing labels (`bucket`, `group`, custom `metric.labels`, and an automatic `dcp_instance` fallback if two instances still collide), while Go runtime, process, and HTTP server metrics are registered once on the shared base registry. When one instance shuts down, only its collectors and endpoints are detached; the shared HTTP server remains up until the last instance on that port shuts down. Multi-instance operational endpoints (`/livez`, `/readyz`, `/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/membership/info`) also accept optional `?group=` and `?bucket=` query parameters to target a specific instance. Multi-instance `/status` and `/readyz` checks execute concurrently across matched instances.
+Multiple `go-dcp` instances running inside the same Go process on the same `api.port` automatically share a single reference-counted Fiber server and composite Prometheus gatherer (`api/shared_server.go`). Each instance keeps its own isolated `prometheus.Registry` wrapped with its distinguishing labels (`bucket`, `group`, custom `metric.labels`, and an automatic `dcp_instance` fallback if two instances still collide), while Go runtime, process, and HTTP server metrics are registered once on the shared base registry. When one instance shuts down, only its collectors and endpoints are detached; the shared HTTP server remains up until the last instance on that port shuts down. Multi-instance operational endpoints (`/livez`, `/readyz`, `/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/states/lag`, `/checkpoints/reset`, `/membership/info`) also accept optional `?group=` and `?bucket=` query parameters to target a specific instance. Multi-instance `/status` and `/readyz` checks execute concurrently across matched instances.
 
 ```mermaid
 sequenceDiagram

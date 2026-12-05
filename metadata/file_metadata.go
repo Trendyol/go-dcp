@@ -129,6 +129,29 @@ func (s *fileMetadata) Load(
 	return state, exist, nil
 }
 
+// LoadAll returns a copy of all valid checkpoint entries currently persisted in
+// the metadata file without requiring callers to know the total vBucket count.
+func (s *fileMetadata) LoadAll() (map[uint16]*models.CheckpointDocument, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	file, err := os.ReadFile(s.fileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var raw map[uint16]*models.CheckpointDocument
+	if err := sonic.Unmarshal(file, &raw); err != nil {
+		return nil, true, fmt.Errorf("%w: %w", ErrCorruptedCheckpoint, err)
+	}
+	if raw == nil {
+		return nil, true, fmt.Errorf("%w: checkpoint file decoded to null", ErrCorruptedCheckpoint)
+	}
+	return raw, true, nil
+}
+
 func (s *fileMetadata) Clear(_ []uint16) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

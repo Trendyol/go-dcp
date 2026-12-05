@@ -87,6 +87,15 @@ type deletedTombstoneEntry struct {
 	id           uint32
 }
 
+type scopeFilterTarget struct {
+	name            string
+	collectionNames map[string]struct{}
+	scopeID         uint32
+	allCollections  bool
+	hasScopeID      bool
+	deleted         bool
+}
+
 // CollectionRegistry tracks live Couchbase scope & collection metadata across
 // DCP streams, deduplicates per-vBucket system events by ManifestUID, keeps a
 // tombstone name cache for recently dropped collections/scopes so in-flight
@@ -104,6 +113,7 @@ type CollectionRegistry struct {
 	deletedCollectionOrder  []deletedTombstoneEntry
 	activeCollectionIDs     map[uint32]struct{}
 	configuredNames         map[string]struct{}
+	scopeFilters            map[string]*scopeFilterTarget
 	seenEvents              map[systemEventKey]struct{}
 	defaultScopeName        string
 	targetScopeName         string
@@ -115,6 +125,7 @@ type CollectionRegistry struct {
 	mode                    StreamFilterMode
 	targetScopeID           uint32
 	targetScopeDeleted      bool
+	multiScope              bool
 	collectionsTracked      bool
 	mu                      sync.RWMutex
 }
@@ -132,35 +143,83 @@ func (r *CollectionRegistry) publishReadViewLocked() {
 	})
 }
 
+func initScopeFilterConfig(cfg *config.Dcp) (
+	defaultScope string,
+	targetScope string,
+	mode StreamFilterMode,
+	configuredNames map[string]struct{},
+	scopeFilters map[string]*scopeFilterTarget,
+	multiScope bool,
+) {
+	defaultScope = config.DefaultScopeName
+	targetScope = config.DefaultScopeName
+	mode = StreamFilterModeCollections
+	configuredNames = make(map[string]struct{})
+	if cfg == nil {
+		return defaultScope, targetScope, mode, configuredNames, nil, false
+	}
+	if len(cfg.Scopes) > 0 {
+		if cfg.IsAllScopes() {
+			return defaultScope, config.WildcardScopeName, StreamFilterModeBucket, configuredNames, nil, false
+		}
+		if len(cfg.Scopes) == 1 {
+			sf := cfg.Scopes[0]
+			if sf.Name != "" {
+				targetScope = sf.Name
+				defaultScope = sf.Name
+			}
+			if slices.Contains(sf.Collections, config.WildcardCollectionName) {
+				return defaultScope, targetScope, StreamFilterModeScope, configuredNames, nil, false
+			}
+			for _, name := range sf.Collections {
+				configuredNames[name] = struct{}{}
+			}
+			return defaultScope, targetScope, StreamFilterModeCollections, configuredNames, nil, false
+		}
+		scopeFilters = make(map[string]*scopeFilterTarget, len(cfg.Scopes))
+		for _, sf := range cfg.Scopes {
+			allCols := slices.Contains(sf.Collections, config.WildcardCollectionName)
+			cols := make(map[string]struct{}, len(sf.Collections))
+			if !allCols {
+				for _, name := range sf.Collections {
+					cols[name] = struct{}{}
+				}
+			}
+			scopeFilters[sf.Name] = &scopeFilterTarget{
+				name:            sf.Name,
+				collectionNames: cols,
+				allCollections:  allCols,
+			}
+		}
+		return defaultScope, "", StreamFilterModeCollections, configuredNames, scopeFilters, true
+	}
+
+	if cfg.ScopeName != "" {
+		targetScope = cfg.ScopeName
+		if !cfg.IsAllScopes() {
+			defaultScope = cfg.ScopeName
+		}
+	}
+	switch {
+	case cfg.IsAllScopes():
+		mode = StreamFilterModeBucket
+	case cfg.IsAllCollections():
+		mode = StreamFilterModeScope
+	default:
+		mode = StreamFilterModeCollections
+		for _, name := range cfg.CollectionNames {
+			configuredNames[name] = struct{}{}
+		}
+	}
+	return defaultScope, targetScope, mode, configuredNames, nil, false
+}
+
 func NewCollectionRegistry(
 	cfg *config.Dcp,
 	manifest *gocbcore.Manifest,
 	fallbackCollectionIDs map[uint32]string,
 ) (*CollectionRegistry, error) {
-	defaultScope := config.DefaultScopeName
-	targetScope := config.DefaultScopeName
-	mode := StreamFilterModeCollections
-	configuredNames := make(map[string]struct{})
-
-	if cfg != nil {
-		if cfg.ScopeName != "" {
-			targetScope = cfg.ScopeName
-			if !cfg.IsAllScopes() {
-				defaultScope = cfg.ScopeName
-			}
-		}
-		switch {
-		case cfg.IsAllScopes():
-			mode = StreamFilterModeBucket
-		case cfg.IsAllCollections():
-			mode = StreamFilterModeScope
-		default:
-			mode = StreamFilterModeCollections
-			for _, name := range cfg.CollectionNames {
-				configuredNames[name] = struct{}{}
-			}
-		}
-	}
+	defaultScope, targetScope, mode, configuredNames, scopeFilters, multiScope := initScopeFilterConfig(cfg)
 
 	r := &CollectionRegistry{
 		scopes:               make(map[uint32]string),
@@ -172,10 +231,12 @@ func NewCollectionRegistry(
 		deletedCollectionUID: make(map[uint32]uint64),
 		activeCollectionIDs:  make(map[uint32]struct{}),
 		configuredNames:      configuredNames,
+		scopeFilters:         scopeFilters,
 		seenEvents:           make(map[systemEventKey]struct{}),
 		defaultScopeName:     defaultScope,
 		targetScopeName:      targetScope,
 		mode:                 mode,
+		multiScope:           multiScope,
 	}
 
 	if manifest != nil {
@@ -320,13 +381,108 @@ func (r *CollectionRegistry) loadFromManifestLocked(manifest *gocbcore.Manifest,
 			return err
 		}
 	case StreamFilterModeCollections:
-		if err := r.applyCollectionsManifestLocked(matchedScope, manifest.UID, strict); err != nil {
+		if r.multiScope {
+			if err := r.applyMultiScopeManifestLocked(manifest, strict); err != nil {
+				return err
+			}
+		} else if err := r.applyCollectionsManifestLocked(matchedScope, manifest.UID, strict); err != nil {
 			return err
 		}
 	}
 
 	r.metric.ActiveCollections = len(r.activeCollectionIDs)
 	r.publishReadViewLocked()
+	return nil
+}
+
+func (r *CollectionRegistry) retainNewerForTargetLocked(target *scopeFilterTarget, manifestUID uint64, allInScope bool) {
+	for cid, meta := range r.collections {
+		if meta.ScopeID != target.scopeID {
+			continue
+		}
+		if !allInScope && (manifestUID == 0 || meta.createdAtUID <= manifestUID) {
+			continue
+		}
+		if !target.allCollections {
+			if _, watched := target.collectionNames[meta.Name]; !watched {
+				continue
+			}
+		}
+		r.activeCollectionIDs[cid] = struct{}{}
+	}
+}
+
+func (r *CollectionRegistry) applyMultiScopeTargetLocked(
+	target *scopeFilterTarget,
+	sc *gocbcore.ManifestScope,
+	manifestUID uint64,
+	strict bool,
+) error {
+	if sc == nil {
+		if strict {
+			return fmt.Errorf("scope %q not found in bucket manifest", target.name)
+		}
+		if manifestUID > 0 && target.hasScopeID &&
+			r.scopeCreatedUID[target.scopeID] > manifestUID &&
+			r.scopes[target.scopeID] == target.name {
+			r.retainNewerForTargetLocked(target, manifestUID, true)
+			return nil
+		}
+		target.deleted = true
+		return nil
+	}
+	target.scopeID = sc.UID
+	target.hasScopeID = true
+	target.deleted = false
+	if target.allCollections {
+		for _, col := range sc.Collections {
+			r.activeCollectionIDs[col.UID] = struct{}{}
+		}
+	} else {
+		byName := make(map[string]uint32, len(sc.Collections))
+		for _, col := range sc.Collections {
+			byName[col.Name] = col.UID
+		}
+		names := make([]string, 0, len(target.collectionNames))
+		for name := range target.collectionNames {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			cid, ok := byName[name]
+			if !ok {
+				if strict {
+					return fmt.Errorf("collection %q in scope %q not found in bucket manifest", name, target.name)
+				}
+				continue
+			}
+			r.activeCollectionIDs[cid] = struct{}{}
+		}
+	}
+	if !strict {
+		r.retainNewerForTargetLocked(target, manifestUID, false)
+	}
+	return nil
+}
+
+func (r *CollectionRegistry) applyMultiScopeManifestLocked(manifest *gocbcore.Manifest, strict bool) error {
+	byName := make(map[string]*gocbcore.ManifestScope, len(manifest.Scopes))
+	for i := range manifest.Scopes {
+		sc := &manifest.Scopes[i]
+		byName[sc.Name] = sc
+	}
+	scopeNames := make([]string, 0, len(r.scopeFilters))
+	for name := range r.scopeFilters {
+		scopeNames = append(scopeNames, name)
+	}
+	slices.Sort(scopeNames)
+
+	r.activeCollectionIDs = make(map[uint32]struct{})
+	for _, name := range scopeNames {
+		if err := r.applyMultiScopeTargetLocked(r.scopeFilters[name], byName[name], manifest.UID, strict); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -610,6 +766,15 @@ func (r *CollectionRegistry) ResolveScope(scopeID uint32) string {
 	return r.resolveScopeLocked(scopeID)
 }
 
+func (r *CollectionRegistry) matchMultiScopeNameLocked(scopeID uint32) string {
+	for _, target := range r.scopeFilters {
+		if target.hasScopeID && target.scopeID == scopeID {
+			return target.name
+		}
+	}
+	return ""
+}
+
 func (r *CollectionRegistry) resolveScopeLocked(scopeID uint32) string {
 	if name, ok := r.scopes[scopeID]; ok {
 		return name
@@ -619,6 +784,12 @@ func (r *CollectionRegistry) resolveScopeLocked(scopeID uint32) string {
 	}
 	if scopeID == 0 {
 		return config.DefaultScopeName
+	}
+	if r.multiScope {
+		if name := r.matchMultiScopeNameLocked(scopeID); name != "" {
+			return name
+		}
+		return r.defaultScopeName
 	}
 	if r.mode != StreamFilterModeBucket && scopeID == r.targetScopeID {
 		return r.targetScopeName
@@ -635,6 +806,9 @@ func (r *CollectionRegistry) knownScopeNameLocked(scopeID uint32) string {
 	}
 	if scopeID == 0 {
 		return config.DefaultScopeName
+	}
+	if r.multiScope {
+		return r.matchMultiScopeNameLocked(scopeID)
 	}
 	if r.mode != StreamFilterModeBucket && scopeID == r.targetScopeID {
 		return r.targetScopeName
@@ -869,6 +1043,19 @@ func (r *CollectionRegistry) activateCollectionLocked(scopeID, collectionID uint
 			r.activeCollectionIDs[collectionID] = struct{}{}
 		}
 	case StreamFilterModeCollections:
+		if r.multiScope {
+			for _, target := range r.scopeFilters {
+				if target.hasScopeID && !target.deleted && target.scopeID == scopeID {
+					if target.allCollections {
+						r.activeCollectionIDs[collectionID] = struct{}{}
+					} else if _, watched := target.collectionNames[colName]; watched {
+						r.activeCollectionIDs[collectionID] = struct{}{}
+					}
+					return
+				}
+			}
+			return
+		}
 		if scopeID == r.targetScopeID && !r.targetScopeDeleted {
 			if _, watched := r.configuredNames[colName]; watched {
 				r.activeCollectionIDs[collectionID] = struct{}{}
@@ -1070,6 +1257,19 @@ func (r *CollectionRegistry) ApplyCollectionModified(ev models.DcpCollectionModi
 }
 
 func (r *CollectionRegistry) updateTargetScopeCreatedLocked(scopeID uint32, scopeName string, allowEqual bool) bool {
+	if r.multiScope {
+		target, ok := r.scopeFilters[scopeName]
+		if !ok {
+			return false
+		}
+		if !target.hasScopeID || target.deleted || scopeID > target.scopeID || (allowEqual && scopeID == target.scopeID) {
+			target.scopeID = scopeID
+			target.hasScopeID = true
+			target.deleted = false
+			return true
+		}
+		return false
+	}
 	if (r.mode != StreamFilterModeScope && r.mode != StreamFilterModeCollections) || scopeName != r.targetScopeName {
 		return false
 	}
@@ -1163,7 +1363,14 @@ func (r *CollectionRegistry) ApplyScopeDeleted(ev models.DcpScopeDeletion) (mode
 		changed = true
 	}
 
-	if (r.mode == StreamFilterModeScope || r.mode == StreamFilterModeCollections) &&
+	if r.multiScope {
+		for _, target := range r.scopeFilters {
+			if target.hasScopeID && target.scopeID == ev.ScopeID && !target.deleted {
+				target.deleted = true
+				changed = true
+			}
+		}
+	} else if (r.mode == StreamFilterModeScope || r.mode == StreamFilterModeCollections) &&
 		ev.ScopeID == r.targetScopeID && !r.targetScopeDeleted {
 		r.targetScopeDeleted = true
 		changed = true

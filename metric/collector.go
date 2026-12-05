@@ -46,6 +46,7 @@ type metricCollector struct {
 	rebalancing           *prometheus.Desc
 	rebalanceDuration     *prometheus.Desc
 	unackedEvent          *prometheus.Desc
+	oldestUnackedAge      *prometheus.Desc
 	streamEnd             *prometheus.Desc
 	osoSnapshot           *prometheus.Desc
 	prefetchQueueEvents   *prometheus.Desc
@@ -108,6 +109,7 @@ func (s *metricCollector) Describe(ch chan<- *prometheus.Desc) {
 		s.rebalancing,
 		s.rebalanceDuration,
 		s.unackedEvent,
+		s.oldestUnackedAge,
 		s.streamEnd,
 		s.osoSnapshot,
 		s.prefetchQueueEvents,
@@ -321,6 +323,7 @@ func (s *metricCollector) collectStream(ch chan<- prometheus.Metric) {
 	emitConstMetric(ch, s.rebalancing, prometheus.GaugeValue, rebalancing)
 	emitConstMetric(ch, s.rebalanceDuration, prometheus.GaugeValue, float64(streamMetric.RebalanceDurationMs))
 	emitConstMetric(ch, s.unackedEvent, prometheus.GaugeValue, float64(streamMetric.UnackedEvents))
+	emitConstMetric(ch, s.oldestUnackedAge, prometheus.GaugeValue, streamMetric.OldestUnackedAgeSeconds)
 	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndOk), "ok")
 	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndClosed), "closed")
 	emitConstMetric(ch, s.streamEnd, prometheus.CounterValue, float64(streamMetric.StreamEndFilterEmpty), "filter_empty")
@@ -439,6 +442,7 @@ func NewMetricCollectorWithLabels(
 		rebalancing:           desc("rebalancing", "current", "Whether a rebalance is currently in progress (1=yes, 0=no)"),
 		rebalanceDuration:     desc("rebalance_duration_ms", "current", "Duration of the last completed rebalance in ms"),
 		unackedEvent:          desc("unacked_event", "current", "Current number of delivered events awaiting consumer Ack"),
+		oldestUnackedAge:      desc("oldest_unacked_age", "seconds", "Age in seconds of the oldest delivered event awaiting consumer Ack"),
 		streamEnd:             desc("stream_end", "total", "Total organic DCP stream end events by reason", "reason"),
 		osoSnapshot:           desc("oso_snapshot", "total", "Total completed OSO backfill snapshots"),
 		prefetchQueueEvents:   desc("prefetch_queue_events", "current", "Current number of events queued in the prefetch buffer"),

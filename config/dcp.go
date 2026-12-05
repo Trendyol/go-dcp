@@ -163,9 +163,18 @@ type Checkpoint struct {
 }
 
 type HealthCheck struct {
-	Disabled bool          `yaml:"disabled"`
-	Interval time.Duration `yaml:"interval"`
-	Timeout  time.Duration `yaml:"timeout"`
+	Disabled  bool          `yaml:"disabled"`
+	Interval  time.Duration `yaml:"interval"`
+	Timeout   time.Duration `yaml:"timeout"`
+	MaxAckAge time.Duration `yaml:"maxAckAge"`
+}
+
+// ScopeFilter describes a scope and its subscribed collections for multi-scope
+// DCP subscriptions (config.Dcp.Scopes). Collections may be explicit collection
+// names or ["*"] to subscribe to all collections in the scope.
+type ScopeFilter struct {
+	Name        string   `yaml:"name"`
+	Collections []string `yaml:"collections"`
 }
 
 type RollbackMitigation struct {
@@ -196,6 +205,7 @@ type Dcp struct {
 	Metadata                  Metadata           `yaml:"metadata"`
 	Hosts                     []string           `yaml:"hosts"`
 	CollectionNames           []string           `yaml:"collectionNames"`
+	Scopes                    []ScopeFilter      `yaml:"scopes"`
 	Checkpoint                Checkpoint         `yaml:"checkpoint"`
 	LeaderElection            LeaderElection     `yaml:"leaderElection"`
 	Dcp                       ExternalDcp        `yaml:"dcp"`
@@ -229,7 +239,20 @@ func (c *Dcp) IsCouchbaseMembership() bool {
 	return strings.TrimSpace(c.Dcp.Group.Membership.Type) == MembershipTypeCouchbase
 }
 
+// HasMultiScopes reports whether explicit multi-scope filters are configured via Scopes.
+func (c *Dcp) HasMultiScopes() bool {
+	return len(c.Scopes) > 0
+}
+
 func (c *Dcp) IsAllScopes() bool {
+	if len(c.Scopes) > 0 {
+		for _, sf := range c.Scopes {
+			if sf.Name == WildcardScopeName {
+				return true
+			}
+		}
+		return false
+	}
 	return c.ScopeName == WildcardScopeName
 }
 
@@ -237,7 +260,14 @@ func (c *Dcp) IsAllCollections() bool {
 	if c.IsAllScopes() {
 		return true
 	}
-	for _, name := range c.CollectionNames {
+	if len(c.Scopes) > 0 {
+		return len(c.Scopes) == 1 && slicesContainsWildcard(c.Scopes[0].Collections)
+	}
+	return slicesContainsWildcard(c.CollectionNames)
+}
+
+func slicesContainsWildcard(names []string) bool {
+	for _, name := range names {
 		if name == WildcardCollectionName {
 			return true
 		}
@@ -322,7 +352,9 @@ func hasInvalidMetricPathChars(path string) bool {
 
 func isReservedAPIPath(path string) bool {
 	switch path {
-	case "/status", "/livez", "/readyz", "/rebalance", "/states/offset", "/states/followers", "/membership/info", "/debug/pprof":
+	case "/status", "/livez", "/readyz", "/rebalance",
+		"/states/offset", "/states/followers", "/states/lag",
+		"/checkpoints/reset", "/membership/info", "/debug/pprof":
 		return true
 	default:
 		return strings.HasPrefix(path, "/debug/pprof/")
@@ -389,12 +421,11 @@ func (c *Dcp) validateLoggingScopesAndLabels() error {
 	if !utf8.ValidString(c.Dcp.Group.Name) {
 		return errors.New("dcp.group.name must be valid UTF-8")
 	}
-	if c.IsAllScopes() && len(c.CollectionNames) > 0 {
-		for _, name := range c.CollectionNames {
-			if name != WildcardCollectionName {
-				return fmt.Errorf("collectionNames cannot specify explicit collection %q when scopeName is %q", name, WildcardScopeName)
-			}
-		}
+	if c.HealthCheck.MaxAckAge < 0 {
+		return fmt.Errorf("healthCheck.maxAckAge must be non-negative, got %s", c.HealthCheck.MaxAckAge)
+	}
+	if err := c.validateScopes(); err != nil {
+		return err
 	}
 	for name, val := range c.Metric.Labels {
 		if !isValidMetricLabelName(name) {
@@ -1033,7 +1064,73 @@ func (c *Dcp) applyDefaultConnectionTimeout() {
 	}
 }
 
+func (c *Dcp) validateScopes() error {
+	if len(c.Scopes) == 0 {
+		if c.IsAllScopes() && len(c.CollectionNames) > 0 {
+			for _, name := range c.CollectionNames {
+				if name != WildcardCollectionName {
+					return fmt.Errorf("collectionNames cannot specify explicit collection %q when scopeName is %q", name, WildcardScopeName)
+				}
+			}
+		}
+		return nil
+	}
+	if strings.TrimSpace(c.ScopeName) != "" || len(c.CollectionNames) > 0 {
+		return errors.New("scopes cannot be combined with scopeName or collectionNames")
+	}
+	seenScopes := make(map[string]struct{}, len(c.Scopes))
+	hasWildcardScope := false
+	for i, sf := range c.Scopes {
+		name := strings.TrimSpace(sf.Name)
+		if name == "" || !utf8.ValidString(name) {
+			return fmt.Errorf("scopes[%d].name must be a non-empty valid UTF-8 string", i)
+		}
+		if _, dup := seenScopes[name]; dup {
+			return fmt.Errorf("duplicate scope %q in scopes", name)
+		}
+		seenScopes[name] = struct{}{}
+		if name == WildcardScopeName {
+			hasWildcardScope = true
+		}
+		if err := validateScopeCollections(i, name, sf.Collections); err != nil {
+			return err
+		}
+	}
+	if hasWildcardScope && len(c.Scopes) > 1 {
+		return fmt.Errorf("scopes cannot combine wildcard scope %q with explicit scopes", WildcardScopeName)
+	}
+	return nil
+}
+
+func validateScopeCollections(idx int, scopeName string, collections []string) error {
+	if len(collections) == 0 {
+		return fmt.Errorf("scopes[%d].collections must not be empty for scope %q", idx, scopeName)
+	}
+	for _, col := range collections {
+		trimmed := strings.TrimSpace(col)
+		if trimmed == "" || !utf8.ValidString(trimmed) {
+			return fmt.Errorf("scopes[%d].collections contains an empty or invalid UTF-8 collection name", idx)
+		}
+		if scopeName == WildcardScopeName && trimmed != WildcardCollectionName {
+			return fmt.Errorf(
+				"scopes[%d].collections cannot specify explicit collection %q when scope is %q",
+				idx, trimmed, WildcardScopeName,
+			)
+		}
+	}
+	return nil
+}
+
 func (c *Dcp) applyDefaultCollections() {
+	if len(c.Scopes) > 0 {
+		for i := range c.Scopes {
+			c.Scopes[i].Name = strings.TrimSpace(c.Scopes[i].Name)
+			for j := range c.Scopes[i].Collections {
+				c.Scopes[i].Collections[j] = strings.TrimSpace(c.Scopes[i].Collections[j])
+			}
+		}
+		return
+	}
 	if len(c.CollectionNames) == 0 {
 		if c.IsAllScopes() {
 			c.CollectionNames = []string{WildcardCollectionName}
@@ -1044,6 +1141,9 @@ func (c *Dcp) applyDefaultCollections() {
 }
 
 func (c *Dcp) applyDefaultScopeName() {
+	if len(c.Scopes) > 0 {
+		return
+	}
 	if c.ScopeName == "" {
 		c.ScopeName = DefaultScopeName
 	}

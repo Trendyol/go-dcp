@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/servicediscovery"
 	"github.com/Trendyol/go-dcp/stream"
+	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 	"github.com/gofiber/fiber/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,6 +31,7 @@ const (
 	defaultAPIShutdownTimeout = 5 * time.Second
 	defaultStatusPingTimeout  = 2 * time.Second
 	defaultStatusPingCacheTTL = 2 * time.Second
+	defaultLagSeqNoTimeout    = 3 * time.Second
 	defaultAPIBodyLimit       = 1024 * 1024
 )
 
@@ -56,6 +59,7 @@ type api struct {
 	instanceID       string
 	metricPath       string
 	pingGroup        singleflight.Group
+	seqNoGroup       singleflight.Group
 	pingCacheMu      sync.Mutex
 	pingCacheErr     error
 	pingCacheUntil   time.Time
@@ -144,6 +148,14 @@ type streamStatusProvider interface {
 
 type streamClosedProvider interface {
 	IsClosed() bool
+}
+
+type streamStallProvider interface {
+	OldestUnackedAge() time.Duration
+}
+
+type streamCheckpointResetter interface {
+	ResetCheckpoints(ctx context.Context, req models.CheckpointResetRequest) (*models.CheckpointResetResult, error)
 }
 
 func (s *api) activeStreamStatus() (bool, int32, int32) {
@@ -263,6 +275,25 @@ func (s *api) checkLiveness() error {
 	if cp, ok := s.stream.(streamClosedProvider); ok && cp.IsClosed() {
 		return fiber.NewError(fiber.StatusServiceUnavailable, "stream is closed")
 	}
+	if s.config != nil && s.config.HealthCheck.MaxAckAge > 0 {
+		if sp, ok := s.stream.(streamStallProvider); ok {
+			if age := sp.OldestUnackedAge(); age > s.config.HealthCheck.MaxAckAge {
+				logger.Log.Warn(
+					"consumer stall detected",
+					"instance", s.instanceID,
+					"oldestUnackedAge", age.Round(time.Millisecond),
+					"maxAckAge", s.config.HealthCheck.MaxAckAge,
+				)
+				return fiber.NewError(
+					fiber.StatusServiceUnavailable,
+					fmt.Sprintf(
+						"consumer stalled: oldest unacked event age %s exceeds %s",
+						age.Round(time.Millisecond), s.config.HealthCheck.MaxAckAge,
+					),
+				)
+			}
+		}
+	}
 	return nil
 }
 
@@ -349,6 +380,123 @@ func (s *api) offset(c *fiber.Ctx) error {
 	}
 	offsets, _, _ := s.stream.GetOffsets()
 	return c.JSON(offsets)
+}
+
+func (s *api) fetchHighSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	if s.client == nil {
+		return nil, nil
+	}
+	v, err, _ := s.seqNoGroup.Do("seqnos", func() (any, error) {
+		if s.isShuttingDown() {
+			return nil, context.Canceled
+		}
+		if ctxClient, ok := s.client.(couchbase.VBucketSeqNosContextClient); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultLagSeqNoTimeout)
+			defer cancel()
+			return ctxClient.GetVBucketSeqNosWithContext(ctx, true)
+		}
+		return s.client.GetVBucketSeqNos(true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := v.(*wrapper.ConcurrentSwissMap[uint16, uint64]); ok {
+		return m, nil
+	}
+	return nil, nil
+}
+
+func (s *api) buildLagSnapshot() (*models.LagSnapshot, error) {
+	open, active, expected := s.activeStreamStatus()
+	snap := &models.LagSnapshot{
+		Open:            open,
+		ActiveStreams:   active,
+		ExpectedStreams: expected,
+		VBuckets:        []models.VBucketLagInfo{},
+	}
+	if s.stream != nil {
+		if sm, _ := s.stream.GetMetric(); sm != nil {
+			snap.UnackedEvents = sm.UnackedEvents
+			snap.OldestUnackedAgeSeconds = sm.OldestUnackedAgeSeconds
+		}
+	}
+	if !open || s.stream == nil {
+		return snap, nil
+	}
+	offsets, _, _ := s.stream.GetOffsets()
+	if offsets == nil || offsets.Count() == 0 {
+		return snap, nil
+	}
+	highSeqNos, err := s.fetchHighSeqNos()
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]models.VBucketLagInfo, 0, offsets.Count())
+	var totalLag uint64
+	offsets.Range(func(vbID uint16, off *models.Offset) bool {
+		if off == nil {
+			return true
+		}
+		var high uint64
+		if highSeqNos != nil {
+			high, _ = highSeqNos.Load(vbID)
+		}
+		var lag uint64
+		if high > off.SeqNo {
+			lag = high - off.SeqNo
+		}
+		totalLag += lag
+		items = append(items, models.VBucketLagInfo{
+			VbID:      vbID,
+			VbUUID:    uint64(off.VbUUID),
+			SeqNo:     off.SeqNo,
+			HighSeqNo: high,
+			Lag:       lag,
+		})
+		return true
+	})
+	slices.SortFunc(items, func(a, b models.VBucketLagInfo) int {
+		if a.VbID < b.VbID {
+			return -1
+		}
+		if a.VbID > b.VbID {
+			return 1
+		}
+		return 0
+	})
+	snap.VBuckets = items
+	snap.TotalLag = totalLag
+	return snap, nil
+}
+
+func (s *api) lag(c *fiber.Ctx) error {
+	snap, err := s.buildLagSnapshot()
+	if err != nil {
+		logger.Log.Warn("failed to build lag snapshot", "instance", s.instanceID, "error", err)
+		return c.Status(fiber.StatusServiceUnavailable).SendString("failed to fetch vbucket lag")
+	}
+	return c.JSON(snap)
+}
+
+func (s *api) resetCheckpoints(c *fiber.Ctx) error {
+	var req models.CheckpointResetRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
+	}
+	resetter, ok := s.stream.(streamCheckpointResetter)
+	if !ok || resetter == nil {
+		return c.Status(fiber.StatusNotImplemented).SendString("checkpoint reset not supported")
+	}
+	res, err := resetter.ResetCheckpoints(c.UserContext(), req)
+	if err != nil {
+		if errors.Is(err, stream.ErrInvalidCheckpointReset) || errors.Is(err, stream.ErrReadOnlyMetadata) {
+			return c.Status(fiber.StatusBadRequest).SendString(err.Error())
+		}
+		logger.Log.Warn("checkpoint reset failed", "instance", s.instanceID, "error", err)
+		return c.Status(fiber.StatusServiceUnavailable).SendString("checkpoint reset failed")
+	}
+	return c.JSON(res)
 }
 
 func (s *api) rebalance(c *fiber.Ctx) error {

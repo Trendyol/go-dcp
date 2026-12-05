@@ -2,6 +2,7 @@ package dcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/signal"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +92,7 @@ type dcp struct {
 	bucketInfo         *couchbase.BucketInfo
 	healthCheck        couchbase.HealthCheck
 	consumer           models.Consumer
+	batchConsumer      *models.BatchConsumer
 	readyCh            chan struct{}
 	cancelCh           chan os.Signal
 	stopCh             chan struct{}
@@ -118,6 +121,9 @@ func (s *dcp) SetMetricCollectors(metricCollectors ...prometheus.Collector) {
 func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
 	if eventHandler == nil {
 		eventHandler = models.DefaultEventHandler
+	}
+	if s.batchConsumer != nil {
+		eventHandler = s.batchConsumer.WrapEventHandler(eventHandler)
 	}
 	s.eventHandler = eventHandler
 }
@@ -188,7 +194,22 @@ func (s *dcp) initCollectionRegistry() (*couchbase.CollectionRegistry, map[uint3
 	}
 
 	var collectionIDs map[uint32]string
-	if !s.config.IsAllScopes() && !s.config.IsAllCollections() {
+	if s.config.HasMultiScopes() && !s.config.IsAllScopes() {
+		collectionIDs = make(map[uint32]string)
+		for _, sf := range s.config.Scopes {
+			if slices.Contains(sf.Collections, config.WildcardCollectionName) {
+				continue
+			}
+			ids, err := s.client.GetCollectionIDs(sf.Name, sf.Collections)
+			if err != nil {
+				logger.Log.Error("error while getting collection ids", "scope", sf.Name, "error", err)
+				panic(err)
+			}
+			for id, name := range ids {
+				collectionIDs[id] = name
+			}
+		}
+	} else if !s.config.IsAllScopes() && !s.config.IsAllCollections() {
 		var err error
 		collectionIDs, err = s.client.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
 		if err != nil {
@@ -881,6 +902,158 @@ func NewDcpWithLogger(cfg any, listener models.Listener, log *slog.Logger) (Dcp,
 func NewTypedDcpWithLogger(cfg any, consumer models.TypedConsumer, log *slog.Logger) (Dcp, error) {
 	logger.Set(log)
 	return NewTypedDcp(cfg, consumer)
+}
+
+// NewBatchDcp creates a Dcp client wrapped with a micro-batch models.BatchConsumer
+// that automatically flushes buffered events before rebalances and stream stops
+// (including when a custom EventHandler is subsequently registered via SetEventHandler).
+func NewBatchDcp(cfg any, batchCfg models.BatchConfig, handler models.BatchHandler) (Dcp, error) {
+	if handler == nil {
+		return nil, models.ErrNilBatchHandler
+	}
+	bc := models.NewBatchConsumer(batchCfg, handler)
+	client, err := NewTypedDcp(cfg, bc)
+	if err != nil {
+		return nil, err
+	}
+	if inst, ok := client.(*dcp); ok {
+		inst.batchConsumer = bc
+		inst.eventHandler = bc.WrapEventHandler(inst.eventHandler)
+	}
+	return client, nil
+}
+
+// NewBatchDcpWithLogger creates a micro-batch Dcp client configured to log through
+// the standard library *slog.Logger.
+func NewBatchDcpWithLogger(
+	cfg any,
+	batchCfg models.BatchConfig,
+	handler models.BatchHandler,
+	log *slog.Logger,
+) (Dcp, error) {
+	logger.Set(log)
+	return NewBatchDcp(cfg, batchCfg, handler)
+}
+
+func resolveDcpConfigInput(cfg any) (*config.Dcp, error) {
+	switch v := cfg.(type) {
+	case *config.Dcp:
+		if v == nil {
+			return nil, errors.New("invalid config")
+		}
+		cp := *v
+		return &cp, nil
+	case config.Dcp:
+		return &v, nil
+	case string:
+		parsed, err := newDcpConfig(v)
+		if err != nil {
+			return nil, err
+		}
+		return &parsed, nil
+	default:
+		return nil, errors.New("invalid config")
+	}
+}
+
+func resetNeedsCouchbaseClient(cfg *config.Dcp, req models.CheckpointResetRequest) (needKV, needDCP bool) {
+	if cfg.IsCouchbaseMetadata() {
+		needKV = true
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	switch mode {
+	case models.CheckpointResetModeLatest:
+		return true, true
+	case models.CheckpointResetModeEarliest:
+		if cfg.Checkpoint.AutoReset == config.CheckpointAutoResetLatest ||
+			cfg.Checkpoint.AutoReset == config.CheckpointAutoResetOffsets {
+			return true, true
+		}
+		if len(req.VBuckets) == 0 {
+			return true, false
+		}
+	case models.CheckpointResetModeClear:
+		if len(req.VBuckets) == 0 {
+			return true, false
+		}
+	case models.CheckpointResetModeOffsets:
+		if req.AllVBuckets {
+			needKV = true
+		}
+		needsEmptyUUID := cfg.Checkpoint.AutoReset == config.CheckpointAutoResetLatest ||
+			cfg.Checkpoint.AutoReset == config.CheckpointAutoResetOffsets
+		for _, off := range req.Offsets {
+			if off.VbUUID == 0 && (off.SeqNo > 0 || needsEmptyUUID) {
+				return true, true
+			}
+		}
+	}
+	return needKV, needDCP
+}
+
+// ResetCheckpoints clears or resets persisted checkpoints offline using the
+// provided configuration (YAML path, config.Dcp, or *config.Dcp). For file/noop
+// metadata with explicit vBuckets (or explicit vbUUIDs), no Couchbase connection
+// is opened.
+func ResetCheckpoints(
+	ctx context.Context,
+	cfg any,
+	req models.CheckpointResetRequest,
+) (*models.CheckpointResetResult, error) {
+	dcpCfg, err := resolveDcpConfigInput(cfg)
+	if err != nil {
+		return nil, err
+	}
+	dcpCfg.ApplyDefaultsWithoutLogging()
+	if err := dcpCfg.Validate(); err != nil {
+		return nil, err
+	}
+	if dcpCfg.Metadata.ReadOnly {
+		return nil, stream.ErrReadOnlyMetadata
+	}
+	if err := stream.ValidateCheckpointResetRequest(req, 0); err != nil {
+		return nil, err
+	}
+
+	needKV, needDCP := resetNeedsCouchbaseClient(dcpCfg, req)
+	var client couchbase.Client
+	vBuckets := 0
+	if needKV || needDCP {
+		client = newCouchbaseClient(dcpCfg)
+		if err := client.Connect(); err != nil {
+			return nil, err
+		}
+		defer client.Close()
+		vBuckets = client.GetNumVBuckets()
+		if needDCP {
+			if err := client.DcpConnect(false, false); err != nil {
+				return nil, err
+			}
+			if mc, ok := client.(couchbase.ManifestClient); ok {
+				if manifest, mErr := mc.GetCollectionManifest(); mErr == nil && manifest != nil {
+					if reg, rErr := couchbase.NewCollectionRegistry(dcpCfg, manifest, nil); rErr == nil {
+						if regAware, ok := client.(couchbase.CollectionRegistryAware); ok {
+							regAware.SetCollectionRegistry(reg)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var meta metadata.Metadata
+	switch {
+	case dcpCfg.IsCouchbaseMetadata():
+		meta = couchbase.NewCBMetadata(client, dcpCfg)
+	case dcpCfg.IsFileMetadata():
+		meta = metadata.NewFSMetadata(dcpCfg, vBuckets)
+	case dcpCfg.IsNoopMetadata():
+		meta = metadata.NewNoopMetadata(dcpCfg, vBuckets)
+	default:
+		return nil, errors.New("invalid metadata type")
+	}
+
+	return stream.ResetCheckpoints(ctx, client, meta, dcpCfg, req)
 }
 
 func sanitizeHostURL(host string) string {

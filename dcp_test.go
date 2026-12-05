@@ -1266,3 +1266,67 @@ func TestDcp_ForceFullRebalanceSyncOrderingAndInvalidConfigPreservesLogger(t *te
 		t.Fatalf("unexpected Logging.Level mutation: %q", badCfg.Logging.Level)
 	}
 }
+
+func TestNewBatchDcpAndOfflineResetCheckpoints(t *testing.T) {
+	// 1. NewBatchDcp rejects nil handler without connecting.
+	if _, err := NewBatchDcp(&config.Dcp{}, models.BatchConfig{}, nil); !errors.Is(err, models.ErrNilBatchHandler) {
+		t.Fatalf("expected ErrNilBatchHandler, got %v", err)
+	}
+
+	// 2. SetEventHandler preserves BatchConsumer flush hooks ahead of custom handler.
+	var order []string
+	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 10}, func(_ *models.Batch) error {
+		order = append(order, "flush")
+		return nil
+	})
+	inst := &dcp{batchConsumer: bc, eventHandler: bc.WrapEventHandler(models.DefaultEventHandler)}
+	inst.SetEventHandler(&hookOrderEventHandler{onRebal: func() { order = append(order, "custom") }})
+	bc.OnMutation(&models.MutationEvent{Offset: models.EventOffset{SeqNo: 1}})
+	inst.eventHandler.BeforeRebalanceStart()
+	if len(order) != 2 || order[0] != "flush" || order[1] != "custom" {
+		t.Fatalf("expected [flush custom] order on BeforeRebalanceStart, got %v", order)
+	}
+
+	// 3. Offline dcp.ResetCheckpoints updates file metadata without opening a Couchbase connection
+	//    and preserves untouched vBuckets.
+	cpFile := filepath.Join(t.TempDir(), "offline-cp.json")
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: cpFile},
+		},
+		Checkpoint: config.Checkpoint{AutoReset: config.CheckpointAutoResetEarliest},
+	}
+	res, err := ResetCheckpoints(context.Background(), cfg, models.CheckpointResetRequest{
+		Mode: models.CheckpointResetModeOffsets,
+		Offsets: map[uint16]models.CheckpointResetOffset{
+			0: {SeqNo: 100, VbUUID: 555},
+			1: {SeqNo: 200, VbUUID: 666},
+		},
+	})
+	if err != nil || res.ResetCount != 2 {
+		t.Fatalf("seed offline ResetCheckpoints failed: res=%+v err=%v", res, err)
+	}
+	res, err = ResetCheckpoints(context.Background(), cfg, models.CheckpointResetRequest{
+		Mode:     models.CheckpointResetModeEarliest,
+		VBuckets: []uint16{0},
+	})
+	if err != nil || res.ResetCount != 1 {
+		t.Fatalf("partial offline ResetCheckpoints failed: res=%+v err=%v", res, err)
+	}
+	raw, err := os.ReadFile(cpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, `"seqno": 200`) || !strings.Contains(text, `"seqno": 0`) {
+		t.Fatalf("expected vb 0 reset to 0 and vb 1 preserved at 200, got %s", text)
+	}
+}
+
+type hookOrderEventHandler struct {
+	models.EmptyEventHandler
+	onRebal func()
+}
+
+func (h *hookOrderEventHandler) BeforeRebalanceStart() { h.onRebal() }

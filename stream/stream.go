@@ -108,6 +108,7 @@ type Metric struct {
 	Rebalancing              bool
 	RebalanceDurationMs      int64
 	UnackedEvents            int64
+	OldestUnackedAgeSeconds  float64
 	StreamEndOk              int64
 	StreamEndClosed          int64
 	StreamEndFilterEmpty     int64
@@ -129,6 +130,7 @@ const defaultPendingAckSlots = 1024
 type pendingEventEntry struct {
 	offPtr        *models.Offset
 	offVal        models.EventOffset
+	addedAtNano   int64
 	isVal         bool
 	inOSOSnapshot bool
 	acked         bool
@@ -222,6 +224,9 @@ func (p *pendingAckState) addUnackedValue(vbID uint16, off models.EventOffset, i
 }
 
 func (p *pendingAckState) addUnackedEntry(vbID uint16, entry pendingEventEntry) {
+	if entry.addedAtNano == 0 {
+		entry.addedAtNano = time.Now().UnixNano()
+	}
 	slot := p.slotFor(vbID)
 	slot.mu.Lock()
 	slot.unacked++
@@ -447,6 +452,48 @@ func (p *pendingAckState) resetVB(vbID uint16) {
 
 func (p *pendingAckState) count() int64 {
 	return p.totalUnacked.Load()
+}
+
+func oldestUnackedNanoInSlot(s *vbPendingSlot) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unacked == 0 {
+		return 0
+	}
+	for i := s.head; i < len(s.inflight); i++ {
+		if !s.inflight[i].acked && s.inflight[i].addedAtNano > 0 {
+			return s.inflight[i].addedAtNano
+		}
+	}
+	return 0
+}
+
+func (p *pendingAckState) oldestUnackedAge(now time.Time) time.Duration {
+	if p == nil || p.totalUnacked.Load() == 0 {
+		return 0
+	}
+	var oldest int64
+	update := func(ts int64) {
+		if ts > 0 && (oldest == 0 || ts < oldest) {
+			oldest = ts
+		}
+	}
+	for i := range p.slots {
+		update(oldestUnackedNanoInSlot(&p.slots[i]))
+	}
+	p.overflowMu.Lock()
+	for _, s := range p.overflow {
+		update(oldestUnackedNanoInSlot(s))
+	}
+	p.overflowMu.Unlock()
+	if oldest == 0 {
+		return 0
+	}
+	diff := now.UnixNano() - oldest
+	if diff <= 0 {
+		return 0
+	}
+	return time.Duration(diff)
 }
 
 type stream struct {
@@ -3162,6 +3209,13 @@ func (s *stream) IsClosed() bool {
 	return s.closed.Load()
 }
 
+func (s *stream) OldestUnackedAge() time.Duration {
+	if s.pendingAcks == nil {
+		return 0
+	}
+	return s.pendingAcks.oldestUnackedAge(time.Now())
+}
+
 func (s *stream) rebalanceDelay() time.Duration {
 	if s.config.Dcp.Group.Membership.Type == membership.DynamicMembershipType {
 		return 0
@@ -4643,8 +4697,10 @@ func (s *stream) snapshotCheckpointLocked(cp Checkpoint) {
 
 func (s *stream) GetMetric() (*Metric, int32) {
 	var unacked int64
+	var oldestUnackedSec float64
 	if s.pendingAcks != nil {
 		unacked = s.pendingAcks.count()
+		oldestUnackedSec = s.pendingAcks.oldestUnackedAge(time.Now()).Seconds()
 	}
 
 	s.stateMu.RLock()
@@ -4668,6 +4724,7 @@ func (s *stream) GetMetric() (*Metric, int32) {
 		Rebalancing:              s.rebalancing.Load(),
 		RebalanceDurationMs:      s.rebalanceDurationMs.Load(),
 		UnackedEvents:            unacked,
+		OldestUnackedAgeSeconds:  oldestUnackedSec,
 		StreamEndOk:              s.streamEndOk.Load(),
 		StreamEndClosed:          s.streamEndClosed.Load(),
 		StreamEndFilterEmpty:     s.streamEndFilterEmpty.Load(),

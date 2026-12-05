@@ -707,3 +707,109 @@ func TestCollectionRegistry_SyncManifestRaceScopeHealingMinTombstoneAndScopeDele
 		t.Fatalf("expected ErrDCPStreamFilterEmpty for deleted scope filter, got %v", err)
 	}
 }
+
+func TestCollectionRegistry_MultiScopeSubscriptionsAndDynamicEvents(t *testing.T) {
+	manifest := &gocbcore.Manifest{
+		UID: 10,
+		Scopes: []gocbcore.ManifestScope{
+			{UID: 0, Name: "_default", Collections: []gocbcore.ManifestCollection{{UID: 0, Name: "_default"}}},
+			{UID: 1, Name: "shop", Collections: []gocbcore.ManifestCollection{{UID: 11, Name: "orders"}, {UID: 12, Name: "carts"}, {UID: 13, Name: "ignored"}}},
+			{UID: 2, Name: "users", Collections: []gocbcore.ManifestCollection{{UID: 21, Name: "profiles"}, {UID: 22, Name: "sessions"}}},
+			{UID: 3, Name: "other", Collections: []gocbcore.ManifestCollection{{UID: 31, Name: "noise"}}},
+		},
+	}
+
+	// 1. Multi-scope mixing explicit collections and wildcard scope resolves merged CollectionIDs.
+	cfg := &config.Dcp{
+		Scopes: []config.ScopeFilter{
+			{Name: "shop", Collections: []string{"orders", "carts"}},
+			{Name: "users", Collections: []string{"*"}},
+		},
+	}
+	reg, err := NewCollectionRegistry(cfg, manifest, nil)
+	if err != nil {
+		t.Fatalf("NewCollectionRegistry multi-scope failed: %v", err)
+	}
+	filter := reg.ActiveFilter()
+	wantIDs := []uint32{11, 12, 21, 22}
+	if filter.Mode != StreamFilterModeCollections || len(filter.CollectionIDs) != len(wantIDs) {
+		t.Fatalf("unexpected multi-scope filter: %+v, want %v", filter, wantIDs)
+	}
+	for i, id := range wantIDs {
+		if filter.CollectionIDs[i] != id {
+			t.Fatalf("filter.CollectionIDs = %v, want %v", filter.CollectionIDs, wantIDs)
+		}
+	}
+
+	// 2. Dynamic collection creation activates watched explicit & wildcard collections only.
+	reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 11, ScopeID: 2, CollectionID: 23, Key: []byte("tokens")},
+	})
+	reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 12, ScopeID: 1, CollectionID: 14, Key: []byte("unwatched")},
+	})
+	reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 13, ScopeID: 3, CollectionID: 32, Key: []byte("other_col")},
+	})
+	if ids := reg.ActiveFilter().CollectionIDs; len(ids) != 5 || ids[4] != 23 {
+		t.Fatalf("expected only wildcard collection 23 activated, got %v", ids)
+	}
+
+	// 3. Stale SyncManifest(10) cannot prune collection 23 created at UID 11.
+	reg.SyncManifest(manifest)
+	if ids := reg.ActiveFilter().CollectionIDs; len(ids) != 5 || ids[4] != 23 {
+		t.Fatalf("stale SyncManifest wrongly dropped UID 11 collection 23: %v", ids)
+	}
+
+	// 4. Dropping scope "users" removes its collections while keeping "shop" active; recreating "users" activates new collections.
+	reg.ApplyScopeDeleted(models.DcpScopeDeletion{
+		DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 14, ScopeID: 2},
+	})
+	if !reg.HasActiveTargets() {
+		t.Fatal("expected HasActiveTargets=true while shop collections remain")
+	}
+	if ids := reg.ActiveFilter().CollectionIDs; len(ids) != 2 || ids[0] != 11 || ids[1] != 12 {
+		t.Fatalf("expected only shop collections [11 12] after dropping users, got %v", ids)
+	}
+	reg.ApplyScopeCreated(models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 15, ScopeID: 20, Key: []byte("users")},
+	})
+	reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 16, ScopeID: 20, CollectionID: 201, Key: []byte("profiles")},
+	})
+	if ids := reg.ActiveFilter().CollectionIDs; len(ids) != 3 || ids[2] != 201 {
+		t.Fatalf("expected recreated users.profiles (201) activated, got %v", ids)
+	}
+
+	// 5. Single-scope entry in Scopes collapses to server-side StreamFilterModeScope / Bucket.
+	singleScopeReg, err := NewCollectionRegistry(&config.Dcp{
+		Scopes: []config.ScopeFilter{{Name: "shop", Collections: []string{"*"}}},
+	}, manifest, nil)
+	if err != nil || singleScopeReg.ActiveFilter().Mode != StreamFilterModeScope || singleScopeReg.ActiveFilter().ScopeID != 1 {
+		t.Fatalf("expected single wildcard scope to collapse to StreamFilterModeScope(1), got %+v err=%v", singleScopeReg.ActiveFilter(), err)
+	}
+	bucketReg, err := NewCollectionRegistry(&config.Dcp{
+		Scopes: []config.ScopeFilter{{Name: "*", Collections: []string{"*"}}},
+	}, manifest, nil)
+	if err != nil || bucketReg.ActiveFilter().Mode != StreamFilterModeBucket {
+		t.Fatalf("expected wildcard scope entry to collapse to StreamFilterModeBucket, got %+v err=%v", bucketReg.ActiveFilter(), err)
+	}
+
+	// 6. Strict mode errors on missing scope or missing collection.
+	if _, err := NewCollectionRegistry(&config.Dcp{
+		Scopes: []config.ScopeFilter{
+			{Name: "shop", Collections: []string{"orders"}},
+			{Name: "missing", Collections: []string{"*"}},
+		},
+	}, manifest, nil); err == nil {
+		t.Fatal("expected error for missing scope in multi-scope strict load")
+	}
+	if _, err := NewCollectionRegistry(&config.Dcp{
+		Scopes: []config.ScopeFilter{
+			{Name: "shop", Collections: []string{"orders", "nope"}},
+			{Name: "users", Collections: []string{"*"}},
+		},
+	}, manifest, nil); err == nil {
+		t.Fatal("expected error for missing collection in multi-scope strict load")
+	}
+}

@@ -968,3 +968,30 @@ func TestLabeledGatherer_DoesNotMutateSharedProtobufsAndHandlesNils(t *testing.T
 		t.Fatalf("expected underlying cached metric to remain unmodified, got labels %+v", origMetric.Label)
 	}
 }
+
+func TestMetricCollector_EmitsOldestUnackedAgeSeconds(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	st := &fakeMetricStream{
+		metric: &stream.Metric{
+			UnackedEvents:           4,
+			OldestUnackedAgeSeconds: 12.5,
+		},
+	}
+	reg.MustRegister(NewMetricCollector(nil, st, nil))
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather failed: %v", err)
+	}
+	found := false
+	for _, mf := range mfs {
+		if mf.GetName() == "cbgo_oldest_unacked_age_seconds" {
+			found = true
+			if got := mf.GetMetric()[0].GetGauge().GetValue(); got != 12.5 {
+				t.Fatalf("cbgo_oldest_unacked_age_seconds = %v, want 12.5", got)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected cbgo_oldest_unacked_age_seconds metric to be emitted")
+	}
+}

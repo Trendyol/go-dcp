@@ -1193,12 +1193,66 @@ func TestConfig_WhitespaceNormalizationMetricPathUTF8AndBufferSizes(t *testing.T
 		t.Fatal("expected leaseDuration == renewDeadline + retryPeriod to fail Validate")
 	}
 
-	// /livez and /readyz are reserved API probe routes (case-insensitive).
-	for _, p := range []string{"/livez", "/Livez", "/readyz", "/READYZ", "readyz/"} {
+	// /livez, /readyz, /states/lag, and /checkpoints/reset are reserved API routes (case-insensitive).
+	for _, p := range []string{"/livez", "/Livez", "/readyz", "/READYZ", "readyz/", "/states/lag", "/STATES/LAG", "/checkpoints/reset"} {
 		cfg := &Dcp{Metric: Metric{Path: p}}
 		cfg.ApplyDefaultsWithoutLogging()
 		if err := cfg.Validate(); err == nil {
 			t.Fatalf("expected metric.path %q to fail Validate as reserved API route", p)
+		}
+	}
+
+	// Negative healthCheck.maxAckAge is rejected.
+	negAck := &Dcp{HealthCheck: HealthCheck{MaxAckAge: -time.Second}}
+	negAck.ApplyDefaultsWithoutLogging()
+	if err := negAck.Validate(); err == nil {
+		t.Fatal("expected negative healthCheck.maxAckAge to fail Validate")
+	}
+
+	// Multi-scope configuration validation and defaults.
+	validMulti := &Dcp{
+		Scopes: []ScopeFilter{
+			{Name: " shop ", Collections: []string{" orders ", "payments"}},
+			{Name: "users", Collections: []string{"*"}},
+		},
+	}
+	validMulti.ApplyDefaultsWithoutLogging()
+	if err := validMulti.Validate(); err != nil {
+		t.Fatalf("expected valid multi-scope config, got %v", err)
+	}
+	if validMulti.ScopeName != "" || len(validMulti.CollectionNames) != 0 {
+		t.Fatalf("expected ScopeName/CollectionNames left empty when Scopes is set, got %q %v", validMulti.ScopeName, validMulti.CollectionNames)
+	}
+	if validMulti.Scopes[0].Name != "shop" || validMulti.Scopes[0].Collections[0] != "orders" {
+		t.Fatalf("expected whitespace trimmed in Scopes, got %+v", validMulti.Scopes)
+	}
+	if !validMulti.HasMultiScopes() || validMulti.IsAllScopes() || validMulti.IsAllCollections() {
+		t.Fatalf("unexpected scope helper results for validMulti")
+	}
+
+	singleWild := &Dcp{Scopes: []ScopeFilter{{Name: "shop", Collections: []string{"*"}}}}
+	singleWild.ApplyDefaultsWithoutLogging()
+	if err := singleWild.Validate(); err != nil || !singleWild.IsAllCollections() || singleWild.IsAllScopes() {
+		t.Fatalf("unexpected single wildcard scope result: err=%v allCol=%v allScope=%v", err, singleWild.IsAllCollections(), singleWild.IsAllScopes())
+	}
+
+	for _, bad := range []struct {
+		name string
+		cfg  Dcp
+	}{
+		{name: "mixed with scopeName", cfg: Dcp{ScopeName: "s1", Scopes: []ScopeFilter{{Name: "s2", Collections: []string{"c"}}}}},
+		{name: "mixed with collectionNames", cfg: Dcp{CollectionNames: []string{"c"}, Scopes: []ScopeFilter{{Name: "s2", Collections: []string{"c"}}}}},
+		{name: "empty scope name", cfg: Dcp{Scopes: []ScopeFilter{{Name: "  ", Collections: []string{"c"}}}}},
+		{name: "duplicate scope", cfg: Dcp{Scopes: []ScopeFilter{{Name: "s1", Collections: []string{"a"}}, {Name: "s1", Collections: []string{"b"}}}}},
+		{name: "empty collections", cfg: Dcp{Scopes: []ScopeFilter{{Name: "s1"}}}},
+		{name: "empty collection entry", cfg: Dcp{Scopes: []ScopeFilter{{Name: "s1", Collections: []string{" "}}}}},
+		{name: "wildcard mixed with explicit scope", cfg: Dcp{Scopes: []ScopeFilter{{Name: "*", Collections: []string{"*"}}, {Name: "s1", Collections: []string{"a"}}}}},
+		{name: "wildcard scope with explicit collection", cfg: Dcp{Scopes: []ScopeFilter{{Name: "*", Collections: []string{"a"}}}}},
+	} {
+		c := bad.cfg
+		c.ApplyDefaultsWithoutLogging()
+		if err := c.Validate(); err == nil {
+			t.Fatalf("expected scopes case %q to fail Validate", bad.name)
 		}
 	}
 }

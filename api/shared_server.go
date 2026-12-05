@@ -187,6 +187,8 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 	app.Get("/rebalance", srv.handleRebalance)
 	app.Get("/states/offset", srv.handleOffset)
 	app.Get("/states/followers", srv.handleFollowers)
+	app.Get("/states/lag", srv.handleLag)
+	app.Post("/checkpoints/reset", srv.handleCheckpointReset)
 	app.Put("/membership/info", srv.handleMembershipInfo)
 
 	return srv
@@ -668,6 +670,58 @@ func (s *sharedServer) handleFollowers(c *fiber.Ctx) error {
 		resp[inst.instanceID] = inst.serviceDiscovery.GetAll()
 	}
 	return c.JSON(resp)
+}
+
+func (s *sharedServer) handleLag(c *fiber.Ctx) error {
+	targets, release := s.matchingInstances(c, func(inst *api) bool {
+		return inst.isDebug()
+	})
+	defer release()
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) == 1 {
+		return targets[0].lag(c)
+	}
+
+	slices.SortFunc(targets, func(a, b *api) int {
+		return cmp.Compare(a.instanceID, b.instanceID)
+	})
+	snaps := make([]*models.LagSnapshot, len(targets))
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for i, inst := range targets {
+		wg.Add(1)
+		go func(idx int, target *api) {
+			defer wg.Done()
+			snaps[idx], errs[idx] = target.buildLagSnapshot()
+		}(i, inst)
+	}
+	wg.Wait()
+
+	resp := make(map[string]any, len(targets))
+	for i, inst := range targets {
+		if errs[i] != nil {
+			logger.Log.Warn("failed to build lag snapshot", "instance", inst.instanceID, "error", errs[i])
+			return c.Status(fiber.StatusServiceUnavailable).SendString(inst.instanceID + ": failed to fetch vbucket lag")
+		}
+		resp[inst.instanceID] = snaps[i]
+	}
+	return c.JSON(resp)
+}
+
+func (s *sharedServer) handleCheckpointReset(c *fiber.Ctx) error {
+	targets, release := s.matchingInstances(c, func(inst *api) bool {
+		return inst.isDebug()
+	})
+	defer release()
+	if len(targets) == 0 {
+		return fiber.ErrNotFound
+	}
+	if len(targets) > 1 {
+		return c.Status(fiber.StatusBadRequest).SendString("multiple instances matched; specify ?group= or ?bucket= to reset checkpoints")
+	}
+	return targets[0].resetCheckpoints(c)
 }
 
 func (s *sharedServer) handleMembershipInfo(c *fiber.Ctx) error {

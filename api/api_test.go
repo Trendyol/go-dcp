@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1230,5 +1231,154 @@ func TestAPI_ProbeCachingKVPreferenceDisabledHealthCheckAndParallelMultiInstance
 	}
 	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
 		t.Fatalf("expected concurrent multi-instance /readyz (<200ms for 3x80ms), took %s", elapsed)
+	}
+}
+
+type stallAndResetMockStream struct {
+	stream.Stream
+	open      bool
+	active    int32
+	expected  int32
+	oldestAge time.Duration
+	unacked   int64
+	offsets   *wrapper.ConcurrentSwissMap[uint16, *models.Offset]
+	resetRes  *models.CheckpointResetResult
+	resetErr  error
+	lastReq   models.CheckpointResetRequest
+}
+
+func (s *stallAndResetMockStream) IsOpen() bool { return s.open }
+func (s *stallAndResetMockStream) ActiveStreamStatus() (bool, int32, int32) {
+	return s.open, s.active, s.expected
+}
+func (s *stallAndResetMockStream) OldestUnackedAge() time.Duration { return s.oldestAge }
+func (s *stallAndResetMockStream) GetOffsets() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
+	return s.offsets, nil, false
+}
+
+func (s *stallAndResetMockStream) GetMetric() (*stream.Metric, int32) {
+	return &stream.Metric{
+		UnackedEvents:           s.unacked,
+		OldestUnackedAgeSeconds: s.oldestAge.Seconds(),
+	}, s.active
+}
+
+func (s *stallAndResetMockStream) ResetCheckpoints(_ context.Context, req models.CheckpointResetRequest) (*models.CheckpointResetResult, error) {
+	s.lastReq = req
+	if s.resetErr != nil {
+		return nil, s.resetErr
+	}
+	return s.resetRes, nil
+}
+
+type seqNoMockClient struct {
+	fakeAPIClient
+	seqNos *wrapper.ConcurrentSwissMap[uint16, uint64]
+}
+
+func (c *seqNoMockClient) GetVBucketSeqNos(bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	return c.seqNos, nil
+}
+
+func TestAPI_StallWatchdogLagAndCheckpointReset(t *testing.T) {
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2)
+	offsets.Store(2, &models.Offset{VbUUID: 22, SeqNo: 40})
+	offsets.Store(0, &models.Offset{VbUUID: 11, SeqNo: 10})
+	high := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	high.Store(0, 25)
+	high.Store(2, 40)
+
+	st := &stallAndResetMockStream{
+		open:      true,
+		active:    2,
+		expected:  2,
+		oldestAge: 500 * time.Millisecond,
+		unacked:   3,
+		offsets:   offsets,
+		resetRes:  &models.CheckpointResetResult{Mode: "earliest", VBuckets: []uint16{0}, ResetCount: 1, Reopened: true},
+	}
+	cli := &seqNoMockClient{seqNos: high}
+	cfg := &config.Dcp{
+		Debug:       true,
+		BucketName:  "orders",
+		HealthCheck: config.HealthCheck{MaxAckAge: time.Second},
+		Dcp:         config.ExternalDcp{Group: config.DCPGroup{Name: "g1"}},
+	}
+	a := NewAPI(cfg, cli, st, nil, nil, EventBus.New()).(*api)
+	defer a.Shutdown()
+	a.pingCacheTTL = 0
+
+	// 1. Stall watchdog: below MaxAckAge => 200; above MaxAckAge => 503 on /livez, /readyz, /status.
+	if code, _ := doRequest(t, a, http.MethodGet, "/livez", nil); code != http.StatusOK {
+		t.Fatalf("/livez below MaxAckAge = %d, want 200", code)
+	}
+	st.oldestAge = 2 * time.Second
+	for _, path := range []string{"/livez", "/readyz", "/status"} {
+		code, body := doRequest(t, a, http.MethodGet, path, nil)
+		if code != http.StatusServiceUnavailable || !strings.Contains(body, "consumer stalled") {
+			t.Fatalf("%s when stalled = %d %q, want 503 consumer stalled", path, code, body)
+		}
+	}
+	st.oldestAge = 200 * time.Millisecond
+
+	// 2. GET /states/lag returns sorted per-vBucket snapshot with unacked & oldest age.
+	code, body := doRequest(t, a, http.MethodGet, "/states/lag", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /states/lag = %d %q, want 200", code, body)
+	}
+	var snap models.LagSnapshot
+	if err := json.Unmarshal([]byte(body), &snap); err != nil {
+		t.Fatalf("unmarshal lag snapshot: %v", err)
+	}
+	if !snap.Open || snap.TotalLag != 15 || snap.UnackedEvents != 3 || len(snap.VBuckets) != 2 || snap.VBuckets[0].VbID != 0 || snap.VBuckets[1].VbID != 2 {
+		t.Fatalf("unexpected lag snapshot: %+v", snap)
+	}
+
+	// 3. POST /checkpoints/reset succeeds on single instance, maps validation/read-only errors to 400.
+	code, body = doRequest(t, a, http.MethodPost, "/checkpoints/reset", []byte(`{"mode":"earliest","vBuckets":[0]}`))
+	if code != http.StatusOK || !strings.Contains(body, `"reopened":true`) {
+		t.Fatalf("POST /checkpoints/reset = %d %q, want 200 reopened", code, body)
+	}
+	if st.lastReq.Mode != "earliest" || len(st.lastReq.VBuckets) != 1 || st.lastReq.VBuckets[0] != 0 {
+		t.Fatalf("unexpected reset request forwarded: %+v", st.lastReq)
+	}
+	st.resetErr = stream.ErrReadOnlyMetadata
+	if code, _ := doRequest(t, a, http.MethodPost, "/checkpoints/reset", []byte(`{"mode":"clear"}`)); code != http.StatusBadRequest {
+		t.Fatalf("read-only reset = %d, want 400", code)
+	}
+	st.resetErr = nil
+
+	// 4. Multi-instance shared server: /checkpoints/reset requires ?group= or ?bucket=; /states/lag returns map; debug=false returns 404.
+	port := allocateFreePort(t)
+	mk := func(group string, debug bool) *api {
+		return NewAPI(&config.Dcp{
+			Debug:      debug,
+			BucketName: "b",
+			API:        config.API{Port: port},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: group}},
+		}, cli, st, nil, nil, EventBus.New()).(*api)
+	}
+	m1 := mk("gA", true)
+	m2 := mk("gB", true)
+	m3 := mk("gNoDebug", false)
+	defer m1.Shutdown()
+	defer m2.Shutdown()
+	defer m3.Shutdown()
+
+	if code, _ := doRequest(t, m1, http.MethodGet, "/states/lag?group=gNoDebug", nil); code != http.StatusNotFound {
+		t.Fatalf("non-debug /states/lag = %d, want 404", code)
+	}
+	if code, _ := doRequest(t, m1, http.MethodPost, "/checkpoints/reset?group=gNoDebug", []byte(`{"mode":"clear"}`)); code != http.StatusNotFound {
+		t.Fatalf("non-debug /checkpoints/reset = %d, want 404", code)
+	}
+	if code, _ := doRequest(t, m1, http.MethodPost, "/checkpoints/reset", []byte(`{"mode":"clear"}`)); code != http.StatusBadRequest {
+		t.Fatalf("unfiltered multi-instance /checkpoints/reset = %d, want 400", code)
+	}
+	if code, _ := doRequest(t, m1, http.MethodPost, "/checkpoints/reset?group=gA", []byte(`{"mode":"clear"}`)); code != http.StatusOK {
+		t.Fatalf("filtered multi-instance /checkpoints/reset = %d, want 200", code)
+	}
+	code, body = doRequest(t, m1, http.MethodGet, "/states/lag", nil)
+	if code != http.StatusOK || !strings.Contains(body, "b/gA") || !strings.Contains(body, "b/gB") {
+		t.Fatalf("multi-instance /states/lag = %d %q, want both b/gA and b/gB", code, body)
 	}
 }

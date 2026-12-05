@@ -93,7 +93,7 @@ func setupContainer(ctx context.Context, c *config.Dcp, version string) (testcon
 				network.MustParsePort("11210/tcp"): {{HostIP: hostIP, HostPort: "11210"}},
 			}
 		},
-		WaitingFor: wait.ForLog("/entrypoint.sh couchbase-server").WithStartupTimeout(30 * time.Second),
+		WaitingFor: wait.ForLog("/entrypoint.sh couchbase-server").WithStartupTimeout(2 * time.Minute),
 		Env: map[string]string{
 			"USERNAME":                  c.Username,
 			"PASSWORD":                  c.Password,
@@ -332,7 +332,7 @@ func testWithTraces(t *testing.T, version string) {
 func TestDcp(t *testing.T) {
 	version := os.Getenv("CB_VERSION")
 	if version == "" {
-		version = "7.6.11"
+		version = "8.0.3"
 	}
 
 	t.Run(version, func(t *testing.T) {

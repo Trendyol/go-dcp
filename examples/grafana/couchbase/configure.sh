@@ -1,10 +1,13 @@
 #!/bin/bash
+set -euo pipefail
 
 # Start Couchbase server in background
 /entrypoint.sh couchbase-server &
 
-# Wait for Couchbase to start
-sleep 10
+# Wait for Couchbase REST endpoint to become available
+until curl -sf http://127.0.0.1:8091/pools > /dev/null; do
+  sleep 2
+done
 
 # Setup cluster
 couchbase-cli cluster-init -c 127.0.0.1:8091 \

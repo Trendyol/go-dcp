@@ -387,7 +387,7 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
   ```
 - **Live 3-node Couchbase integration tests** (stop/resume, finite mode, dynamic/couchbase membership, rebalance, rollback, hard & graceful failover, collections/deletions/expirations, ephemeral buckets, async batching):
   ```sh
-  make create-cluster version=7.6.5
+  make create-cluster version=8.0.3
   cd test/integration && CB_REQUIRE_CLUSTER=true go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
   make delete-cluster
   ```

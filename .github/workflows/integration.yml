@@ -39,6 +39,7 @@ on:
           - '7.2.5'
           - '7.6.5'
           - '7.6.11'
+          - '8.0.3'
       run_cluster:
         description: 'Run 3-node Couchbase cluster integration tests'
         type: boolean
@@ -81,9 +82,9 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "all" ]; then
             versions=$(jq -nc --arg v "$INPUT_VERSION" '[$v]')
           elif [ "$EVENT_NAME" = "pull_request" ]; then
-            versions='["5.0.1","6.5.2","7.6.5","7.6.11"]'
+            versions='["5.0.1","6.5.2","7.6.5","7.6.11","8.0.3"]'
           else
-            versions='["5.0.1","5.1.3","5.5.6","6.0.5","6.5.2","6.6.6","7.0.5","7.1.6","7.2.5","7.6.5","7.6.11"]'
+            versions='["5.0.1","5.1.3","5.5.6","6.0.5","6.5.2","6.6.6","7.0.5","7.1.6","7.2.5","7.6.5","7.6.11","8.0.3"]'
           fi
           echo "versions=${versions}" >> "$GITHUB_OUTPUT"
           echo "Selected Couchbase versions (${EVENT_NAME}): ${versions}"
@@ -259,7 +260,7 @@ jobs:
       - name: Start Couchbase Server
         run: |
           rm -f /tmp/cb_hosts.txt
-          bash scripts/create_cluster.sh --version 7.6.11 --total-node 1 --memory-as-mb 768 --skip-travel-sample --hosts-path /tmp/cb_hosts.txt
+          bash scripts/create_cluster.sh --version 8.0.3 --total-node 1 --memory-as-mb 768 --skip-travel-sample --hosts-path /tmp/cb_hosts.txt
 
       - name: Create kind cluster and attach Couchbase network
         run: |

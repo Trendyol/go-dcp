@@ -6,6 +6,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"google.golang.org/protobuf/proto"
 )
 
 type labelEntry struct {
@@ -42,17 +43,37 @@ func NewLabeledGatherer(gatherer prometheus.Gatherer, labels prometheus.Labels) 
 
 func (g *labeledGatherer) Gather() ([]*dto.MetricFamily, error) {
 	mfs, err := g.gatherer.Gather()
-	if len(g.labels) == 0 {
+	if len(g.labels) == 0 || len(mfs) == 0 {
 		return mfs, err
 	}
 
+	out := make([]*dto.MetricFamily, 0, len(mfs))
 	for _, mf := range mfs {
-		for _, m := range mf.Metric {
-			m.Label = mergeMetricLabels(m.Label, g.labels)
+		if mf == nil {
+			continue
 		}
+		mfCopy := &dto.MetricFamily{
+			Name: mf.Name,
+			Help: mf.Help,
+			Type: mf.Type,
+			Unit: mf.Unit,
+		}
+		if len(mf.Metric) > 0 {
+			metrics := make([]*dto.Metric, 0, len(mf.Metric))
+			for _, m := range mf.Metric {
+				if m == nil {
+					continue
+				}
+				mCopy := proto.CloneOf(m)
+				mCopy.Label = mergeMetricLabels(m.Label, g.labels)
+				metrics = append(metrics, mCopy)
+			}
+			mfCopy.Metric = metrics
+		}
+		out = append(out, mfCopy)
 	}
 
-	return mfs, err
+	return out, err
 }
 
 func mergeMetricLabels(existing []*dto.LabelPair, extra []labelEntry) []*dto.LabelPair {

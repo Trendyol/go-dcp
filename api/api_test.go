@@ -1059,3 +1059,52 @@ func TestAPI_DetachDrainsInFlightCancelsPingAndConcurrentGather(t *testing.T) {
 		t.Fatalf("expected singleflight to deduplicate 3 concurrent pings into 1, got %d", calls)
 	}
 }
+
+func TestAPI_SharedServerCaseInsensitiveMetricPathsPatternSafetyAndEmptyLabels(t *testing.T) {
+	// 1. Mixed-case primary path detaching must not 404 a surviving lowercase /metrics instance.
+	port := allocateFreePort(t)
+	cfg1 := &config.Dcp{
+		BucketName: "b1",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/Metrics"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g1"}},
+	}
+	cfg2 := &config.Dcp{
+		BucketName: "b2",
+		API:        config.API{Port: port},
+		Metric:     config.Metric{Path: "/metrics"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g2"}},
+	}
+	a1 := NewAPI(cfg1, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	a2 := NewAPI(cfg2, &fakeAPIClient{}, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	defer a2.Shutdown()
+
+	a1.Shutdown()
+	code, _ := doRequest(t, a2, http.MethodGet, "/metrics", nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected surviving /metrics to return 200 after /Metrics detach, got %d", code)
+	}
+
+	// 2. Wildcard metric.path passed directly to NewAPI must not hijack /status.
+	port2 := allocateFreePort(t)
+	unhealthy := &fakeAPIClient{pingErr: errors.New("down")}
+	aWild := NewAPI(&config.Dcp{
+		BucketName: "bw",
+		API:        config.API{Port: port2},
+		Metric:     config.Metric{Path: "/*"},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "gw"}},
+	}, unhealthy, &fakeAPIStream{}, nil, nil, EventBus.New()).(*api)
+	defer aWild.Shutdown()
+
+	code, _ = doRequest(t, aWild, http.MethodGet, "/status", nil)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("expected /status to return 503 (not hijacked by /* metric path), got %d", code)
+	}
+
+	// 3. Empty-string label value matches absent label in labelsFingerprint so disambiguator is assigned.
+	fpWithEmpty := labelsFingerprint(prometheus.Labels{"bucket": "b", "group": "g", "env": ""})
+	fpWithout := labelsFingerprint(prometheus.Labels{"bucket": "b", "group": "g"})
+	if fpWithEmpty != fpWithout {
+		t.Fatalf("expected identical fingerprint for empty vs absent label, got %q vs %q", fpWithEmpty, fpWithout)
+	}
+}

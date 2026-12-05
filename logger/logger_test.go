@@ -355,6 +355,36 @@ func TestInitDefaultLoggerIfUnset_PreservesExplicitLevel(t *testing.T) {
 	}
 }
 
+func TestGoCbCoreLogger_DynamicLevelVar(t *testing.T) {
+	t.Cleanup(func() {
+		InitDefaultLogger(INFO)
+	})
+
+	var levelVar slog.LevelVar
+	levelVar.Set(slog.LevelInfo)
+	var buf syncBuffer
+	Set(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{
+		Level:       &levelVar,
+		ReplaceAttr: replaceTraceLevel,
+	})))
+
+	if err := gocbcoreLoggerInst.Log(gocbcore.LogDebug, 0, "hidden before bump"); err != nil {
+		t.Fatal(err)
+	}
+	if buf.buf.Len() != 0 {
+		t.Fatalf("expected debug log suppressed at INFO, got %q", buf.buf.String())
+	}
+
+	// Raise verbosity dynamically via LevelVar without calling logger.Set again.
+	levelVar.Set(LevelTrace)
+	if err := gocbcoreLoggerInst.Log(gocbcore.LogDebug, 0, "visible after bump"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.buf.String(), "visible after bump") {
+		t.Fatalf("expected dynamic LevelVar debug log to pass through, got %q", buf.buf.String())
+	}
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

@@ -1074,3 +1074,122 @@ func TestConfig_ValidationNormalizationAndSafeDefaults(t *testing.T) {
 		}
 	})
 }
+
+func TestConfig_WhitespaceNormalizationMetricPathUTF8AndBufferSizes(t *testing.T) {
+	// Padded whitespace types normalize cleanly in ApplyDefaults and predicates.
+	padded := &Dcp{
+		Metadata: Metadata{Type: " noop "},
+		Dcp: ExternalDcp{Group: DCPGroup{
+			Name:       "grp",
+			Membership: DCPGroupMembership{Type: " static "},
+		}},
+		LeaderElection: LeaderElection{
+			Enabled: true,
+			Type:    " kubernetes ",
+			Config: map[string]string{
+				KubernetesLeaderElectorLeaseLockNameConfig:      "lease",
+				KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+			},
+		},
+	}
+	padded.ApplyDefaultsWithoutLogging()
+	if err := padded.Validate(); err != nil {
+		t.Fatalf("expected padded valid config to validate, got %v", err)
+	}
+	if !padded.IsNoopMetadata() || padded.Metadata.Type != MetadataTypeNoop {
+		t.Fatalf("expected trimmed noop metadata type, got %q", padded.Metadata.Type)
+	}
+	if padded.Dcp.Group.Membership.Type != "static" || padded.LeaderElection.Type != "kubernetes" {
+		t.Fatalf("expected trimmed membership/leader types, got %q / %q",
+			padded.Dcp.Group.Membership.Type, padded.LeaderElection.Type)
+	}
+
+	// Whitespace-only types fall back to defaults instead of bypassing validation and panicking in Start().
+	ws := &Dcp{
+		Metadata:       Metadata{Type: "   "},
+		Dcp:            ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: "   "}}},
+		LeaderElection: LeaderElection{Type: "   "},
+	}
+	ws.ApplyDefaultsWithoutLogging()
+	if ws.Metadata.Type != MetadataTypeCouchbase || ws.Dcp.Group.Membership.Type != MembershipTypeCouchbase || ws.LeaderElection.Type != "kubernetes" {
+		t.Fatalf("expected defaults for whitespace-only types, got meta=%q mem=%q le=%q",
+			ws.Metadata.Type, ws.Dcp.Group.Membership.Type, ws.LeaderElection.Type)
+	}
+
+	// Standalone Validate() still validates padded file metadata config.
+	badPaddedFile := &Dcp{
+		Metadata: Metadata{Type: " file "},
+		Dcp:      ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{MemberNumber: 1, TotalMembers: 1}}},
+	}
+	if err := badPaddedFile.Validate(); err == nil {
+		t.Fatal("expected error for padded file metadata missing fileName")
+	}
+
+	// Case-insensitive reserved metric.path and Fiber pattern metacharacters are rejected.
+	for _, p := range []string{"/STATUS", "/Rebalance/", "/States/Offset", "/Debug/Pprof/Heap", "/*", "/:any", "/metrics+1", "/metrics?a=1", "/metrics foo"} {
+		cfg := &Dcp{Metric: Metric{Path: p}}
+		cfg.ApplyDefaultsWithoutLogging()
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("expected metric.path %q to be rejected", p)
+		}
+	}
+
+	// Non-UTF-8 label values / bucketName / groupName are rejected.
+	badUTF8 := string([]byte{0xff, 0xfe})
+	for name, cfg := range map[string]*Dcp{
+		"bucketName":   {BucketName: badUTF8},
+		"groupName":    {Dcp: ExternalDcp{Group: DCPGroup{Name: badUTF8}}},
+		"metricLabels": {Metric: Metric{Labels: map[string]string{"env": badUTF8}}},
+	} {
+		cfg.ApplyDefaultsWithoutLogging()
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("expected invalid UTF-8 %s to fail Validate", name)
+		}
+	}
+
+	// Buffer sizes: zero and unsupported types rejected; uint32/int32 accepted.
+	for name, cfg := range map[string]*Dcp{
+		"zero dcp.bufferSize":       {Dcp: ExternalDcp{BufferSize: 0}},
+		"zero string bufferSize":    {Dcp: ExternalDcp{BufferSize: "0mb"}},
+		"bool connectionBufferSize": {ConnectionBufferSize: true},
+		"slice dcp.connBufferSize":  {Dcp: ExternalDcp{ConnectionBufferSize: []string{"20mb"}}},
+		"zero meta maxQueueSize":    {Metadata: Metadata{Type: MetadataTypeCouchbase, Config: map[string]string{CouchbaseMetadataMaxQueueSizeConfig: "0"}}},
+		"zero meta connBufSize":     {Metadata: Metadata{Type: MetadataTypeCouchbase, Config: map[string]string{CouchbaseMetadataConnectionBufferSizeConfig: "0mb"}}},
+	} {
+		cfg.ApplyDefaultsWithoutLogging()
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("expected %s to fail Validate", name)
+		}
+	}
+
+	okTyped := &Dcp{
+		ConnectionBufferSize: int32(4 << 20),
+		Dcp: ExternalDcp{
+			BufferSize: uint32(8 << 20),
+			Prefetch:   DCPPrefetch{Enabled: true, BufferSize: uint32(4 << 20), Workers: 2},
+		},
+	}
+	okTyped.ApplyDefaultsWithoutLogging()
+	if err := okTyped.Validate(); err != nil {
+		t.Fatalf("expected int32/uint32 buffer sizes to pass Validate, got %v", err)
+	}
+
+	// Leader election requires leaseDuration > renewDeadline + retryPeriod.
+	tightLease := &Dcp{
+		LeaderElection: LeaderElection{
+			Enabled: true,
+			Type:    "kubernetes",
+			Config: map[string]string{
+				KubernetesLeaderElectorLeaseLockNameConfig:      "lease",
+				KubernetesLeaderElectorLeaseLockNamespaceConfig: "ns",
+				KubernetesLeaderElectorLeaseDurationConfig:      "6s",
+				KubernetesLeaderElectorRenewDeadlineConfig:      "5s",
+				KubernetesLeaderElectorRetryPeriodConfig:        "1s",
+			},
+		},
+	}
+	tightLease.ApplyDefaultsWithoutLogging()
+	if err := tightLease.Validate(); err == nil {
+		t.Fatal("expected leaseDuration == renewDeadline + retryPeriod to fail Validate")
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/Trendyol/go-dcp/api"
@@ -60,6 +61,10 @@ type pendingMembershipChecker interface {
 	HasPendingMembershipChange() bool
 }
 
+type pendingMembershipDetailChecker interface {
+	PendingMembershipChange() (changed bool, forceFull bool)
+}
+
 type systemEventHandlerSetter interface {
 	SetSystemEventHandler(handler models.SystemEventHandler)
 }
@@ -95,6 +100,7 @@ type dcp struct {
 	closeOnce          sync.Once
 	cleanupOnce        sync.Once
 	closedOnce         sync.Once
+	pendingForceFull   atomic.Bool
 	started            bool
 	opened             bool
 	closing            bool
@@ -125,6 +131,28 @@ func (s *dcp) SetSystemEventHandler(handler models.SystemEventHandler) {
 
 type forceFullRebalanceMarker interface {
 	MarkForceFullRebalance()
+}
+
+func (s *dcp) membershipForceFullListener(model *membership.Model) {
+	if model == nil || !model.ForceFullRebalance {
+		return
+	}
+	s.mu.RLock()
+	st := s.stream
+	opened := s.opened
+	closing := s.closing
+	s.mu.RUnlock()
+	if closing {
+		return
+	}
+	if !opened {
+		s.pendingForceFull.Store(true)
+	}
+	if st != nil {
+		if marker, ok := st.(forceFullRebalanceMarker); ok {
+			marker.MarkForceFullRebalance()
+		}
+	}
 }
 
 func (s *dcp) membershipChangedListener(model *membership.Model) {
@@ -309,8 +337,7 @@ func (s *dcp) beginStart() (chan struct{}, bool) {
 	closedCh := s.closedCh
 	s.started = true
 	if s.closing {
-		s.closeClosedCh(closedCh)
-		return nil, false
+		return closedCh, false
 	}
 	return closedCh, true
 }
@@ -318,6 +345,10 @@ func (s *dcp) beginStart() (chan struct{}, bool) {
 func (s *dcp) Start() {
 	closedCh, ok := s.beginStart()
 	if !ok {
+		if closedCh != nil {
+			s.close()
+			s.closeClosedCh(closedCh)
+		}
 		return
 	}
 
@@ -364,6 +395,14 @@ func (s *dcp) Start() {
 		return
 	}
 
+	// Subscribe synchronously before optional services and st.Open() start so
+	// ForceFullRebalance flags are recorded in exact publication order and cannot
+	// be missed during st.Open() or overtaken by a subsequent non-forced async event.
+	if err := s.bus.Subscribe(helpers.MembershipChangedBusEventName, s.membershipForceFullListener); err != nil {
+		logger.Log.Error("error while subscribe to force full rebalance event", "error", err)
+		panic(err)
+	}
+
 	s.startOptionalServices(st, vbd)
 
 	stopOpenGuard := s.startOpenCancelGuard(st, vbd)
@@ -385,10 +424,8 @@ func (s *dcp) Start() {
 		panic(err)
 	}
 
-	// If a membership change arrived while st.Open() was loading checkpoints, trigger rebalance now.
-	if checker, ok := vbd.(pendingMembershipChecker); ok && checker.HasPendingMembershipChange() {
-		st.Rebalance()
-	}
+	// If a membership change (or ForceFullRebalance) arrived while st.Open() was loading checkpoints, trigger rebalance now.
+	s.reconcilePendingMembershipAfterOpen(st, vbd)
 
 	if !s.config.HealthCheck.Disabled {
 		s.healthCheck = couchbase.NewHealthCheck(&s.config.HealthCheck, s.client)
@@ -396,6 +433,26 @@ func (s *dcp) Start() {
 	}
 
 	s.markReadyAndWait()
+}
+
+func (s *dcp) reconcilePendingMembershipAfterOpen(st stream.Stream, vbd stream.VBucketDiscovery) {
+	forceFull := s.pendingForceFull.Swap(false)
+	pendingChanged := false
+	if detail, ok := vbd.(pendingMembershipDetailChecker); ok {
+		ch, ff := detail.PendingMembershipChange()
+		pendingChanged = ch
+		forceFull = forceFull || ff
+	} else if checker, ok := vbd.(pendingMembershipChecker); ok {
+		pendingChanged = checker.HasPendingMembershipChange()
+	}
+	if forceFull {
+		if marker, ok := st.(forceFullRebalanceMarker); ok {
+			marker.MarkForceFullRebalance()
+		}
+	}
+	if pendingChanged || forceFull {
+		st.Rebalance()
+	}
 }
 
 func (s *dcp) markReadyAndWait() {
@@ -431,16 +488,15 @@ func (s *dcp) Close() {
 	opened := s.opened
 	st := s.stream
 	vbd := s.vBucketDiscovery
+	if s.closedCh == nil {
+		s.closedCh = make(chan struct{})
+	}
 	closedCh := s.closedCh
 	s.mu.Unlock()
 
 	if !started {
-		s.closeOnce.Do(func() {
-			if s.client != nil {
-				s.client.DcpClose()
-				s.client.Close()
-			}
-		})
+		s.close()
+		s.closeClosedCh(closedCh)
 		return
 	}
 
@@ -454,8 +510,44 @@ func (s *dcp) Close() {
 		}
 	})
 
-	if closedCh != nil {
-		<-closedCh
+	<-closedCh
+}
+
+func (s *dcp) unsubscribeMembershipListeners() {
+	if s.bus == nil {
+		return
+	}
+	if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipForceFullListener); err != nil {
+		logger.Log.Debug("force rebalance unsubscribe skipped", "error", err)
+	}
+	if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
+		logger.Log.Debug("unsubscribe skipped", "error", err)
+	}
+}
+
+func stopStreamOnClose(st stream.Stream, closeWithCancel bool) {
+	if st == nil {
+		return
+	}
+	if stopper, ok := st.(permanentStreamStopper); ok {
+		stopper.StopPermanently(closeWithCancel)
+		return
+	}
+	st.Close(closeWithCancel)
+}
+
+func (s *dcp) stopLeaderElectionServices() {
+	if s.config == nil || !s.config.LeaderElection.Enabled {
+		return
+	}
+	if s.leaderElection != nil {
+		s.leaderElection.Stop()
+	}
+	if s.serviceDiscovery != nil {
+		s.serviceDiscovery.StopMonitor()
+		s.serviceDiscovery.RemoveAll()
+		s.serviceDiscovery.RemoveLeader()
+		s.serviceDiscovery.StopHeartbeat()
 	}
 }
 
@@ -468,42 +560,24 @@ func (s *dcp) close() {
 		vbd := s.vBucketDiscovery
 		s.mu.Unlock()
 
-		if !s.config.HealthCheck.Disabled && s.healthCheck != nil {
+		if s.config != nil && !s.config.HealthCheck.Disabled && s.healthCheck != nil {
 			s.healthCheck.Stop()
 		}
 
-		if s.api != nil && !s.config.API.Disabled {
+		if s.api != nil && (s.config == nil || !s.config.API.Disabled) {
 			s.api.Shutdown()
 			if s.apiDoneCh != nil {
 				<-s.apiDoneCh
 			}
 		}
 
-		if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipChangedListener); err != nil {
-			logger.Log.Debug("unsubscribe skipped", "error", err)
-		}
+		s.unsubscribeMembershipListeners()
 
 		// Close streams and flush checkpoints before closing membership or leader election
 		// so peers that detect graceful deregistration resume from committed checkpoints.
-		if st != nil {
-			if stopper, ok := st.(permanentStreamStopper); ok {
-				stopper.StopPermanently(closeWithCancel)
-			} else {
-				st.Close(closeWithCancel)
-			}
-		}
+		stopStreamOnClose(st, closeWithCancel)
 
-		if s.config.LeaderElection.Enabled {
-			if s.leaderElection != nil {
-				s.leaderElection.Stop()
-			}
-			if s.serviceDiscovery != nil {
-				s.serviceDiscovery.StopMonitor()
-				s.serviceDiscovery.StopHeartbeat()
-				s.serviceDiscovery.RemoveAll()
-				s.serviceDiscovery.RemoveLeader()
-			}
-		}
+		s.stopLeaderElectionServices()
 
 		if vbd != nil {
 			vbd.Close()
@@ -512,14 +586,16 @@ func (s *dcp) close() {
 		// Wait for any in-flight async EventBus callbacks only after all publishers
 		// (leaderElection, serviceDiscovery, vBucketDiscovery/membership) have stopped,
 		// preventing concurrent WaitGroup Add/Wait reuse panics.
-		s.bus.WaitAsync()
+		if s.bus != nil {
+			s.bus.WaitAsync()
+		}
 
 		if s.client != nil {
 			s.client.DcpClose()
 			s.client.Close()
 		}
 
-		if s.api != nil && !s.config.API.Disabled {
+		if s.api != nil && (s.config == nil || !s.config.API.Disabled) {
 			s.api.UnregisterMetricCollectors()
 		}
 
@@ -582,10 +658,11 @@ func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
 		return nil, errors.New("consumer cannot be nil")
 	}
 
-	cfg.ApplyDefaults()
+	cfg.ApplyDefaultsWithoutLogging()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	cfg.ApplyLogging()
 	printConfiguration(*cfg)
 
 	client := newCouchbaseClient(cfg)

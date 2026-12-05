@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
@@ -208,23 +210,23 @@ type Dcp struct {
 }
 
 func (c *Dcp) IsCouchbaseMetadata() bool {
-	return c.Metadata.Type == MetadataTypeCouchbase
+	return strings.TrimSpace(c.Metadata.Type) == MetadataTypeCouchbase
 }
 
 func (c *Dcp) IsDcpModeFinite() bool {
-	return c.Dcp.Mode == DcpModeFinite
+	return DcpMode(strings.TrimSpace(string(c.Dcp.Mode))) == DcpModeFinite
 }
 
 func (c *Dcp) IsFileMetadata() bool {
-	return c.Metadata.Type == MetadataTypeFile
+	return strings.TrimSpace(c.Metadata.Type) == MetadataTypeFile
 }
 
 func (c *Dcp) IsNoopMetadata() bool {
-	return c.Metadata.Type == MetadataTypeNoop
+	return strings.TrimSpace(c.Metadata.Type) == MetadataTypeNoop
 }
 
 func (c *Dcp) IsCouchbaseMembership() bool {
-	return c.Dcp.Group.Membership.Type == MembershipTypeCouchbase
+	return strings.TrimSpace(c.Dcp.Group.Membership.Type) == MembershipTypeCouchbase
 }
 
 func (c *Dcp) IsAllScopes() bool {
@@ -300,8 +302,22 @@ func canonicalReservedMetricPath(path string) string {
 	}
 	if len(trimmed) > 1 {
 		trimmed = strings.TrimRight(trimmed, "/")
+		if trimmed == "" {
+			return "/"
+		}
 	}
-	return trimmed
+	return strings.ToLower(trimmed)
+}
+
+func hasInvalidMetricPathChars(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	if strings.ContainsAny(trimmed, ":*+?#") {
+		return true
+	}
+	return strings.IndexFunc(trimmed, unicode.IsSpace) != -1
 }
 
 func isReservedAPIPath(path string) bool {
@@ -322,7 +338,7 @@ func (c *Dcp) validateMetadataMembershipAndLeader() error {
 			c.Metadata.Type, MetadataTypeCouchbase, MetadataTypeFile, MetadataTypeNoop,
 		)
 	}
-	if c.Metadata.Type == MetadataTypeFile {
+	if c.IsFileMetadata() {
 		if _, err := c.parseFileMetadata(); err != nil {
 			return err
 		}
@@ -361,8 +377,17 @@ func (c *Dcp) validateLoggingScopesAndLabels() error {
 			return fmt.Errorf("invalid logging.level %q: %w", c.Logging.Level, err)
 		}
 	}
+	if hasInvalidMetricPathChars(c.Metric.Path) {
+		return fmt.Errorf("metric.path %q contains invalid route pattern or whitespace characters", c.Metric.Path)
+	}
 	if isReservedAPIPath(canonicalReservedMetricPath(c.Metric.Path)) {
 		return fmt.Errorf("metric.path %q conflicts with a reserved API route", c.Metric.Path)
+	}
+	if !utf8.ValidString(c.BucketName) {
+		return errors.New("bucketName must be valid UTF-8")
+	}
+	if !utf8.ValidString(c.Dcp.Group.Name) {
+		return errors.New("dcp.group.name must be valid UTF-8")
 	}
 	if c.IsAllScopes() && len(c.CollectionNames) > 0 {
 		for _, name := range c.CollectionNames {
@@ -371,9 +396,12 @@ func (c *Dcp) validateLoggingScopesAndLabels() error {
 			}
 		}
 	}
-	for name := range c.Metric.Labels {
+	for name, val := range c.Metric.Labels {
 		if !isValidMetricLabelName(name) {
 			return fmt.Errorf("metric.labels contains invalid prometheus label name %q", name)
+		}
+		if !utf8.ValidString(val) {
+			return fmt.Errorf("metric.labels[%q] value must be valid UTF-8", name)
 		}
 	}
 	return nil
@@ -506,6 +534,15 @@ func (c *Dcp) validateModeAndCheckpoint() error {
 	return nil
 }
 
+func isSupportedSizeValueType(val any) bool {
+	switch val.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, string:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Dcp) validateBufferSizes() error {
 	for _, field := range []struct {
 		val  any
@@ -518,8 +555,15 @@ func (c *Dcp) validateBufferSizes() error {
 		if field.val == nil {
 			continue
 		}
-		if _, err := helpers.ParseUnionIntOrStringValue(field.val); err != nil {
+		if !isSupportedSizeValueType(field.val) {
+			return fmt.Errorf("invalid %s: unsupported type %T", field.name, field.val)
+		}
+		size, err := helpers.ParseUnionIntOrStringValue(field.val)
+		if err != nil {
 			return fmt.Errorf("invalid %s: %w", field.name, err)
+		}
+		if size <= 0 {
+			return fmt.Errorf("%s must be greater than 0, got %d", field.name, size)
 		}
 	}
 	return nil
@@ -720,9 +764,9 @@ func (c *Dcp) parseKubernetesLeaderElector() (*KubernetesLeaderElector, error) {
 		kubernetesLeaderElector.RetryPeriod = d
 	}
 
-	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline ||
+	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline+kubernetesLeaderElector.RetryPeriod ||
 		kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod {
-		return nil, errors.New("leader election requires leaseDuration > renewDeadline > retryPeriod")
+		return nil, errors.New("leader election requires leaseDuration > renewDeadline + retryPeriod and renewDeadline > retryPeriod")
 	}
 
 	return &kubernetesLeaderElector, nil
@@ -809,7 +853,10 @@ func (c *Dcp) parseCouchbaseMetadata() (*CouchbaseMetadata, error) {
 
 	if maxQueueSize, ok := c.Metadata.Config[CouchbaseMetadataMaxQueueSizeConfig]; ok {
 		v, err := helpers.ParseUnionIntOrStringValue(maxQueueSize)
-		if err != nil {
+		if err != nil || v <= 0 {
+			if err == nil {
+				err = fmt.Errorf("metadata maxQueueSize must be positive: %s", maxQueueSize)
+			}
 			return nil, fmt.Errorf("error while parse metadata maxQueueSize: %w", err)
 		}
 		couchbaseMetadata.MaxQueueSize = v
@@ -828,7 +875,10 @@ func (c *Dcp) parseCouchbaseMetadata() (*CouchbaseMetadata, error) {
 
 	if connectionBufferSize, ok := c.Metadata.Config[CouchbaseMetadataConnectionBufferSizeConfig]; ok {
 		v, err := helpers.ParseUnionIntOrStringValue(connectionBufferSize)
-		if err != nil {
+		if err != nil || v <= 0 {
+			if err == nil {
+				err = fmt.Errorf("metadata connectionBufferSize must be positive: %s", connectionBufferSize)
+			}
 			return nil, fmt.Errorf("error while parse metadata connectionBufferSize: %w", err)
 		}
 		couchbaseMetadata.ConnectionBufferSize = uint(v)
@@ -862,7 +912,8 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	return m
 }
 
-func (c *Dcp) ApplyDefaults() {
+// ApplyDefaultsWithoutLogging populates configuration defaults without mutating the process-wide logger.
+func (c *Dcp) ApplyDefaultsWithoutLogging() {
 	c.applyDefaultRollbackMitigation()
 	c.applyDefaultCheckpoint()
 	c.applyDefaultHealthCheck()
@@ -877,6 +928,15 @@ func (c *Dcp) ApplyDefaults() {
 	c.applyDefaultLeaderElection()
 	c.applyDefaultDcp()
 	c.applyDefaultMetadata()
+}
+
+// ApplyLogging initializes the default logger according to c.Logging.Level when no custom logger is set.
+func (c *Dcp) ApplyLogging() {
+	c.applyLogging()
+}
+
+func (c *Dcp) ApplyDefaults() {
+	c.ApplyDefaultsWithoutLogging()
 	c.applyLogging()
 }
 
@@ -933,6 +993,7 @@ func (c *Dcp) applyDefaultGroupMembership() {
 		c.Dcp.Group.Membership.MemberNumber = 1
 	}
 
+	c.Dcp.Group.Membership.Type = strings.TrimSpace(c.Dcp.Group.Membership.Type)
 	if c.Dcp.Group.Membership.Type == "" {
 		c.Dcp.Group.Membership.Type = MembershipTypeCouchbase
 	}
@@ -1013,6 +1074,7 @@ func (c *Dcp) applyDefaultAPI() {
 }
 
 func (c *Dcp) applyDefaultLeaderElection() {
+	c.LeaderElection.Type = strings.TrimSpace(c.LeaderElection.Type)
 	if c.LeaderElection.Type == "" {
 		c.LeaderElection.Type = "kubernetes"
 	}
@@ -1052,6 +1114,7 @@ func (c *Dcp) applyDefaultDcp() {
 }
 
 func (c *Dcp) applyDefaultMetadata() {
+	c.Metadata.Type = strings.TrimSpace(c.Metadata.Type)
 	if c.Metadata.Type == "" {
 		c.Metadata.Type = MetadataTypeCouchbase
 	}

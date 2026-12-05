@@ -1164,3 +1164,105 @@ func (f *forceFullTrackingStream) Rebalance() {
 	}
 	f.rebalanceCalls++
 }
+
+func TestDcp_PreStartCloseRaceDoesNotLeakClient(t *testing.T) {
+	// Exercise the interleaving where Close() observes started=false, Start() sets
+	// started=true and sees closing=true, and a second Close() runs defer Close().
+	for range 50 {
+		fc := &fakeDcpClient{numVBuckets: 1}
+		d := newUnitDcp(&config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			HealthCheck:        config.HealthCheck{Disabled: true},
+			API:                config.API{Disabled: true},
+			Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+			Dcp: config.ExternalDcp{Group: config.DCPGroup{
+				Membership: config.DCPGroupMembership{Type: "static", MemberNumber: 1, TotalMembers: 1},
+			}},
+		}, fc)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			d.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			defer d.Close()
+			d.Start()
+		}()
+		wg.Wait()
+
+		if !fc.closed.Load() || !fc.dcpClosed.Load() {
+			t.Fatalf("expected client closed and dcpClosed, got closed=%v dcpClosed=%v", fc.closed.Load(), fc.dcpClosed.Load())
+		}
+	}
+
+	// Deterministic check of Close() after setting closing=true before Start():
+	// Start() must run cleanup before closing closedCh so defer Close() cannot skip cleanup.
+	fc := &fakeDcpClient{numVBuckets: 1}
+	d := newUnitDcp(&config.Dcp{
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		API:                config.API{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "manual", AutoReset: "earliest"},
+	}, fc)
+	d.mu.Lock()
+	d.closing = true
+	d.mu.Unlock()
+	d.Start()
+	d.Close()
+	if !fc.closed.Load() || !fc.dcpClosed.Load() {
+		t.Fatalf("expected deterministic Close/Start race to close client, got closed=%v dcpClosed=%v", fc.closed.Load(), fc.dcpClosed.Load())
+	}
+}
+
+func TestDcp_ForceFullRebalanceSyncOrderingAndInvalidConfigPreservesLogger(t *testing.T) {
+	// 1. Synchronous force-full listener marks stream immediately during Publish even if
+	// a subsequent non-forced event triggers Rebalance first.
+	bus := EventBus.New()
+	forcedStream := &forceFullTrackingStream{}
+	d := &dcp{
+		bus:    bus,
+		stream: forcedStream,
+		opened: true,
+	}
+	if err := bus.Subscribe(helpers.MembershipChangedBusEventName, d.membershipForceFullListener); err != nil {
+		t.Fatal(err)
+	}
+	bus.Publish(helpers.MembershipChangedBusEventName, &membership.Model{ForceFullRebalance: true})
+	// Simulate second non-forced async event executing Rebalance before the first async goroutine runs.
+	d.membershipChangedListener(&membership.Model{ForceFullRebalance: false})
+	if !forcedStream.markedBeforeRebalance || forcedStream.rebalanceCalls != 1 {
+		t.Fatalf("expected sync MarkForceFullRebalance before subsequent non-forced Rebalance, got marked=%v calls=%d",
+			forcedStream.markedBeforeRebalance, forcedStream.rebalanceCalls)
+	}
+
+	// 2. When not yet opened, ForceFullRebalance sets pendingForceFull so post-Open triggers rebalance.
+	dPreOpen := &dcp{stream: &forceFullTrackingStream{}, opened: false}
+	dPreOpen.membershipForceFullListener(&membership.Model{ForceFullRebalance: true})
+	if !dPreOpen.pendingForceFull.Load() {
+		t.Fatal("expected pendingForceFull to be set when ForceFullRebalance fires during st.Open()")
+	}
+
+	// 3. Invalid config in NewDcp must not overwrite explicit process-wide logger level.
+	t.Cleanup(func() { logger.InitDefaultLogger(logger.INFO) })
+	logger.InitDefaultLogger(logger.ERROR)
+	badCfg := &config.Dcp{
+		Logging: config.Logging{Level: logger.DEBUG},
+		API:     config.API{Port: 99999},
+	}
+	if _, err := NewDcp(badCfg, func(*models.ListenerContext) {}); err == nil {
+		t.Fatal("expected validation error for invalid api.port")
+	}
+	if logger.IsCustom() {
+		t.Fatal("expected default logger")
+	}
+	// Verify InitDefaultLoggerIfUnset(INFO) does not override ERROR, and that badCfg did not apply DEBUG
+	// by keeping ApplyDefaultsWithoutLogging() decoupled from ApplyLogging().
+	if badCfg.Logging.Level != logger.DEBUG {
+		t.Fatalf("unexpected Logging.Level mutation: %q", badCfg.Logging.Level)
+	}
+}

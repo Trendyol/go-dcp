@@ -402,3 +402,64 @@ func TestVBucketDiscovery_HasAppliedAssignmentMetricsAndUnknownType(t *testing.T
 	badCfg.Dcp.Group.Membership.Type = "unknown-type"
 	NewVBucketDiscovery(nil, badCfg, 8, EventBus.New())
 }
+
+type mutableTestMembership struct {
+	mu   sync.RWMutex
+	info *membership.Model
+}
+
+func (m *mutableTestMembership) GetInfo() *membership.Model {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.info
+}
+
+func (m *mutableTestMembership) Close() {}
+
+func (m *mutableTestMembership) set(info *membership.Model) {
+	m.mu.Lock()
+	m.info = info
+	m.mu.Unlock()
+}
+
+func TestVBucketDiscovery_PendingForceFullAndZeroEpoch(t *testing.T) {
+	mm := &mutableTestMembership{
+		info: &membership.Model{MemberNumber: 1, TotalMembers: 2, Epoch: 5},
+	}
+	vbd := &vBucketDiscovery{
+		membership:             mm,
+		vBucketDiscoveryMetric: &VBucketDiscoveryMetric{},
+		vBucketNumber:          4,
+		assignmentStrategy:     config.VBucketAssignmentRange,
+		closedCh:               make(chan struct{}),
+	}
+
+	_ = vbd.Get()
+	if got := vbd.CurrentEpoch(); got != 5 {
+		t.Fatalf("CurrentEpoch() = %d, want 5", got)
+	}
+	if changed, forceFull := vbd.PendingMembershipChange(); changed || forceFull {
+		t.Fatalf("expected no pending change right after Get(), got changed=%v forceFull=%v", changed, forceFull)
+	}
+
+	// Same topology & epoch, new pointer with ForceFullRebalance: true.
+	mm.set(&membership.Model{MemberNumber: 1, TotalMembers: 2, Epoch: 5, ForceFullRebalance: true})
+	if changed, forceFull := vbd.PendingMembershipChange(); !changed || !forceFull {
+		t.Fatalf("expected (true, true) for ForceFullRebalance model, got (%v, %v)", changed, forceFull)
+	}
+	if !vbd.HasPendingMembershipChange() {
+		t.Fatal("expected HasPendingMembershipChange() == true for ForceFullRebalance model")
+	}
+
+	// Applying the ForceFullRebalance model clears pending status for that pointer.
+	_ = vbd.Get()
+	if changed, forceFull := vbd.PendingMembershipChange(); changed || forceFull {
+		t.Fatalf("expected (false, false) after applying ForceFullRebalance model, got (%v, %v)", changed, forceFull)
+	}
+
+	// Epoch reset to 0 must be reported verbatim instead of falling back to lastAppliedInfo.Epoch (5).
+	mm.set(&membership.Model{MemberNumber: 1, TotalMembers: 2, Epoch: 0})
+	if got := vbd.CurrentEpoch(); got != 0 {
+		t.Fatalf("CurrentEpoch() = %d, want 0 when current model has Epoch=0", got)
+	}
+}

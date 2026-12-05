@@ -160,22 +160,18 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 
 	fiberPrometheus := fiberprometheus.NewWithRegistry(compReg, serviceName, "http", "", nil)
 	fiberPrometheus.SetSkipPaths([]string{primaryMetricPath})
-	app.Get(primaryMetricPath, func(c *fiber.Ctx) error {
-		if !srv.hasMetricPath(primaryMetricPath) {
-			return fiber.ErrNotFound
-		}
-		return promHandler(c)
-	})
-	logger.Log.Info("metric middleware registered", "path", primaryMetricPath)
-
-	app.Use(fiberPrometheus.Middleware)
+	// Serve all registered metric paths through exact-match middleware before
+	// fiberPrometheus and API routes so metric.path is never interpreted as a
+	// Fiber route pattern and detaching one path never shadows another.
 	app.Use(func(c *fiber.Ctx) error {
-		reqPath := canonicalMetricPath(c.Path())
-		if c.Method() == fiber.MethodGet && reqPath != primaryMetricPath && srv.hasMetricPath(reqPath) {
+		if c.Method() == fiber.MethodGet && srv.hasMetricPath(canonicalMetricPath(c.Path())) {
 			return promHandler(c)
 		}
 		return c.Next()
 	})
+	logger.Log.Info("metric middleware registered", "path", primaryMetricPath)
+
+	app.Use(fiberPrometheus.Middleware)
 
 	pprofHandler := pprof.New()
 	app.Use(func(c *fiber.Ctx) error {
@@ -211,10 +207,12 @@ var builtInMetricVariableLabels = map[string]struct{}{
 	"is_dcp":   {},
 }
 
+const defaultMetricPath = "/metrics"
+
 func canonicalMetricPath(path string) string {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
-		return "/metrics"
+		return defaultMetricPath
 	}
 	if !strings.HasPrefix(trimmed, "/") {
 		trimmed = "/" + trimmed
@@ -225,12 +223,12 @@ func canonicalMetricPath(path string) string {
 			return "/"
 		}
 	}
-	return trimmed
+	return strings.ToLower(trimmed)
 }
 
 func normalizeMetricPath(cfg *dcp.Dcp) string {
 	if cfg == nil {
-		return "/metrics"
+		return defaultMetricPath
 	}
 	return canonicalMetricPath(cfg.Metric.Path)
 }
@@ -257,7 +255,10 @@ func labelsFingerprint(labels prometheus.Labels) string {
 		return ""
 	}
 	keys := make([]string, 0, len(labels))
-	for k := range labels {
+	for k, v := range labels {
+		if v == "" {
+			continue
+		}
 		if _, isBuiltInVar := builtInMetricVariableLabels[k]; isBuiltInVar {
 			continue
 		}

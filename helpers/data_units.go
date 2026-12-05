@@ -22,32 +22,55 @@ func panicResolveSizeError(err error) {
 func resolveNumericSize(input any) (int, bool, error) {
 	switch value := input.(type) {
 	case int:
-		if value < 0 {
-			return 0, true, fmt.Errorf("negative size value is not allowed: %d", value)
-		}
-		return value, true, nil
+		return checkSignedSize(int64(value))
+	case int8:
+		return checkSignedSize(int64(value))
+	case int16:
+		return checkSignedSize(int64(value))
+	case int32:
+		return checkSignedSize(int64(value))
 	case int64:
-		if value < 0 || value > math.MaxInt {
-			return 0, true, fmt.Errorf("size value out of range: %d", value)
-		}
-		return int(value), true, nil
+		return checkSignedSize(value)
 	case uint:
-		if uint64(value) > math.MaxInt {
-			return 0, true, fmt.Errorf("size value overflows int: %d", value)
-		}
-		return int(value), true, nil
+		return checkUnsignedSize(uint64(value))
+	case uint8:
+		return checkUnsignedSize(uint64(value))
+	case uint16:
+		return checkUnsignedSize(uint64(value))
+	case uint32:
+		return checkUnsignedSize(uint64(value))
 	case uint64:
-		if value > math.MaxInt {
-			return 0, true, fmt.Errorf("size value overflows int: %d", value)
-		}
-		return int(value), true, nil
+		return checkUnsignedSize(value)
+	case float32:
+		return checkFloatSize(float64(value))
 	case float64:
-		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value >= maxExactIntFloat64 {
-			return 0, true, fmt.Errorf("invalid float size value: %v", value)
-		}
-		return int(value), true, nil
+		return checkFloatSize(value)
 	}
 	return 0, false, nil
+}
+
+func checkSignedSize(value int64) (int, bool, error) {
+	if value < 0 {
+		return 0, true, fmt.Errorf("negative size value is not allowed: %d", value)
+	}
+	if value > math.MaxInt {
+		return 0, true, fmt.Errorf("size value out of range: %d", value)
+	}
+	return int(value), true, nil
+}
+
+func checkUnsignedSize(value uint64) (int, bool, error) {
+	if value > math.MaxInt {
+		return 0, true, fmt.Errorf("size value overflows int: %d", value)
+	}
+	return int(value), true, nil
+}
+
+func checkFloatSize(value float64) (int, bool, error) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value >= maxExactIntFloat64 {
+		return 0, true, fmt.Errorf("invalid float size value: %v", value)
+	}
+	return int(value), true, nil
 }
 
 func ParseUnionIntOrStringValue(input any) (int, error) {

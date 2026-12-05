@@ -28,6 +28,7 @@ type vBucketDiscovery struct {
 	coordinator            membership.RebalanceCoordinator
 	vBucketDiscoveryMetric *VBucketDiscoveryMetric
 	lastAppliedInfo        *membership.Model
+	lastAppliedRaw         *membership.Model
 	closedCh               chan struct{}
 	assignmentStrategy     string
 	vBucketNumber          int
@@ -171,6 +172,7 @@ func (s *vBucketDiscovery) Get() []uint16 {
 
 	s.mu.Lock()
 	s.lastAppliedInfo = s.normalizeModel(receivedInfo)
+	s.lastAppliedRaw = receivedInfo
 	s.vBucketDiscoveryMetric.AssignmentStrategy = effectiveStrategy
 	s.vBucketDiscoveryMetric.TotalMembers = receivedInfo.TotalMembers
 	s.vBucketDiscoveryMetric.MemberNumber = receivedInfo.MemberNumber
@@ -201,7 +203,7 @@ func (s *vBucketDiscovery) normalizeModel(m *membership.Model) *membership.Model
 }
 
 func (s *vBucketDiscovery) CurrentEpoch() uint64 {
-	if current := s.membership.GetInfo(); current != nil && current.Epoch != 0 {
+	if current := s.membership.GetInfo(); current != nil {
 		return current.Epoch
 	}
 	s.mu.RLock()
@@ -252,19 +254,31 @@ func (s *vBucketDiscovery) RebalanceCoordinator() membership.RebalanceCoordinato
 	return nil
 }
 
-// HasPendingMembershipChange reports whether membership changed after the last Get() call.
-func (s *vBucketDiscovery) HasPendingMembershipChange() bool {
+// PendingMembershipChange reports whether membership changed after the last Get() call
+// and whether the pending model requires a forced full rebalance.
+func (s *vBucketDiscovery) PendingMembershipChange() (changed bool, forceFull bool) {
 	s.mu.RLock()
 	last := s.lastAppliedInfo
+	lastRaw := s.lastAppliedRaw
 	s.mu.RUnlock()
 	if last == nil {
-		return false
+		return false, false
 	}
-	current := s.normalizeModel(s.membership.GetInfo())
-	if current == nil {
-		return false
+	raw := s.membership.GetInfo()
+	if raw == nil {
+		return false, false
 	}
-	return current.IsChanged(last)
+	if raw != lastRaw && raw.ForceFullRebalance {
+		return true, true
+	}
+	current := s.normalizeModel(raw)
+	return current.IsChanged(last), false
+}
+
+// HasPendingMembershipChange reports whether membership changed after the last Get() call.
+func (s *vBucketDiscovery) HasPendingMembershipChange() bool {
+	changed, _ := s.PendingMembershipChange()
+	return changed
 }
 
 func (s *vBucketDiscovery) Closed() <-chan struct{} {

@@ -924,3 +924,47 @@ func TestMetric_EdgeAndErrorBranches(t *testing.T) {
 		t.Fatal("expected labeledGatherer to propagate error")
 	}
 }
+
+type staticSharedGatherer struct {
+	mfs []*dto.MetricFamily
+}
+
+func (s *staticSharedGatherer) Gather() ([]*dto.MetricFamily, error) {
+	return s.mfs, nil
+}
+
+func TestLabeledGatherer_DoesNotMutateSharedProtobufsAndHandlesNils(t *testing.T) {
+	famName := "shared_metric"
+	val := 42.0
+	origMetric := &dto.Metric{Gauge: &dto.Gauge{Value: &val}}
+	origFam := &dto.MetricFamily{
+		Name:   &famName,
+		Metric: []*dto.Metric{nil, origMetric},
+	}
+	inner := &staticSharedGatherer{mfs: []*dto.MetricFamily{nil, origFam}}
+	lg := NewLabeledGatherer(inner, prometheus.Labels{"bucket": "orders"})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				got, err := lg.Gather()
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+					return
+				}
+				if len(got) != 1 || len(got[0].Metric) != 1 || len(got[0].Metric[0].Label) != 1 {
+					t.Errorf("unexpected gathered shape: %+v", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(origMetric.Label) != 0 {
+		t.Fatalf("expected underlying cached metric to remain unmodified, got labels %+v", origMetric.Label)
+	}
+}

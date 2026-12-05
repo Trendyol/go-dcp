@@ -123,6 +123,30 @@ func TestParseUnionIntOrStringValue(t *testing.T) {
 			t.Errorf("expected overflow error for %v", overflow)
 		}
 	}
+
+	// Additional integer and float widths are supported with range checks.
+	for _, tc := range []struct {
+		in   any
+		want int
+	}{
+		{int8(16), 16},
+		{int16(512), 512},
+		{int32(65536), 65536},
+		{uint8(8), 8},
+		{uint16(1024), 1024},
+		{uint32(1 << 20), 1 << 20},
+		{float32(2048), 2048},
+	} {
+		got, err := ParseUnionIntOrStringValue(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseUnionIntOrStringValue(%T(%v)) = (%d, %v), want (%d, nil)", tc.in, tc.in, got, err, tc.want)
+		}
+	}
+	for _, neg := range []any{int8(-1), int16(-1), int32(-1), float32(-1), float32(math.NaN()), float32(math.Inf(1))} {
+		if _, err := ParseUnionIntOrStringValue(neg); err == nil {
+			t.Errorf("expected error for invalid numeric input %T(%v)", neg, neg)
+		}
+	}
 }
 
 func TestConvertToBytes(t *testing.T) {

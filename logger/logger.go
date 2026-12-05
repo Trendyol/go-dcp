@@ -27,13 +27,24 @@ const (
 )
 
 type Logger struct {
-	s        *slog.Logger
+	s        atomic.Pointer[slog.Logger]
 	mu       sync.RWMutex
 	custom   bool
 	explicit bool
 }
 
-var Log = &Logger{s: newDefaultSlog(os.Stdout, slog.LevelInfo)}
+var Log = newDefaultLogger()
+
+func newDefaultLogger() *Logger {
+	l := &Logger{}
+	l.s.Store(newDefaultSlog(os.Stdout, slog.LevelInfo))
+	return l
+}
+
+func init() {
+	gocbcoreLoggerInst.setMaxLevel(gocbcore.LogInfo)
+	ensureGoCbCoreLoggerRegistered()
+}
 
 func replaceTraceLevel(_ []string, a slog.Attr) slog.Attr {
 	if a.Key == slog.LevelKey {
@@ -57,13 +68,13 @@ func New(l *slog.Logger) *Logger {
 	if l == nil {
 		l = slog.Default()
 	}
-	return &Logger{s: l, custom: true}
+	out := &Logger{custom: true}
+	out.s.Store(l)
+	return out
 }
 
 func (l *Logger) getBackend() *slog.Logger {
-	l.mu.RLock()
-	s := l.s
-	l.mu.RUnlock()
+	s := l.s.Load()
 	if s == nil {
 		return slog.Default()
 	}
@@ -126,10 +137,11 @@ func Set(l *slog.Logger) {
 	}
 	coreLevel := slogToCore(l)
 	Log.mu.Lock()
-	Log.s = l
+	Log.s.Store(l)
 	Log.custom = true
 	Log.explicit = true
 	gocbcoreLoggerInst.setMaxLevel(coreLevel)
+	gocbcoreLoggerInst.dynamic.Store(true)
 	Log.mu.Unlock()
 	ensureGoCbCoreLoggerRegistered()
 }
@@ -144,10 +156,11 @@ func InitDefaultLogger(logLevel string) {
 	s := newDefaultSlog(os.Stdout, level)
 	coreLevel := slogToCore(s)
 	Log.mu.Lock()
-	Log.s = s
+	Log.s.Store(s)
 	Log.custom = false
 	Log.explicit = true
 	gocbcoreLoggerInst.setMaxLevel(coreLevel)
+	gocbcoreLoggerInst.dynamic.Store(false)
 	Log.mu.Unlock()
 	ensureGoCbCoreLoggerRegistered()
 }
@@ -167,9 +180,10 @@ func InitDefaultLoggerIfNotCustom(logLevel string) {
 		Log.mu.Unlock()
 		return
 	}
-	Log.s = s
+	Log.s.Store(s)
 	Log.explicit = true
 	gocbcoreLoggerInst.setMaxLevel(coreLevel)
+	gocbcoreLoggerInst.dynamic.Store(false)
 	Log.mu.Unlock()
 	ensureGoCbCoreLoggerRegistered()
 }
@@ -188,8 +202,9 @@ func InitDefaultLoggerIfUnset(logLevel string) {
 		Log.mu.Unlock()
 		return
 	}
-	Log.s = s
+	Log.s.Store(s)
 	gocbcoreLoggerInst.setMaxLevel(coreLevel)
+	gocbcoreLoggerInst.dynamic.Store(false)
 	Log.mu.Unlock()
 	ensureGoCbCoreLoggerRegistered()
 }
@@ -250,6 +265,7 @@ func coreToSlogLevel(level gocbcore.LogLevel) slog.Level {
 
 type goCbCoreLogger struct {
 	maxLevel atomic.Int32
+	dynamic  atomic.Bool
 }
 
 func (l *goCbCoreLogger) setMaxLevel(level gocbcore.LogLevel) {
@@ -257,7 +273,7 @@ func (l *goCbCoreLogger) setMaxLevel(level gocbcore.LogLevel) {
 }
 
 func (l *goCbCoreLogger) Log(level gocbcore.LogLevel, _ int, format string, v ...any) error {
-	if int32(level) > l.maxLevel.Load() {
+	if !l.dynamic.Load() && int32(level) > l.maxLevel.Load() {
 		return nil
 	}
 

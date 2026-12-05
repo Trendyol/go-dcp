@@ -27,14 +27,13 @@ import (
 )
 
 const (
-	cbAppLabelKey      = "app"
-	cbAppLabelVal      = "dcp-cb"
-	cbDeployLabelKey   = "deployment"
-	cbBlueDeployName   = "dcp-cb"
-	cbGreenDeployName  = "dcp-cb-green"
-	cbSinkName         = "event-sink"
-	cbConfigMapName    = "dcp-cb-config"
-	cbExpectedVBuckets = 1024
+	cbAppLabelKey     = "app"
+	cbAppLabelVal     = "dcp-cb"
+	cbDeployLabelKey  = "deployment"
+	cbBlueDeployName  = "dcp-cb"
+	cbGreenDeployName = "dcp-cb-green"
+	cbSinkName        = "event-sink"
+	cbConfigMapName   = "dcp-cb-config"
 )
 
 type cbPodState struct {
@@ -731,6 +730,7 @@ func dumpCBClusterDiagnostics(t *testing.T, cs *kubernetes.Clientset, metaAgent 
 
 type cbConvergenceSpec struct {
 	wantPods      int
+	wantVBuckets  int
 	wantRevCounts map[string]int
 	forbidPods    []string
 }
@@ -764,7 +764,7 @@ func checkCBClusterConverged(
 		}
 	}
 
-	ownerByVB := make(map[uint16]string, cbExpectedVBuckets)
+	ownerByVB := make(map[uint16]string, spec.wantVBuckets)
 	revCounts := make(map[string]int)
 	podNames := make([]string, 0, len(pods.Items))
 
@@ -796,8 +796,8 @@ func checkCBClusterConverged(
 		podNames = append(podNames, p.Name)
 	}
 
-	if len(ownerByVB) != cbExpectedVBuckets {
-		return nil, fmt.Sprintf("total owned vBuckets=%d want=%d", len(ownerByVB), cbExpectedVBuckets)
+	if len(ownerByVB) != spec.wantVBuckets {
+		return nil, fmt.Sprintf("total owned vBuckets=%d want=%d", len(ownerByVB), spec.wantVBuckets)
 	}
 	for rev, wantCnt := range spec.wantRevCounts {
 		if revCounts[rev] != wantCnt {
@@ -902,19 +902,29 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	srcAgent := cbEnv.connectAgent(t, srcBucket)
 	metaAgent := cbEnv.connectAgent(t, metaBucket)
 
+	snap, err := srcAgent.ConfigSnapshot()
+	if err != nil {
+		t.Fatalf("ConfigSnapshot for %s: %v", srcBucket, err)
+	}
+	expectedVBuckets, err := snap.NumVbuckets()
+	if err != nil || expectedVBuckets <= 0 {
+		t.Fatalf("NumVbuckets for %s: got %d, err=%v", srcBucket, expectedVBuckets, err)
+	}
+
 	ns := createTestNamespace(t, cs, "dcp-cb-mem")
 	deployEventSink(t, cs, ns)
 	createCBMembershipConfigMap(t, cs, ns, cbEnv, srcBucket, metaBucket, groupName)
 
 	allExpectedKeys := make([]string, 0, 1024)
 
-	// 1. Initial deployment: 2 replicas own all 1024 vBuckets cleanly with zero overlap.
+	// 1. Initial deployment: 2 replicas own all bucket vBuckets cleanly with zero overlap.
 	deployCBConsumerDeployment(t, cs, ns, cbBlueDeployName, 2, "v1")
 	pods := waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      2,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v1": 2},
 	}, 120*time.Second)
-	t.Logf("initial 2-pod couchbase membership converged: pods=%v", pods)
+	t.Logf("initial 2-pod couchbase membership converged (vBuckets=%d): pods=%v", expectedVBuckets, pods)
 
 	p1Keys := writeDocBatch(t, srcAgent, "p1", 0, 120, `{"phase":"initial"}`)
 	allExpectedKeys = append(allExpectedKeys, p1Keys...)
@@ -925,6 +935,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	scaleCBDeployment(t, cs, ns, cbBlueDeployName, 4)
 	pods = waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      4,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v1": 4},
 	}, 120*time.Second)
 	upBgKeys := bwUp.stop(t)
@@ -945,6 +956,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	delCancel()
 	pods = waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      4,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v1": 4},
 		forbidPods:    []string{victimGraceful},
 	}, 120*time.Second)
@@ -969,6 +981,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	crashCancel()
 	pods = waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      4,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v1": 4},
 		forbidPods:    []string{victimCrash},
 	}, 120*time.Second)
@@ -984,6 +997,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	scaleCBDeployment(t, cs, ns, cbBlueDeployName, 2)
 	pods = waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      2,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v1": 2},
 	}, 120*time.Second)
 	downBgKeys := bwDown.stop(t)
@@ -998,6 +1012,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	rolloutUpdateCBDeploymentRev(t, cs, ns, cbBlueDeployName, "v2")
 	pods = waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      2,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v2": 2},
 	}, 150*time.Second)
 	rolloutBgKeys := bwRollout.stop(t)
@@ -1014,6 +1029,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	deployCBConsumerDeployment(t, cs, ns, cbGreenDeployName, 2, "green")
 	coexistPods := waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      4,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"v2": 2, "green": 2},
 	}, 120*time.Second)
 	t.Logf("new deployment blue+green coexistence converged: pods=%v", coexistPods)
@@ -1026,6 +1042,7 @@ func TestK8sIntegration_CouchbaseMembership(t *testing.T) {
 	delDepCancel()
 	greenPods := waitForCBClusterConvergence(t, cs, metaAgent, ns, groupName, cbConvergenceSpec{
 		wantPods:      2,
+		wantVBuckets:  expectedVBuckets,
 		wantRevCounts: map[string]int{"green": 2},
 	}, 120*time.Second)
 	bgKeys := bwBG.stop(t)

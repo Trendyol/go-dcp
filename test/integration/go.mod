@@ -8,7 +8,7 @@ replace github.com/Trendyol/go-dcp => ../../.
 
 require (
 	github.com/Trendyol/go-dcp v0.0.0
-	github.com/couchbase/gocbcore/v10 v10.10.0
+	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/moby/moby/api v1.56.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 )

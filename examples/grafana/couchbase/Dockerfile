@@ -1,4 +1,4 @@
-FROM couchbase:7.6.5@sha256:9a967e108d415da65f650083acfbd9ea357250e1abafcfb4aa8114e22ed7d69e
+FROM couchbase:8.0.3@sha256:9b29f2302ec88ddf46b3004f55b3ab7dd48d8db3d18a00f0ae2c8c53283f755e
 
 COPY configure.sh /opt/couchbase
 RUN chmod +x /opt/couchbase/configure.sh

@@ -1,6 +1,7 @@
 package couchbase
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -600,5 +601,109 @@ func TestCollectionRegistry_CoverageEdgeBranches(t *testing.T) {
 	})
 	if _, active := evictReg.ActiveCollectionIDsMap()[88888]; !active {
 		t.Fatal("expected ApplyCollectionCreated to activate pre-cached collection 88888 even when !first")
+	}
+}
+
+func TestCollectionRegistry_SyncManifestRaceScopeHealingMinTombstoneAndScopeDeletedFilter(t *testing.T) {
+	allCfg := &config.Dcp{ScopeName: config.WildcardScopeName, CollectionNames: []string{config.WildcardCollectionName}}
+	baseManifest := &gocbcore.Manifest{
+		UID:    10,
+		Scopes: []gocbcore.ManifestScope{{UID: 0, Name: "_default"}},
+	}
+
+	// 1. Concurrent SyncManifest(UID=10) must NOT prune or tombstone scope/collection registered at UID=11.
+	reg, err := NewCollectionRegistry(allCfg, baseManifest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.RegisterScopeName(5, "billing", 11)
+	reg.RegisterCollectionMeta(5, 50, "invoices", 0, 12)
+	reg.SyncManifest(baseManifest) // stale UID=10 arriving before worker runs Apply*
+
+	reg.ApplyScopeCreated(models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 11, ScopeID: 5, Key: []byte("billing")},
+	})
+	reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 12, ScopeID: 5, CollectionID: 50, Key: []byte("invoices")},
+	})
+	if _, active := reg.ActiveCollectionIDsMap()[50]; !active {
+		t.Fatal("expected collection 50 (UID 12) to remain active after concurrent SyncManifest(UID 10)")
+	}
+	if sc, col := reg.ResolveCollection(50); sc != "billing" || col != "invoices" {
+		t.Fatalf("expected billing.invoices, got %s.%s", sc, col)
+	}
+
+	// 2. CreateCollection arriving before CreateScope heals both live and deleted scope names (never stuck at _default).
+	healReg, err := NewCollectionRegistry(allCfg, baseManifest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healReg.RegisterCollectionMeta(9, 42, "orders", 0, 15)
+	healReg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 15, ScopeID: 9, CollectionID: 42, Key: []byte("orders")},
+	})
+	// Before scope 9 arrives, read-time fallback is _default.
+	if sc, col := healReg.ResolveCollection(42); sc != "_default" || col != "orders" {
+		t.Fatalf("expected fallback _default.orders before CreateScope, got %s.%s", sc, col)
+	}
+	// Once scope 9 arrives, live collection 42 heals to analytics.orders.
+	healReg.ApplyScopeCreated(models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 14, ScopeID: 9, Key: []byte("analytics")},
+	})
+	if sc, col := healReg.ResolveCollection(42); sc != "analytics" || col != "orders" {
+		t.Fatalf("expected healed analytics.orders after CreateScope, got %s.%s", sc, col)
+	}
+
+	// Deleted collection created before scope name was known also heals when CreateScope arrives.
+	healReg.ApplyScopeDeleted(models.DcpScopeDeletion{
+		DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 20, ScopeID: 12},
+	})
+	healReg.RegisterCollectionMeta(12, 43, "legacy", 0, 18)
+	healReg.RegisterScopeName(12, "archive", 17)
+	if sc, col := healReg.ResolveCollection(43); sc != "archive" || col != "legacy" {
+		t.Fatalf("expected deleted collection to heal to archive.legacy, got %s.%s", sc, col)
+	}
+
+	// 3. Min-UID tombstone eviction: a fast vBucket reporting UID=50000 first must NOT jump evictedTombstoneMaxUID.
+	tombReg, err := NewCollectionRegistry(allCfg, &gocbcore.Manifest{UID: 1, Scopes: []gocbcore.ManifestScope{{UID: 0, Name: "_default"}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombReg.mu.Lock()
+	tombReg.putDeletedCollectionLocked(999999, CollectionMeta{ID: 999999, Name: "fast-vb"}, 50000)
+	for i := range maxDeletedTombstones {
+		id := uint32(100 + i)
+		tombReg.putDeletedCollectionLocked(id, CollectionMeta{ID: id, Name: "old"}, uint64(10+i))
+	}
+	evictedMax := tombReg.evictedTombstoneMaxUID
+	_, fastStillPresent := tombReg.deletedCollections[999999]
+	tombReg.mu.Unlock()
+	if evictedMax != 10 {
+		t.Fatalf("expected min-UID tombstone (10) evicted, got evictedTombstoneMaxUID=%d", evictedMax)
+	}
+	if !fastStillPresent {
+		t.Fatal("expected high-UID tombstone (50000) to be retained during min-UID eviction")
+	}
+
+	// 4. StreamFilterModeScope marks ScopeDeleted=true when target scope is dropped.
+	scopeCfg := &config.Dcp{ScopeName: "shop", CollectionNames: []string{config.WildcardCollectionName}}
+	scopeReg, err := NewCollectionRegistry(scopeCfg, &gocbcore.Manifest{
+		UID: 1,
+		Scopes: []gocbcore.ManifestScope{
+			{UID: 7, Name: "shop", Collections: []gocbcore.ManifestCollection{{UID: 70, Name: "items"}}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeReg.ApplyScopeDeleted(models.DcpScopeDeletion{
+		DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 2, ScopeID: 7},
+	})
+	filter := scopeReg.ActiveFilter()
+	if filter.Mode != StreamFilterModeScope || !filter.ScopeDeleted {
+		t.Fatalf("expected ScopeDeleted=true for dropped target scope, got %+v", filter)
+	}
+	if _, err := buildOpenStreamOptionsForFilter(filter, true); !errors.Is(err, gocbcore.ErrDCPStreamFilterEmpty) {
+		t.Fatalf("expected ErrDCPStreamFilterEmpty for deleted scope filter, got %v", err)
 	}
 }

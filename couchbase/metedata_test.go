@@ -379,3 +379,29 @@ func TestCBMetadata_SaveDoesNotAbortHealthyVBucketsAndUsesAtomicCreate(t *testin
 		t.Fatalf("expected 0 KV ops dispatched on canceled ctx, got %d", upsertCalls.Load())
 	}
 }
+
+func TestCBMetadata_LoadReturnsErrorWhenContextExpiresMidLoop(t *testing.T) {
+	restoreDocOps(t)
+
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeCouchbase,
+			Config: map[string]string{config.CouchbaseMetadataMaxConcurrencyConfig: "1"},
+		},
+		Checkpoint: config.Checkpoint{Timeout: 25 * time.Millisecond},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "grp"}},
+	}
+	meta := NewCBMetadata(&mockClient{GetNumVBucketsFunc: func() int { return 4 }}, cfg)
+
+	// First vBucket sleeps past checkpointTimeout and STILL returns nil (like asyncOp.Wait winning signal vs Done),
+	// so the loop breaks at vb 1 with loadCtx.Err() == DeadlineExceeded while eg.Wait() returns nil.
+	getXattrsFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ string) ([]byte, error) {
+		time.Sleep(40 * time.Millisecond)
+		return nil, gocbcore.ErrPathNotFound
+	}
+
+	state, _, err := meta.Load([]uint16{0, 1, 2, 3}, "b1")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded instead of truncated map, got state=%v err=%v", state, err)
+	}
+}

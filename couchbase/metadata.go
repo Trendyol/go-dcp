@@ -158,8 +158,10 @@ func (s *cbMetadata) Load(
 	eg, loadCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(s.maxConcurrency())
 
+	var loopErr error
 	for _, vbID := range vbIds {
-		if loadCtx.Err() != nil {
+		if err := loadCtx.Err(); err != nil {
+			loopErr = err
 			break
 		}
 		vb := vbID
@@ -200,6 +202,9 @@ func (s *cbMetadata) Load(
 
 	if err := eg.Wait(); err != nil {
 		return nil, false, err
+	}
+	if loopErr != nil {
+		return nil, false, loopErr
 	}
 
 	return state, exist.Load(), nil

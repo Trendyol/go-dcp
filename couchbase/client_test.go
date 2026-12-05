@@ -732,8 +732,11 @@ func TestClient_RollbackFailoverSeqNoAndNilAgentBranches(t *testing.T) {
 	if err := c.openStreamAttempt(context.Background(), 0, 0, 0, 0, 0, 0, nil, gocbcore.OpenStreamOptions{}, false); !errors.Is(err, errNilAgent) {
 		t.Fatalf("openStreamAttempt(nil) = %v", err)
 	}
-	if opts := c.buildOpenStreamOptions(map[uint32]string{1: "a"}); opts.FilterOptions != nil {
-		t.Fatalf("expected empty options without dcpAgent, got %+v", opts)
+	if opts, err := c.buildOpenStreamOptions(map[uint32]string{1: "a"}); err != nil || opts.FilterOptions != nil {
+		t.Fatalf("expected empty options without dcpAgent, got opts=%+v err=%v", opts, err)
+	}
+	if _, err := buildOpenStreamOptionsForFilter(StreamFilter{Mode: StreamFilterModeCollections}, true); !errors.Is(err, gocbcore.ErrDCPStreamFilterEmpty) {
+		t.Fatalf("expected ErrDCPStreamFilterEmpty for empty collections filter, got %v", err)
 	}
 	if opts, err := c.buildOpenStreamOptionsFromFilter(StreamFilter{Mode: StreamFilterModeScope, ScopeID: 5}); err != nil || opts.FilterOptions != nil {
 		t.Fatalf("unexpected filter opts without dcpAgent: opts=%+v err=%v", opts, err)
@@ -1052,5 +1055,23 @@ func TestClient_ConnectDcpConnectAndDocOpHelpers(t *testing.T) {
 	}
 	if cas, err := DeletePathsWithCas(context.Background(), nil, "", "", nil, nil, 7); err != nil || cas != 7 {
 		t.Fatalf("expected empty DeletePathsWithCas no-op (7, nil), got (%d, %v)", cas, err)
+	}
+
+	// GetVBucketSeqNosWithContext does not spin-retry ErrCollectionNotFound / ErrScopeNotFound.
+	for _, missingErr := range []error{gocbcore.ErrCollectionNotFound, gocbcore.ErrScopeNotFound} {
+		var attempts atomic.Int32
+		cli := NewClient(&config.Dcp{}).(*client)
+		cli.vbSeqNosRetryDelay = time.Millisecond
+		cli.vbSeqNosAttemptFn = func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+			attempts.Add(1)
+			return nil, missingErr
+		}
+		_, err := cli.GetVBucketSeqNosWithContext(context.Background(), true)
+		if !errors.Is(err, missingErr) {
+			t.Fatalf("expected %v, got %v", missingErr, err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 attempt for %v without spin-retry, got %d", missingErr, attempts.Load())
+		}
 	}
 }

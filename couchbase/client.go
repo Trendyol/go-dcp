@@ -969,6 +969,10 @@ func isNonRetryableVBSeqNosErr(err error) bool {
 		errors.Is(err, gocbcore.ErrCollectionsUnsupported)
 }
 
+func isManifestMissingErr(err error) bool {
+	return errors.Is(err, gocbcore.ErrCollectionNotFound) || errors.Is(err, gocbcore.ErrScopeNotFound)
+}
+
 func (s *client) fetchNodeVBucketSeqNos(
 	ctx context.Context,
 	dcpAgent *gocbcore.DCPAgent,
@@ -1091,6 +1095,7 @@ func (s *client) GetVBucketSeqNosWithContext(
 		delay = vbSeqNosRetryBaseDelay
 	}
 
+	manifestSynced := false
 	for {
 		var (
 			seqNos *wrapper.ConcurrentSwissMap[uint16, uint64]
@@ -1103,6 +1108,17 @@ func (s *client) GetVBucketSeqNosWithContext(
 		}
 		if err == nil {
 			return seqNos, nil
+		}
+		if awareCollection && isManifestMissingErr(err) {
+			reg := s.getCollectionRegistry()
+			if !manifestSynced && reg != nil && s.getDcpAgent() != nil {
+				manifestSynced = true
+				if manifest, mErr := s.GetCollectionManifest(); mErr == nil {
+					reg.SyncManifest(manifest)
+					continue
+				}
+			}
+			return nil, err
 		}
 		if ctx.Err() != nil || isNonRetryableVBSeqNosErr(err) {
 			if ctx.Err() != nil {
@@ -1371,31 +1387,29 @@ func (s *client) openStreamAttempt(
 					needsStreamCleanup.Store(true)
 					cbErr = fmt.Errorf("empty failover logs returned on open stream for vbID %d", vbID)
 				} else {
-					if retirer, ok := observer.(failoverAncestorRetirer); ok && len(entries) > 1 {
-						retirer.retireFailoverAncestors(entries[1:])
+					openRes := StreamOpenResult{
+						VbID:        vbID,
+						VbUUID:      entries[0].VbUUID,
+						SeqNo:       seqNo,
+						LatestSeqNo: latestSeqNo,
+						RolledBack:  rolledBack,
+						FailoverLog: entries,
 					}
-					applied := true
 					if hasBinder {
-						applied = binder.setVbUUIDForAttempt(attemptGen, entries[0].VbUUID)
+						if !binder.applyStreamOpenForAttempt(attemptGen, entries, openRes) {
+							needsStreamCleanup.Store(true)
+							cbErr = context.Canceled
+						}
 					} else {
+						if retirer, ok := observer.(failoverAncestorRetirer); ok && len(entries) > 1 {
+							retirer.retireFailoverAncestors(entries[1:])
+						}
 						observer.SetVbUUID(entries[0].VbUUID)
-					}
-					if !applied {
-						needsStreamCleanup.Store(true)
-						cbErr = context.Canceled
-					} else {
 						if flAware, ok := observer.(FailoverLogAware); ok {
 							flAware.SetFailoverLog(entries)
 						}
 						if openAware, ok := observer.(StreamOpenAware); ok {
-							openAware.OnStreamOpen(StreamOpenResult{
-								VbID:        vbID,
-								VbUUID:      entries[0].VbUUID,
-								SeqNo:       seqNo,
-								LatestSeqNo: latestSeqNo,
-								RolledBack:  rolledBack,
-								FailoverLog: entries,
-							})
+							openAware.OnStreamOpen(openRes)
 						}
 					}
 				}
@@ -1442,21 +1456,20 @@ func (s *client) cleanupAbortedOpenAttempt(
 	}
 }
 
-func (s *client) buildOpenStreamOptions(collectionIDs map[uint32]string) gocbcore.OpenStreamOptions {
+func (s *client) buildOpenStreamOptions(collectionIDs map[uint32]string) (gocbcore.OpenStreamOptions, error) {
 	dcpAgent := s.getDcpAgent()
 	if dcpAgent == nil || !dcpAgent.HasCollectionsSupport() {
-		return gocbcore.OpenStreamOptions{}
+		return gocbcore.OpenStreamOptions{}, nil
 	}
 
 	ids := make([]uint32, 0, len(collectionIDs))
 	for id := range collectionIDs {
 		ids = append(ids, id)
 	}
-	opts, _ := s.buildOpenStreamOptionsFromFilter(StreamFilter{
+	return s.buildOpenStreamOptionsFromFilter(StreamFilter{
 		Mode:          StreamFilterModeCollections,
 		CollectionIDs: ids,
 	})
-	return opts
 }
 
 func (s *client) buildOpenStreamOptionsFromFilter(filter StreamFilter) (gocbcore.OpenStreamOptions, error) {
@@ -1476,6 +1489,9 @@ func buildOpenStreamOptionsForFilter(filter StreamFilter, hasCollections bool) (
 	case StreamFilterModeBucket:
 		// Nil FilterOptions streams every scope and collection in the bucket.
 	case StreamFilterModeScope:
+		if filter.ScopeDeleted {
+			return gocbcore.OpenStreamOptions{}, gocbcore.ErrDCPStreamFilterEmpty
+		}
 		openStreamOptions.FilterOptions = &gocbcore.OpenStreamFilterOptions{ScopeID: filter.ScopeID}
 	case StreamFilterModeCollections:
 		if len(filter.CollectionIDs) == 0 {
@@ -1648,7 +1664,11 @@ func (s *client) OpenStreamWithContext(
 	if s.getDcpAgent() == nil {
 		return errNilAgent
 	}
-	return s.openStreamWithOptions(ctx, vbID, s.buildOpenStreamOptions(collectionIDs), offset, observer)
+	opts, err := s.buildOpenStreamOptions(collectionIDs)
+	if err != nil {
+		return err
+	}
+	return s.openStreamWithOptions(ctx, vbID, opts, offset, observer)
 }
 
 func (s *client) OpenStreamWithFilter(

@@ -1395,3 +1395,94 @@ func TestObserver_SubSecondCASRollbackLatestSeqNoAndAttemptInvalidation(t *testi
 		t.Fatalf("expected invalidated attempt End to be dropped, got %d end calls", endCalls.Load())
 	}
 }
+
+func TestObserver_PostEndTimeControlEventsDroppedAndAttemptIsolation(t *testing.T) {
+	// 1. After EndTime is reached, SeqNoAdvanced, system events, and OSO snapshots must be dropped
+	// so checkpoints never advance past undelivered events while async CloseStream is in flight.
+	endTime := time.Unix(100, 0)
+	var received []any
+	var endTimeHit atomic.Int32
+	cfg := &config.Dcp{
+		Dcp:                config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &endTime},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+	}
+	obs := NewObserver(cfg, 0, 1000, func(args models.ListenerArgs) {
+		received = append(received, args.Event)
+	}, func(models.DcpStreamEndContext) {}, map[uint32]string{}, tracing.NewTracerComponent()).(*observer)
+	obs.SetEndTimeReachedHandler(func(uint16) { endTimeHit.Add(1) })
+
+	attempt1, gen1 := obs.bindStreamAttempt()
+	if !obs.applyStreamOpenForAttempt(gen1, []gocbcore.FailoverEntry{{VbUUID: 11, SeqNo: 0}}, StreamOpenResult{VbID: 0, VbUUID: 11}) {
+		t.Fatal("expected attempt1 open to apply")
+	}
+	attempt1.SnapshotMarker(gocbcore.DcpSnapshotMarker{VbID: 0, StartSeqNo: 1, EndSeqNo: 200})
+	// Mutation at seqNo 101 > EndTime triggers endTimeReached without advancing offset.
+	attempt1.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 101, Cas: uint64(endTime.Add(time.Second).UnixNano())})
+	if endTimeHit.Load() != 1 {
+		t.Fatalf("expected endTimeReached handler called once, got %d", endTimeHit.Load())
+	}
+	countAtEnd := len(received)
+
+	attempt1.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 0, SeqNo: 150})
+	attempt1.CreateScope(gocbcore.DcpScopeCreation{VbID: 0, SeqNo: 151, ScopeID: 2, Key: []byte("s")})
+	attempt1.CreateCollection(gocbcore.DcpCollectionCreation{VbID: 0, SeqNo: 152, ScopeID: 2, CollectionID: 9, Key: []byte("c")})
+	attempt1.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotStart})
+	if len(received) != countAtEnd {
+		t.Fatalf("expected all post-EndTime control/system/OSO events dropped, got %d extra events", len(received)-countAtEnd)
+	}
+
+	// 2. Closed observer must not fire notifyEndTimeReached.
+	var closedHit atomic.Int32
+	obsClosed := NewObserver(cfg, 0, 100, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {}, map[uint32]string{}, tracing.NewTracerComponent()).(*observer)
+	obsClosed.SetEndTimeReachedHandler(func(uint16) { closedHit.Add(1) })
+	obsClosed.Close()
+	obsClosed.notifyEndTimeReached()
+	if closedHit.Load() != 0 {
+		t.Fatalf("expected closed observer not to invoke endTimeReachedHandler, got %d", closedHit.Load())
+	}
+
+	// 3. Stale applyStreamOpenForAttempt must NOT retire active branch ancestors or invoke streamOpenHandler.
+	var openHandlerCalls atomic.Int32
+	obs2 := NewObserver(&config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: false}}, 0, 100,
+		func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {}, map[uint32]string{}, tracing.NewTracerComponent()).(*observer)
+	obs2.SetStreamOpenHandler(func(StreamOpenResult) { openHandlerCalls.Add(1) })
+
+	_, staleGen := obs2.bindStreamAttempt()
+	_, activeGen := obs2.bindStreamAttempt()
+	if !obs2.applyStreamOpenForAttempt(activeGen, []gocbcore.FailoverEntry{{VbUUID: 100, SeqNo: 0}}, StreamOpenResult{VbID: 0, VbUUID: 100}) {
+		t.Fatal("expected activeGen to apply")
+	}
+	// Late stale callback carries [200, 100] (listing active branch 100 as an ancestor).
+	if obs2.applyStreamOpenForAttempt(staleGen, []gocbcore.FailoverEntry{{VbUUID: 200, SeqNo: 50}, {VbUUID: 100, SeqNo: 0}}, StreamOpenResult{VbID: 0, VbUUID: 200}) {
+		t.Fatal("expected staleGen applyStreamOpenForAttempt to return false")
+	}
+	if openHandlerCalls.Load() != 1 {
+		t.Fatalf("expected streamOpenHandler called only once for activeGen, got %d", openHandlerCalls.Load())
+	}
+	// Active branch 100 must NOT be retired; persistence watermark must advance cleanly.
+	obs2.SetPersistSeqNoWithUUID(100, 77)
+	if got := obs2.persistSeqNoAtomic.Load(); got != 77 {
+		t.Fatalf("expected persistSeqNo=77 for active branch 100, got %d (branch falsely retired)", got)
+	}
+
+	// 4. Aborted attempt's OSO state does NOT leak into reopened attempt even when synthetic End is skipped.
+	var attempt2Events []models.ListenerArgs
+	obs3 := NewObserver(&config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}, 0, 100,
+		func(args models.ListenerArgs) { attempt2Events = append(attempt2Events, args) },
+		func(models.DcpStreamEndContext) {}, map[uint32]string{}, tracing.NewTracerComponent()).(*observer)
+	a1, g1 := obs3.bindStreamAttempt()
+	obs3.applyStreamOpenForAttempt(g1, []gocbcore.FailoverEntry{{VbUUID: 1, SeqNo: 0}}, StreamOpenResult{VbID: 0, VbUUID: 1})
+	a1.OSOSnapshot(gocbcore.DcpOSOSnapshot{VbID: 0, SnapshotType: models.OSOSnapshotStart})
+	a1.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 99})
+	// Abort attempt 1 without End resetting OSO state (synthetic End is dropped because gen incremented).
+	obs3.invalidateStreamAttempt(g1)
+	a1.End(gocbcore.DcpStreamEnd{VbID: 0}, gocbcore.ErrRequestCanceled)
+
+	attempt2Events = nil
+	a2, g2 := obs3.bindStreamAttempt()
+	obs3.applyStreamOpenForAttempt(g2, []gocbcore.FailoverEntry{{VbUUID: 2, SeqNo: 0}}, StreamOpenResult{VbID: 0, VbUUID: 2})
+	a2.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 0, SeqNo: 10})
+	if len(attempt2Events) != 1 || attempt2Events[0].InOSOSnapshot {
+		t.Fatalf("expected clean non-OSO SeqNoAdvanced on reopened attempt 2, got %+v", attempt2Events)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -55,12 +56,85 @@ type server struct {
 	grpcServer *grpc.Server
 	handler    *Handler
 	sessions   map[*bidiSession]struct{}
+	conns      map[string]net.Conn
 	tlsConfig  *tls.Config
 	tlsOpts    config.RPCTLS
 	port       int
 	mu         sync.Mutex
+	connsMu    sync.Mutex
 	wg         sync.WaitGroup
 	stopping   atomic.Bool
+}
+
+type connTrackingListener struct {
+	net.Listener
+	srv *server
+}
+
+type trackedConn struct {
+	net.Conn
+	srv       *server
+	key       string
+	closeOnce sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.srv.untrackConn(c.key, c)
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+func (l *connTrackingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if addr := c.RemoteAddr(); addr != nil {
+		key := addr.String()
+		tc := &trackedConn{Conn: c, srv: l.srv, key: key}
+		l.srv.trackConn(key, tc)
+		return tc, nil
+	}
+	return c, nil
+}
+
+func (s *server) trackConn(key string, c net.Conn) {
+	s.connsMu.Lock()
+	if s.conns == nil {
+		s.conns = make(map[string]net.Conn)
+	}
+	s.conns[key] = c
+	s.connsMu.Unlock()
+}
+
+func (s *server) untrackConn(key string, c net.Conn) {
+	s.connsMu.Lock()
+	if s.conns[key] == c {
+		delete(s.conns, key)
+	}
+	s.connsMu.Unlock()
+}
+
+func (s *server) lookupConnCancel(ctx context.Context) context.CancelFunc {
+	if ctx == nil {
+		return nil
+	}
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.Addr == nil {
+		return nil
+	}
+	s.connsMu.Lock()
+	conn := s.conns[p.Addr.String()]
+	s.connsMu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	return func() {
+		_ = conn.Close()
+	}
 }
 
 type Handler struct {
@@ -372,7 +446,7 @@ func (s *server) Session(stream grpc.ServerStream) error {
 
 	sess := newBidiSession(
 		stream,
-		nil,
+		s.lookupConnCancel(stream.Context()),
 		func(cur *bidiSession, req *sessionMessage) *sessionMessage {
 			return s.handleStreamRequest(cur, req, &stateMu, &registeredService)
 		},
@@ -429,11 +503,12 @@ func (s *server) Listen() {
 	grpcServer := grpc.NewServer(grpcOpts...)
 	grpcServer.RegisterService(&serviceDiscoveryServiceDesc, s)
 
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.port))
+	rawListener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.port))
 	if err != nil {
 		logger.Log.Error("error while listening rpc server", "error", err)
 		panic(err)
 	}
+	listener := &connTrackingListener{Listener: rawListener, srv: s}
 
 	s.mu.Lock()
 	if s.stopping.Load() {
@@ -470,9 +545,15 @@ func (s *server) Shutdown() {
 	}
 	s.mu.Unlock()
 
+	var closeWg sync.WaitGroup
 	for _, sess := range activeSessions {
-		sess.closeWithNotify(errServerShutdown)
+		closeWg.Add(1)
+		go func(cur *bidiSession) {
+			defer closeWg.Done()
+			cur.closeWithNotify(errServerShutdown)
+		}(sess)
 	}
+	closeWg.Wait()
 
 	if grpcServer != nil {
 		grpcServer.Stop()
@@ -485,6 +566,7 @@ func NewServer(port int, myIdentity *models.Identity, serviceDiscovery ServiceDi
 	s := &server{
 		port:     port,
 		sessions: make(map[*bidiSession]struct{}),
+		conns:    make(map[string]net.Conn),
 		handler: &Handler{
 			port:             port,
 			myIdentity:       myIdentity,
@@ -569,7 +651,11 @@ func (sc *streamClient) requestContext(baseCtx context.Context, req *sessionMess
 }
 
 func (sc *streamClient) Ping() error {
-	return sc.request(&sessionMessage{
+	return sc.PingContext(context.Background())
+}
+
+func (sc *streamClient) PingContext(ctx context.Context) error {
+	return sc.requestContext(ctx, &sessionMessage{
 		Kind: messageKindPingRequest,
 		From: sc.myIdentity,
 	}, "Ping")

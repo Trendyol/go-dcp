@@ -953,3 +953,115 @@ func TestCBMembership_CasGuardedPruneAbortsOnCasMismatchChunksAndForceFullRebala
 		t.Fatal("expected MembershipChanged event after forced rebalance")
 	}
 }
+
+func TestCBMembership_ForceRebalanceOrderingJoinTimeChangeAndCasBackoff(t *testing.T) {
+	origCreate := createPathFn
+	origGet := getDocumentFn
+	origDel := deletePathsWithCasFn
+	t.Cleanup(func() {
+		createPathFn = origCreate
+		getDocumentFn = origGet
+		deletePathsWithCasFn = origDel
+	})
+
+	bus := EventBus.New()
+	modelsCh := make(chan *membership.Model, 8)
+	if err := bus.Subscribe(helpers.MembershipChangedBusEventName, func(m *membership.Model) {
+		modelsCh <- m
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	id := "self-node"
+	cbm := &cbMembership{
+		client:           &mockClient{},
+		bus:              bus,
+		config:           &config.Dcp{},
+		membershipConfig: &config.CouchbaseMembership{Timeout: time.Second, HeartbeatInterval: time.Second, HeartbeatToleranceDuration: 2 * time.Second, MonitorInterval: time.Minute},
+		id:               []byte(id),
+		instanceAll:      []byte("all"),
+		scopeName:        "_default",
+		collectionName:   "_default",
+		stopCh:           make(chan struct{}),
+		triggerMonitorCh: make(chan struct{}, 1),
+		infoChan:         make(chan struct{}),
+	}
+
+	// 1. heartbeat() must set forceRebalance=true BEFORE registerSelf() runs.
+	var forceSeenDuringRegister bool
+	callIdx := 0
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _ []byte, _ []byte, _ memd.SubdocDocFlag) error {
+		callIdx++
+		if callIdx == 1 {
+			return gocbcore.ErrPathNotFound
+		}
+		forceSeenDuringRegister = cbm.forceRebalance.Load()
+		return nil
+	}
+	cbm.heartbeat()
+	if !forceSeenDuringRegister {
+		t.Fatal("expected forceRebalance=true BEFORE registerSelf() writes to Couchbase")
+	}
+
+	// 2. monitor() must NOT skip on matching CAS when forceRebalance=true.
+	now := time.Now().UnixNano()
+	docBytes, _ := sonic.Marshal(map[string]Instance{
+		id: {HeartbeatTime: now, ClusterJoinTime: 1000, AssignmentStrategy: config.VBucketAssignmentConsistent},
+	})
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: docBytes, Cas: 77}, nil
+	}
+	cbm.setInfo(&membership.Model{MemberNumber: 1, TotalMembers: 1, MemberID: id, MemberIDs: []string{id}, AssignmentStrategy: config.VBucketAssignmentConsistent})
+	cbm.lastIndexCas = 77
+	cbm.earliestExpiryNano = now + int64(time.Hour)
+	cbm.lastFullCheck = time.Now()
+	cbm.forceRebalance.Store(true)
+
+	cbm.monitor()
+	select {
+	case m := <-modelsCh:
+		if !m.ForceFullRebalance {
+			t.Fatalf("expected forced rebalance bypassing CAS fast-path, got %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("monitor() wrongly skipped via CAS fast-path while forceRebalance=true")
+	}
+
+	// 3. Changing self ClusterJoinTime forces ForceFullRebalance=true even if flag is false.
+	cbm.forceRebalance.Store(false)
+	doc2, _ := sonic.Marshal(map[string]Instance{
+		id: {HeartbeatTime: now, ClusterJoinTime: 2000, AssignmentStrategy: config.VBucketAssignmentConsistent},
+	})
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: doc2, Cas: 78}, nil
+	}
+	cbm.monitor()
+	select {
+	case m := <-modelsCh:
+		if !m.ForceFullRebalance {
+			t.Fatalf("expected ForceFullRebalance=true when self ClusterJoinTime changed, got %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected MembershipChanged event on self ClusterJoinTime change")
+	}
+
+	// 4. ErrCasMismatch during dead-member pruning backs off instead of zero-delay spinning.
+	deadDoc, _ := sonic.Marshal(map[string]Instance{
+		id:          {HeartbeatTime: now, ClusterJoinTime: 2000, AssignmentStrategy: config.VBucketAssignmentConsistent},
+		"dead-peer": {HeartbeatTime: now - int64(time.Minute), ClusterJoinTime: 1, AssignmentStrategy: config.VBucketAssignmentConsistent},
+	})
+	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+		return &gocbcore.GetResult{Value: deadDoc, Cas: 79}, nil
+	}
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
+		return 0, gocbcore.ErrCasMismatch
+	}
+	start := time.Now()
+	cbm.monitor()
+	if elapsed := time.Since(start); elapsed < pruneCasBackoffBase {
+		t.Fatalf("expected ErrCasMismatch prune retry to back off >= %v, took %v", pruneCasBackoffBase, elapsed)
+	}
+	if cbm.pruneCasRetries != 1 {
+		t.Fatalf("expected pruneCasRetries=1, got %d", cbm.pruneCasRetries)
+	}
+}

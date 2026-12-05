@@ -103,6 +103,14 @@ type contextReconnector interface {
 	ReconnectContext(ctx context.Context) error
 }
 
+type contextPinger interface {
+	PingContext(ctx context.Context) error
+}
+
+type contextRegisterer interface {
+	RegisterContext(ctx context.Context) error
+}
+
 type streamDisconnector interface {
 	Disconnect() error
 }
@@ -182,8 +190,11 @@ type serviceDiscovery struct {
 	termCancel           context.CancelFunc
 	leaderOpCtx          context.Context
 	leaderOpCancel       context.CancelFunc
+	heartbeatCtx         context.Context
+	heartbeatCancel      context.CancelFunc
 	barrierCh            chan struct{}
 	barrierMemberIDs     []string
+	barrierMemberKeys    []string
 	barrierExpectedPeers []string
 	peerReleasedEpochs   map[string]uint64
 	barrierEpoch         uint64
@@ -239,6 +250,45 @@ func (s *serviceDiscovery) rotateLeaderOpCtx() {
 	if prev != nil {
 		prev()
 	}
+}
+
+func (s *serviceDiscovery) currentHeartbeatCtx() context.Context {
+	s.opCtxMu.Lock()
+	ctx := s.heartbeatCtx
+	s.opCtxMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func combineContexts(primary, secondary context.Context) (context.Context, context.CancelFunc) {
+	if primary == nil {
+		primary = context.Background()
+	}
+	if secondary == nil || secondary == context.Background() || secondary == primary {
+		return primary, func() {}
+	}
+	ctx, cancel := context.WithCancel(primary)
+	stop := context.AfterFunc(secondary, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func pingClient(ctx context.Context, cli Client) error {
+	if p, ok := cli.(contextPinger); ok {
+		return p.PingContext(ctx)
+	}
+	return cli.Ping()
+}
+
+func registerClient(ctx context.Context, cli Client) error {
+	if r, ok := cli.(contextRegisterer); ok {
+		return r.RegisterContext(ctx)
+	}
+	return cli.Register()
 }
 
 func (s *serviceDiscovery) SetSelfIdentity(name string) {
@@ -364,7 +414,7 @@ func (s *serviceDiscovery) resetFollowerSessionState(forceFull bool) {
 	s.barrierEpoch = 0
 	s.publishedEpoch = 0
 	s.barrierReadyEpoch = 0
-	s.barrierMemberIDs = nil
+	s.barrierMemberKeys = nil
 	s.notifyBarrierWaitersLocked()
 	s.barrierMu.Unlock()
 }
@@ -397,6 +447,9 @@ func (s *serviceDiscovery) DontBeLeader() {
 	if wasLeader {
 		s.forceFullRebalance.Store(true)
 	}
+	s.barrierMu.Lock()
+	s.barrierMemberKeys = nil
+	s.barrierMu.Unlock()
 	s.resetRoleBarrierState()
 }
 
@@ -468,14 +521,25 @@ func (s *serviceDiscovery) RemoveLeader() {
 }
 
 func (s *serviceDiscovery) reassignLeaderService(leader *Service) error {
+	return s.reassignLeaderServiceCtx(context.Background(), leader)
+}
+
+func (s *serviceDiscovery) reassignLeaderServiceCtx(baseCtx context.Context, leader *Service) error {
 	if leader == nil || leader.Client == nil {
 		return errors.New("leader is not assigned")
+	}
+	if baseCtx != nil {
+		if err := baseCtx.Err(); err != nil {
+			return err
+		}
 	}
 	if s.getLeader() != leader || s.amILeader.Load() {
 		return errors.New("leader assignment changed")
 	}
 
-	opCtx := s.currentLeaderOpCtx()
+	opCtx, cancelOp := combineContexts(s.currentLeaderOpCtx(), baseCtx)
+	defer cancelOp()
+
 	var err error
 	if reconnector, ok := leader.Client.(contextReconnector); ok {
 		err = reconnector.ReconnectContext(opCtx)
@@ -484,6 +548,10 @@ func (s *serviceDiscovery) reassignLeaderService(leader *Service) error {
 	}
 	if err != nil {
 		return err
+	}
+	if opCtx.Err() != nil {
+		_ = leader.Client.Close()
+		return opCtx.Err()
 	}
 	if s.getLeader() != leader || s.amILeader.Load() {
 		_ = leader.Client.Close()
@@ -495,10 +563,10 @@ func (s *serviceDiscovery) reassignLeaderService(leader *Service) error {
 	// full rebalance (reloading peer-advanced checkpoints without saving stale offsets).
 	s.resetFollowerSessionState(true)
 
-	if err := leader.Client.Register(); err != nil {
+	if err := registerClient(opCtx, leader.Client); err != nil {
 		// Never leave a live unregistered gRPC stream open: subsequent Ping()
 		// calls would succeed while the leader has no record of this follower.
-		if s.getLeader() != leader || s.amILeader.Load() {
+		if opCtx.Err() != nil || s.getLeader() != leader || s.amILeader.Load() {
 			_ = leader.Client.Close()
 		} else if disc, ok := leader.Client.(streamDisconnector); ok {
 			_ = disc.Disconnect()
@@ -515,26 +583,57 @@ func (s *serviceDiscovery) ReassignLeader() error {
 }
 
 func (s *serviceDiscovery) checkLeaderAndServices() {
-	if leader := s.getLeader(); leader != nil && leader.Client != nil {
-		if s.amILeader.Load() {
-			s.RemoveLeader()
-		} else if err := leader.Client.Ping(); err != nil {
-			// Skip reconnect if leadership already changed while Ping was in flight.
-			if s.getLeader() == leader && !s.amILeader.Load() {
-				logger.Log.Error("leader is down, health check failed for leader")
+	s.checkLeaderAndServicesCtx(s.currentHeartbeatCtx())
+}
 
-				if err := s.reassignLeaderService(leader); err != nil {
-					// Retain s.leaderService while still following this leader so subsequent
-					// heartbeat ticks keep retrying instead of permanently orphaning the follower.
-					logger.Log.Warn("failed to reconnect to leader, will retry on next heartbeat", "leader", leader.Name, "error", err)
-				} else if s.getLeader() != leader || s.amILeader.Load() {
-					// Leadership changed while Reconnect/Register was in flight; close stale client.
-					_ = leader.Client.Close()
-				}
-			}
-		}
+func (s *serviceDiscovery) checkLeaderAndServicesCtx(hbCtx context.Context) {
+	if hbCtx == nil {
+		hbCtx = context.Background()
 	}
+	if hbCtx.Err() != nil {
+		return
+	}
+	s.checkLeaderHealthCtx(hbCtx)
+	if hbCtx.Err() != nil {
+		return
+	}
+	s.checkFollowerServicesCtx(hbCtx)
+}
 
+func (s *serviceDiscovery) checkLeaderHealthCtx(hbCtx context.Context) {
+	leader := s.getLeader()
+	if leader == nil || leader.Client == nil {
+		return
+	}
+	if s.amILeader.Load() {
+		s.RemoveLeader()
+		return
+	}
+	pingCtx, cancelPing := combineContexts(s.currentLeaderOpCtx(), hbCtx)
+	err := pingClient(pingCtx, leader.Client)
+	cancelPing()
+	if hbCtx.Err() != nil || err == nil {
+		return
+	}
+	// Skip reconnect if leadership already changed while Ping was in flight.
+	if s.getLeader() != leader || s.amILeader.Load() {
+		return
+	}
+	logger.Log.Error("leader is down, health check failed for leader")
+	if err := s.reassignLeaderServiceCtx(hbCtx, leader); err != nil {
+		if hbCtx.Err() != nil {
+			return
+		}
+		// Retain s.leaderService while still following this leader so subsequent
+		// heartbeat ticks keep retrying instead of permanently orphaning the follower.
+		logger.Log.Warn("failed to reconnect to leader, will retry on next heartbeat", "leader", leader.Name, "error", err)
+	} else if s.getLeader() != leader || s.amILeader.Load() {
+		// Leadership changed while Reconnect/Register was in flight; close stale client.
+		_ = leader.Client.Close()
+	}
+}
+
+func (s *serviceDiscovery) checkFollowerServicesCtx(hbCtx context.Context) {
 	// Snapshot services before issuing network Ping RPCs so Range is never held across network I/O.
 	type namedService struct {
 		name    string
@@ -545,17 +644,40 @@ func (s *serviceDiscovery) checkLeaderAndServices() {
 		snapshot = append(snapshot, namedService{name: name, service: service})
 		return true
 	})
+	if len(snapshot) == 0 {
+		return
+	}
 
+	sem := make(chan struct{}, min(len(snapshot), maxBroadcastConcurrency))
+	var wg sync.WaitGroup
 	for _, item := range snapshot {
+		if hbCtx.Err() != nil {
+			break
+		}
 		if item.service == nil || item.service.Client == nil {
 			s.removeIfSame(item.name, item.service)
 			continue
 		}
-		if err := item.service.Client.Ping(); err != nil {
-			s.removeIfSame(item.name, item.service)
-			logger.Log.Debug("client disconnected", "client", item.name)
+		select {
+		case sem <- struct{}{}:
+		case <-hbCtx.Done():
+			wg.Wait()
+			return
 		}
+		wg.Add(1)
+		go func(cur namedService) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := pingClient(hbCtx, cur.service.Client); err != nil {
+				if hbCtx.Err() != nil {
+					return
+				}
+				s.removeIfSame(cur.name, cur.service)
+				logger.Log.Debug("client disconnected", "client", cur.name)
+			}
+		}(item)
 	}
+	wg.Wait()
 }
 
 func (s *serviceDiscovery) StartHeartbeat() {
@@ -566,9 +688,14 @@ func (s *serviceDiscovery) StartHeartbeat() {
 	}
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
+	hbCtx, hbCancel := context.WithCancel(context.Background())
 	s.heartbeatStopCh = stopCh
 	s.heartbeatDoneCh = doneCh
 	interval := s.heartbeatInterval
+	s.opCtxMu.Lock()
+	s.heartbeatCtx = hbCtx
+	s.heartbeatCancel = hbCancel
+	s.opCtxMu.Unlock()
 	s.mu.Unlock()
 
 	go func() {
@@ -581,7 +708,7 @@ func (s *serviceDiscovery) StartHeartbeat() {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				s.checkLeaderAndServices()
+				s.checkLeaderAndServicesCtx(hbCtx)
 			}
 		}
 	}()
@@ -593,8 +720,15 @@ func (s *serviceDiscovery) StopHeartbeat() {
 	doneCh := s.heartbeatDoneCh
 	s.heartbeatStopCh = nil
 	s.heartbeatDoneCh = nil
+	s.opCtxMu.Lock()
+	hbCancel := s.heartbeatCancel
+	s.heartbeatCancel = nil
+	s.opCtxMu.Unlock()
 	s.mu.Unlock()
 
+	if hbCancel != nil {
+		hbCancel()
+	}
 	s.rotateLeaderOpCtx()
 
 	if stopCh != nil {
@@ -702,13 +836,25 @@ func (s *serviceDiscovery) updateLeaderTopology(
 	expectedFollowers []string,
 	hasLegacy bool,
 ) (satisfied bool, applied bool) {
+	return s.updateLeaderTopologyWithKeys(term, epoch, memberIDs, nil, expectedFollowers, hasLegacy)
+}
+
+func (s *serviceDiscovery) updateLeaderTopologyWithKeys(
+	term uint64,
+	epoch uint64,
+	memberIDs []string,
+	memberKeys []string,
+	expectedFollowers []string,
+	hasLegacy bool,
+) (satisfied bool, applied bool) {
 	s.barrierMu.Lock()
 	if !s.isLeaderTermCurrent(term) {
 		s.barrierMu.Unlock()
 		return false, false
 	}
 	if s.barrierEpoch != epoch {
-		departed := membership.HasDepartedMember(s.barrierMemberIDs, memberIDs)
+		departed := membership.HasDepartedMember(s.barrierMemberIDs, memberIDs) ||
+			(len(memberKeys) > 0 && membership.HasDepartedMember(s.barrierMemberKeys, memberKeys))
 		if departed {
 			s.barrierHasDeparture = true
 			s.barrierDepartureAt = time.Now()
@@ -724,6 +870,9 @@ func (s *serviceDiscovery) updateLeaderTopology(
 			}
 		}
 		s.barrierMemberIDs = slices.Clone(memberIDs)
+		if len(memberKeys) > 0 {
+			s.barrierMemberKeys = slices.Clone(memberKeys)
+		}
 		s.barrierEpoch = epoch
 		s.barrierReadyEpoch = 0
 		s.selfReleasedEpoch = 0
@@ -950,10 +1099,16 @@ func (s *serviceDiscovery) monitorStep() {
 	if !s.isLeaderTermCurrent(term) {
 		return
 	}
+	memberKeys := make([]string, 0, len(svcs)+1)
+	memberKeys = append(memberKeys, selfName)
+	for _, svc := range svcs {
+		memberKeys = append(memberKeys, fmt.Sprintf("%s@%d", svc.Name, svc.ClusterJoinTime))
+	}
+	slices.Sort(memberKeys)
 
 	effectiveStrategy, hasLegacy := s.negotiateStrategy(svcs)
 	epoch := membership.ComputeTopologyEpoch(effectiveStrategy, epochKeys)
-	satisfied, applied := s.updateLeaderTopology(term, epoch, memberIDs, expectedFollowers, hasLegacy)
+	satisfied, applied := s.updateLeaderTopologyWithKeys(term, epoch, memberIDs, memberKeys, expectedFollowers, hasLegacy)
 	if !applied || !s.isLeaderTermCurrent(term) {
 		return
 	}

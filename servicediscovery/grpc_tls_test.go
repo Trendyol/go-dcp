@@ -424,3 +424,89 @@ func TestGRPCBidiStream_TLSAndMTLS(t *testing.T) {
 		}
 	})
 }
+
+func TestTLS_DynamicCertAndCARotation(t *testing.T) {
+	pki1 := generateTestPKI(t)
+	pki2 := generateTestPKI(t)
+
+	srvCfg, err := BuildServerTLSConfig(config.RPCTLS{
+		Enabled:    true,
+		CertPath:   pki1.serverCertPath,
+		KeyPath:    pki1.serverKeyPath,
+		CAPath:     pki1.caPath,
+		ClientAuth: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig failed: %v", err)
+	}
+	cliCfg, err := BuildClientTLSConfig(config.RPCTLS{
+		Enabled:  true,
+		CertPath: pki1.clientCertPath,
+		KeyPath:  pki1.clientKeyPath,
+		CAPath:   pki1.caPath,
+	})
+	if err != nil {
+		t.Fatalf("BuildClientTLSConfig failed: %v", err)
+	}
+
+	certBefore, err := srvCfg.GetCertificate(nil)
+	if err != nil || certBefore == nil {
+		t.Fatalf("GetCertificate before rotation failed: %v", err)
+	}
+	cliBefore, err := cliCfg.GetClientCertificate(nil)
+	if err != nil || cliBefore == nil {
+		t.Fatalf("GetClientCertificate before rotation failed: %v", err)
+	}
+	dynBefore, err := srvCfg.GetConfigForClient(nil)
+	if err != nil || dynBefore == nil || dynBefore.ClientCAs == nil {
+		t.Fatalf("GetConfigForClient before rotation failed: %v", err)
+	}
+
+	// Overwrite server, client, and CA PEM files with pki2 and bump mtime explicitly.
+	future := time.Now().Add(5 * time.Second)
+	overwrite := func(dst, src string) {
+		t.Helper()
+		data, rErr := os.ReadFile(src)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if wErr := os.WriteFile(dst, data, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if cErr := os.Chtimes(dst, future, future); cErr != nil {
+			t.Fatal(cErr)
+		}
+	}
+	overwrite(pki1.serverCertPath, pki2.serverCertPath)
+	overwrite(pki1.serverKeyPath, pki2.serverKeyPath)
+	overwrite(pki1.clientCertPath, pki2.clientCertPath)
+	overwrite(pki1.clientKeyPath, pki2.clientKeyPath)
+	overwrite(pki1.caPath, pki2.caPath)
+
+	certAfter, err := srvCfg.GetCertificate(nil)
+	if err != nil || slices.Equal(certBefore.Certificate[0], certAfter.Certificate[0]) {
+		t.Fatalf("expected server GetCertificate to reload rotated cert (err=%v)", err)
+	}
+	cliAfter, err := cliCfg.GetClientCertificate(nil)
+	if err != nil || slices.Equal(cliBefore.Certificate[0], cliAfter.Certificate[0]) {
+		t.Fatalf("expected client GetClientCertificate to reload rotated cert (err=%v)", err)
+	}
+	dynAfter, err := srvCfg.GetConfigForClient(nil)
+	if err != nil || dynAfter.ClientCAs.Equal(dynBefore.ClientCAs) {
+		t.Fatalf("expected server GetConfigForClient to reload rotated ClientCAs (err=%v)", err)
+	}
+	if !slices.Contains(dynAfter.NextProtos, "h2") {
+		t.Fatalf("expected NextProtos to contain h2, got %v", dynAfter.NextProtos)
+	}
+
+	// Corrupt partial write retains last known good cert instead of failing handshakes.
+	future2 := future.Add(5 * time.Second)
+	if err := os.WriteFile(pki1.serverCertPath, []byte("not-a-cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(pki1.serverCertPath, future2, future2)
+	certFallback, err := srvCfg.GetCertificate(nil)
+	if err != nil || !slices.Equal(certAfter.Certificate[0], certFallback.Certificate[0]) {
+		t.Fatalf("expected cached server cert on corrupt reload (err=%v)", err)
+	}
+}

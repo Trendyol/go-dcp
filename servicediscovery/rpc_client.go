@@ -523,7 +523,11 @@ func (c *client) callContext(baseCtx context.Context, reqFactory func() *session
 }
 
 func (c *client) Ping() error {
-	return c.call(func() *sessionMessage {
+	return c.PingContext(context.Background())
+}
+
+func (c *client) PingContext(ctx context.Context) error {
+	return c.callContext(ctx, func() *sessionMessage {
 		return &sessionMessage{
 			Kind: messageKindPingRequest,
 			From: c.myIdentity,
@@ -532,7 +536,11 @@ func (c *client) Ping() error {
 }
 
 func (c *client) Register() error {
-	return c.call(func() *sessionMessage {
+	return c.RegisterContext(context.Background())
+}
+
+func (c *client) RegisterContext(ctx context.Context) error {
+	return c.callContext(ctx, func() *sessionMessage {
 		return &sessionMessage{
 			Kind:               messageKindRegisterRequest,
 			From:               c.myIdentity,

@@ -3,6 +3,7 @@ package couchbase
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"strconv"
@@ -28,6 +29,8 @@ const (
 	defaultMembershipWatchInterval = time.Second
 	defaultBarrierPollInterval     = 200 * time.Millisecond
 	maxSubdocDeleteOps             = 16
+	pruneCasBackoffBase            = 25 * time.Millisecond
+	pruneCasBackoffMaxShift        = 6
 	_type                          = "instance"
 	_heartbeatPath                 = "heartbeatTime"
 	_releasedEpochPath             = "releasedEpoch"
@@ -67,7 +70,9 @@ type cbMembership struct {
 	releasedEpochPath      []byte
 	lastIndexCas           gocbcore.Cas
 	earliestExpiryNano     int64
+	lastPublishedJoinTime  int64
 	consecutiveSelfMissing int
+	pruneCasRetries        int
 	barrierMu              sync.Mutex
 	barrierCh              chan struct{}
 	barrierInstances       []Instance
@@ -574,12 +579,12 @@ func (h *cbMembership) heartbeat() {
 	)
 	if err != nil {
 		if isCheckpointNotFoundErr(err) {
+			// Mark forced full rebalance BEFORE re-registering so a concurrent monitor()
+			// pass cannot observe our re-inserted entry without ForceFullRebalance set.
+			h.forceRebalance.Store(true)
 			if regErr := h.registerSelf(); regErr != nil {
 				logger.Log.Error("error while re-registering couchbase membership", "error", regErr)
 			} else {
-				// Force the next monitor pass to trigger a rebalance and reload
-				// checkpoints advanced by peers while self was evicted.
-				h.forceRebalance.Store(true)
 				h.metricSelfReregister.Add(1)
 				h.triggerMonitor()
 			}
@@ -718,6 +723,21 @@ func computeCBTopologyEpoch(strategy string, instances []Instance) uint64 {
 	return membership.ComputeTopologyEpoch(strategy, keys)
 }
 
+func (h *cbMembership) waitPruneCasBackoff() bool {
+	shift := min(h.pruneCasRetries, pruneCasBackoffMaxShift)
+	h.pruneCasRetries++
+	backoff := pruneCasBackoffBase << shift
+	jitter := time.Duration(rand.Int64N(int64(pruneCasBackoffBase))) //nolint:gosec // non-cryptographic retry backoff jitter
+	timer := time.NewTimer(backoff + jitter)
+	select {
+	case <-h.stopCh:
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (h *cbMembership) monitor() {
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
@@ -733,6 +753,7 @@ func (h *cbMembership) monitor() {
 	nowNano := now.UnixNano()
 	fullCheckInterval := effectiveMonitorInterval(h.membershipConfig)
 	if h.getInfo() != nil &&
+		!h.forceRebalance.Load() &&
 		data.Cas != 0 &&
 		data.Cas == h.lastIndexCas &&
 		nowNano < h.earliestExpiryNano &&
@@ -755,16 +776,22 @@ func (h *cbMembership) monitor() {
 		if err != nil {
 			if isCasMismatchErr(err) {
 				// Another member refreshed its heartbeat or modified the membership doc;
-				// abort pruning and re-read fresh state before declaring any peer dead.
+				// abort pruning and re-read fresh state after jittered backoff to prevent
+				// N-pod CAS retry storms.
 				h.lastIndexCas = 0
-				h.triggerMonitor()
+				if h.waitPruneCasBackoff() {
+					h.triggerMonitor()
+				}
 				return
 			}
 			h.incErrorIfActive(&h.metricErrorPrune)
 			logger.Log.Error("error while pruning dead instances", "error", err)
 			return
 		}
+		h.pruneCasRetries = 0
 		h.metricDeadPruned.Add(int64(len(deadIDs)))
+	} else {
+		h.pruneCasRetries = 0
 	}
 
 	if len(filteredInstances) == 0 {
@@ -804,21 +831,23 @@ func (h *cbMembership) monitor() {
 func (h *cbMembership) rebalance(instances []Instance) bool {
 	selfOrder := 0
 	selfID := string(h.id)
+	var selfJoinTime int64
 
 	for index, instance := range instances {
 		if instanceIDString(instance) == selfID {
 			selfOrder = index + 1
+			selfJoinTime = instance.ClusterJoinTime
 			break
 		}
 	}
 
 	if selfOrder == 0 {
 		logger.Log.Warn("cant find self in cluster, attempting re-registration", "self", selfID)
+		h.forceRebalance.Store(true)
 		if err := h.registerSelf(); err != nil {
 			logger.Log.Error("error while re-registering self after eviction", "self", selfID, "error", err)
 			return true
 		}
-		h.forceRebalance.Store(true)
 		h.metricSelfReregister.Add(1)
 		if h.consecutiveSelfMissing == 0 {
 			h.triggerMonitor()
@@ -837,6 +866,9 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 	epoch := computeCBTopologyEpoch(effectiveStrategy, instances)
 
 	forced := h.forceRebalance.Swap(false)
+	if selfJoinTime != 0 && h.lastPublishedJoinTime != 0 && selfJoinTime != h.lastPublishedJoinTime {
+		forced = true
+	}
 	newInfo := &membership.Model{
 		MemberNumber:       selfOrder,
 		TotalMembers:       len(instances),
@@ -849,6 +881,9 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 
 	changed := forced || newInfo.IsChanged(h.getInfo())
 	if changed {
+		if selfJoinTime != 0 {
+			h.lastPublishedJoinTime = selfJoinTime
+		}
 		// Publish info BEFORE waking barrier waiters so any goroutine woken from
 		// WaitAllReleased(oldEpoch) observes the new epoch via GetInfo() immediately.
 		h.setInfo(newInfo)

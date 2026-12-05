@@ -829,3 +829,163 @@ func TestLeaderElector_CloseCancelsInFlightLabelPatch(t *testing.T) {
 		t.Fatal("Close() hung waiting for member label worker")
 	}
 }
+
+func TestLeaderElector_OutOfOrderOnNewLeaderAsyncLabelAndPostResignRelease(t *testing.T) {
+	t.Run("drops stale out-of-order OnNewLeader and old iteration callbacks", func(t *testing.T) {
+		myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+		leader2 := &models.Identity{IP: "10.0.0.2", Name: "pod-1", ClusterJoinTime: 2}
+		leader3 := &models.Identity{IP: "10.0.0.3", Name: "pod-2", ClusterJoinTime: 3}
+
+		fc := &fakeK8sClient{cs: fake.NewSimpleClientset(), id: myID, labels: map[string]string{}}
+		handler := &fakeLeaderHandler{
+			becameLeader:   make(chan struct{}, 4),
+			resignedLeader: make(chan struct{}, 4),
+			becameFollower: make(chan *models.Identity, 4),
+		}
+		bus := EventBus.New()
+		cfg := &config.Dcp{
+			LeaderElection: config.LeaderElection{
+				Config: map[string]string{
+					config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+					config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				},
+			},
+		}
+		le := NewLeaderElector(fc, cfg, myID, handler, bus).(*leaderElector)
+		defer le.Close()
+
+		var activeLeader atomic.Value
+		activeLeader.Store(leader3.String())
+		le.roleMu.Lock()
+		le.curIter = 2
+		le.roleMu.Unlock()
+
+		ctx := context.Background()
+		cbCur := le.buildCallbacksForIteration(ctx, 2, func() string { return activeLeader.Load().(string) })
+		cbOld := le.buildCallbacksForIteration(ctx, 1, func() string { return activeLeader.Load().(string) })
+
+		// L3 is delivered first.
+		cbCur.OnNewLeader(leader3.String())
+		// Delayed L2 arrives after L3 is already current -> MUST be ignored.
+		cbCur.OnNewLeader(leader2.String())
+		// Callback from prior election iteration even naming L3 -> MUST be ignored.
+		cbOld.OnNewLeader(leader3.String())
+
+		select {
+		case got := <-handler.becameFollower:
+			if got.Name != leader3.Name {
+				t.Fatalf("first follower target = %q, want %q", got.Name, leader3.Name)
+			}
+		default:
+			t.Fatal("expected OnBecomeFollower for L3")
+		}
+		select {
+		case extra := <-handler.becameFollower:
+			t.Fatalf("unexpected stale OnBecomeFollower(%q) accepted", extra.Name)
+		default:
+		}
+	})
+
+	t.Run("OnStoppedLeading returns without blocking on hung role label removal", func(t *testing.T) {
+		myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+		entered := make(chan struct{}, 1)
+		fc := &contextFakeK8sClient{
+			fakeK8sClient: &fakeK8sClient{cs: fake.NewSimpleClientset(), id: myID, labels: map[string]string{}},
+			onAddCtx: func(ctx context.Context, key, val string) {
+				if key == "role" && val == "" {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+				}
+			},
+		}
+		handler := &fakeLeaderHandler{
+			becameLeader:   make(chan struct{}, 1),
+			resignedLeader: make(chan struct{}, 1),
+			becameFollower: make(chan *models.Identity, 1),
+		}
+		bus := EventBus.New()
+		cfg := &config.Dcp{
+			LeaderElection: config.LeaderElection{
+				Config: map[string]string{
+					config.KubernetesLeaderElectorLeaseLockNameConfig:      "test-lease",
+					config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+				},
+			},
+		}
+		le := NewLeaderElector(fc, cfg, myID, handler, bus).(*leaderElector)
+		defer le.Close()
+
+		cb := le.buildCallbacks(context.Background())
+		done := make(chan struct{})
+		go func() {
+			cb.OnStoppedLeading()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(300 * time.Millisecond):
+			t.Fatal("OnStoppedLeading blocked on RemoveLabelWithContext")
+		}
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("expected async RemoveLabelWithContext to start")
+		}
+	})
+
+	t.Run("graceful Close releases lease strictly after OnResignLeader", func(t *testing.T) {
+		myID := &models.Identity{IP: "10.0.0.1", Name: "pod-0", ClusterJoinTime: 1}
+		cs := fake.NewSimpleClientset()
+		fc := &fakeK8sClient{cs: cs, id: myID, labels: map[string]string{}}
+		handler := &fakeLeaderHandler{
+			becameLeader:   make(chan struct{}, 1),
+			resignedLeader: make(chan struct{}, 1),
+			becameFollower: make(chan *models.Identity, 1),
+		}
+		bus := EventBus.New()
+		cfg := &config.Dcp{
+			LeaderElection: config.LeaderElection{
+				Config: map[string]string{
+					config.KubernetesLeaderElectorLeaseLockNameConfig:      "graceful-lease",
+					config.KubernetesLeaderElectorLeaseLockNamespaceConfig: "default",
+					config.KubernetesLeaderElectorLeaseDurationConfig:      "2s",
+					config.KubernetesLeaderElectorRenewDeadlineConfig:      "1s",
+					config.KubernetesLeaderElectorRetryPeriodConfig:        "200ms",
+				},
+			},
+		}
+		le := NewLeaderElector(fc, cfg, myID, handler, bus)
+		le.Run(context.Background())
+
+		select {
+		case <-handler.becameLeader:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting to acquire leadership")
+		}
+
+		// Before Close, lease is held by myID.
+		lease, err := cs.CoordinationV1().Leases("default").Get(context.Background(), "graceful-lease", metav1.GetOptions{})
+		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != myID.String() {
+			t.Fatalf("expected lease held by %s, got %+v err=%v", myID.String(), lease, err)
+		}
+
+		le.Close()
+
+		select {
+		case <-handler.resignedLeader:
+		default:
+			t.Fatal("expected OnResignLeader to have completed before Close returned")
+		}
+		lease, err = cs.CoordinationV1().Leases("default").Get(context.Background(), "graceful-lease", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to read lease after Close: %v", err)
+		}
+		if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" {
+			t.Fatalf("expected empty HolderIdentity after graceful Close, got %q", *lease.Spec.HolderIdentity)
+		}
+	})
+}

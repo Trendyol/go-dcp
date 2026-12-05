@@ -19,6 +19,7 @@ import (
 	"github.com/asaskevich/EventBus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/mem"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -1869,4 +1870,183 @@ func TestServiceDiscovery_ServerFencingInstanceEpochAndCodecValidation(t *testin
 	if err := unmarshalSessionMessage(tooManyMembers, &msg); err == nil {
 		t.Fatal("expected error when MemberIDs exceeds config.MaxTotalMembers")
 	}
+}
+
+type blockingHeartbeatClient struct {
+	mockRPCClient
+	pingStarted    chan struct{}
+	pingDelay      time.Duration
+	reconnectCalls atomic.Int32
+	registerCalls  atomic.Int32
+}
+
+func (c *blockingHeartbeatClient) PingContext(ctx context.Context) error {
+	if c.pingStarted != nil {
+		select {
+		case c.pingStarted <- struct{}{}:
+		default:
+		}
+	}
+	if c.pingDelay > 0 {
+		t := time.NewTimer(c.pingDelay)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			return nil
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (c *blockingHeartbeatClient) ReconnectContext(ctx context.Context) error {
+	c.reconnectCalls.Add(1)
+	return ctx.Err()
+}
+
+func (c *blockingHeartbeatClient) RegisterContext(ctx context.Context) error {
+	c.registerCalls.Add(1)
+	return ctx.Err()
+}
+
+type blockingSendStream struct {
+	blockCh chan struct{}
+}
+
+func (b *blockingSendStream) SendMsg(_ any) error {
+	<-b.blockCh
+	return errors.New("closed")
+}
+
+func (b *blockingSendStream) RecvMsg(_ any) error {
+	<-b.blockCh
+	return errors.New("closed")
+}
+
+func TestServiceDiscovery_HeartbeatCancelParallelPingDepartureAndConnCancel(t *testing.T) {
+	t.Run("StopHeartbeat cancels in-flight PingContext and skips reconnect/register", func(t *testing.T) {
+		sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		sd.heartbeatInterval = 15 * time.Millisecond
+		cli := &blockingHeartbeatClient{pingStarted: make(chan struct{}, 1)}
+		sd.AssignLeader(&Service{Name: "leader-0", Client: cli})
+		sd.StartHeartbeat()
+
+		select {
+		case <-cli.pingStarted:
+		case <-time.After(time.Second):
+			t.Fatal("expected heartbeat PingContext to start")
+		}
+
+		stopDone := make(chan struct{})
+		go func() {
+			sd.StopHeartbeat()
+			close(stopDone)
+		}()
+		select {
+		case <-stopDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("StopHeartbeat hung waiting for in-flight PingContext")
+		}
+		if cli.reconnectCalls.Load() != 0 || cli.registerCalls.Load() != 0 {
+			t.Fatalf("StopHeartbeat should skip reconnect/register, got reconnect=%d register=%d",
+				cli.reconnectCalls.Load(), cli.registerCalls.Load())
+		}
+	})
+
+	t.Run("leader pings followers concurrently", func(t *testing.T) {
+		sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		for _, name := range []string{"f1", "f2", "f3", "f4"} {
+			sd.Add(&Service{Name: name, Client: &blockingHeartbeatClient{pingDelay: 80 * time.Millisecond}})
+		}
+		start := time.Now()
+		sd.checkLeaderAndServicesCtx(context.Background())
+		if elapsed := time.Since(start); elapsed >= 220*time.Millisecond {
+			t.Fatalf("expected parallel follower pings (<220ms), took %v", elapsed)
+		}
+	})
+
+	t.Run("resetFollowerSessionState preserves barrierMemberIDs and detects same-name pod replacement", func(t *testing.T) {
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.RebalanceDelay = 5 * time.Second
+		sd := NewServiceDiscovery(cfg, EventBus.New()).(*serviceDiscovery)
+		sd.SetSelfIdentity("pod-1")
+
+		// Follower previously saw [pod-0, pod-1, pod-2].
+		sd.setTopologyInfo(2, 3, "pod-1", []string{"pod-0", "pod-1", "pod-2"}, 10, config.VBucketAssignmentConsistent)
+		// Leader switch / reconnect resets follower session state, MUST NOT wipe barrierMemberIDs.
+		sd.resetFollowerSessionState(true)
+
+		// pod-1 becomes leader with only pod-2 registered (pod-0 departed!).
+		sd.BeLeader()
+		term := sd.leaderTerm.Load()
+		sd.updateLeaderTopologyWithKeys(
+			term, 11,
+			[]string{"pod-1", "pod-2"},
+			[]string{"pod-1", "pod-2@100"},
+			[]string{"pod-2"},
+			false,
+		)
+		sd.barrierMu.Lock()
+		hasDep := sd.barrierHasDeparture
+		sd.barrierMu.Unlock()
+		if !hasDep {
+			t.Fatal("expected barrierHasDeparture=true after failover when pod-0 disappeared")
+		}
+
+		// Clear departure flag, then replace pod-2 with a new ClusterJoinTime (200).
+		sd.barrierMu.Lock()
+		sd.barrierHasDeparture = false
+		sd.barrierMu.Unlock()
+
+		sd.updateLeaderTopologyWithKeys(
+			term, 12,
+			[]string{"pod-1", "pod-2"},
+			[]string{"pod-1", "pod-2@200"},
+			[]string{"pod-2"},
+			false,
+		)
+		sd.barrierMu.Lock()
+		replacedDep := sd.barrierHasDeparture
+		sd.barrierMu.Unlock()
+		if !replacedDep {
+			t.Fatal("expected barrierHasDeparture=true when same-name pod-2 rejoined with new ClusterJoinTime")
+		}
+	})
+
+	t.Run("server tracks accepted conn for session cancel and shuts down stalled sessions concurrently", func(t *testing.T) {
+		srv := NewServer(0, &models.Identity{Name: "leader"}, nil).(*server)
+		c1, c2 := net.Pipe()
+		defer func() { _ = c2.Close() }()
+		tc := &trackedConn{Conn: c1, srv: srv, key: "10.0.0.9:12345"}
+		srv.trackConn(tc.key, tc)
+
+		ctx := peer.NewContext(context.Background(), &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 12345},
+		})
+		cancel := srv.lookupConnCancel(ctx)
+		if cancel == nil {
+			t.Fatal("expected non-nil conn cancel function for tracked peer")
+		}
+		cancel()
+		if _, err := c2.Read(make([]byte, 1)); err == nil {
+			t.Fatal("expected peer pipe read to fail after server session cancel closed conn")
+		}
+		if srv.lookupConnCancel(ctx) != nil {
+			t.Fatal("expected closed conn to be untracked")
+		}
+
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		for range 4 {
+			sess := newBidiSession(&blockingSendStream{blockCh: blockCh}, nil, nil, nil)
+			srv.sessions[sess] = struct{}{}
+		}
+		start := time.Now()
+		srv.Shutdown()
+		if elapsed := time.Since(start); elapsed >= 300*time.Millisecond {
+			t.Fatalf("expected concurrent closeWithNotify on Shutdown (<300ms for 4 stalled sessions), took %v", elapsed)
+		}
+	})
 }

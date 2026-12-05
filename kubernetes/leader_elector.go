@@ -34,8 +34,12 @@ type leaderElector struct {
 	mu                  sync.Mutex
 	roleMu              sync.Mutex
 	wg                  sync.WaitGroup
+	labelWg             sync.WaitGroup
+	activeLock          resourcelock.Interface
+	curIter             uint64
 	roleSeq             atomic.Uint64
 	leading             bool
+	releaseLeaseOnClose bool
 	closed              bool
 }
 
@@ -62,6 +66,62 @@ func (le *leaderElector) removeLabelCtx(ctx context.Context, key string) {
 }
 
 func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.LeaderCallbacks {
+	return le.buildCallbacksForIteration(runCtx, 0, nil)
+}
+
+func (le *leaderElector) removeRoleLabelAsync(seq uint64) {
+	le.mu.Lock()
+	labelCtx := le.labelCtx
+	if le.closed || labelCtx == nil || labelCtx.Err() != nil {
+		le.mu.Unlock()
+		return
+	}
+	le.labelWg.Add(1)
+	le.mu.Unlock()
+
+	go func() {
+		defer le.labelWg.Done()
+		removeCtx, cancel := context.WithTimeout(labelCtx, 2*time.Second)
+		defer cancel()
+		if le.roleSeq.Load() == seq {
+			le.removeLabelCtx(removeCtx, "role")
+		}
+	}()
+}
+
+func (le *leaderElector) releaseLease(lock resourcelock.Interface) {
+	if lock == nil || le.myIdentity == nil {
+		return
+	}
+	timeout := 2 * time.Second
+	if le.leaderElectorConfig != nil && le.leaderElectorConfig.RetryPeriod > 0 && le.leaderElectorConfig.RetryPeriod < timeout {
+		timeout = le.leaderElectorConfig.RetryPeriod
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	record, _, err := lock.Get(ctx)
+	if err != nil || record == nil || record.HolderIdentity != le.myIdentity.String() {
+		return
+	}
+	now := metav1.Now()
+	released := resourcelock.LeaderElectionRecord{
+		HolderIdentity:       "",
+		LeaseDurationSeconds: 1,
+		AcquireTime:          now,
+		RenewTime:            now,
+		LeaderTransitions:    record.LeaderTransitions,
+	}
+	if err := lock.Update(ctx, released); err != nil {
+		logger.Log.Warn("failed to release leader lease on close", "error", err)
+	}
+}
+
+func (le *leaderElector) buildCallbacksForIteration(
+	runCtx context.Context,
+	iter uint64,
+	getLeader func() string,
+) leaderelection.LeaderCallbacks {
 	return leaderelection.LeaderCallbacks{
 		OnStartedLeading: func(leaseCtx context.Context) {
 			le.roleMu.Lock()
@@ -71,6 +131,7 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 			}
 			seq := le.roleSeq.Add(1)
 			le.leading = true
+			le.releaseLeaseOnClose = false
 			logger.Log.Debug("granted to leader")
 			le.handler.OnBecomeLeader()
 			le.roleMu.Unlock()
@@ -82,77 +143,106 @@ func (le *leaderElector) buildCallbacks(runCtx context.Context) leaderelection.L
 		OnStoppedLeading: func() {
 			le.roleMu.Lock()
 			seq := le.roleSeq.Add(1)
+			wasLeading := le.leading
 			le.leading = false
+			if wasLeading && runCtx.Err() != nil {
+				le.releaseLeaseOnClose = true
+			}
 			logger.Log.Debug("revoked from leader")
 			le.handler.OnResignLeader()
 			le.roleMu.Unlock()
 
 			if le.roleSeq.Load() == seq {
-				le.removeLabelCtx(le.labelCtx, "role")
+				le.removeRoleLabelAsync(seq)
 			}
 		},
 		OnNewLeader: func(leaderIdentityStr string) {
-			if runCtx.Err() != nil {
-				return
-			}
-			if leaderIdentityStr == "" {
-				logger.Log.Debug("leader lease released, waiting for new leader")
-				return
-			}
-
-			leaderIdentity, err := models.ParseIdentityFromStr(leaderIdentityStr)
-			if err != nil {
-				logger.Log.Warn("failed to parse leader identity", "identity", leaderIdentityStr, "error", err)
-				return
-			}
-			if le.myIdentity.Equal(leaderIdentity) {
-				return
-			}
-
-			// Trigger follower handoff immediately under roleMu BEFORE patching Pod
-			// labels so slow/throttled Kubernetes API PATCH calls never delay follower
-			// RPC registration past the leader's promotion grace period.
-			le.roleMu.Lock()
-			if runCtx.Err() != nil || le.leading {
-				le.roleMu.Unlock()
-				return
-			}
-			seq := le.roleSeq.Add(1)
-			logger.Log.Debug("granted to follower", "leader", leaderIdentity.Name)
-			le.handler.OnBecomeFollower(leaderIdentity)
-			le.roleMu.Unlock()
-
-			le.addLabelCtx(runCtx, "role", "follower")
-
-			// If this pod won leadership while the follower label PATCH was in flight,
-			// restore the leader label so pod metadata stays consistent.
-			le.roleMu.Lock()
-			becameLeader := le.leading && le.roleSeq.Load() != seq
-			le.roleMu.Unlock()
-
-			if becameLeader && runCtx.Err() == nil {
-				le.addLabelCtx(runCtx, "role", "leader")
-			}
+			le.handleNewLeader(runCtx, iter, getLeader, leaderIdentityStr)
 		},
 	}
 }
 
-func (le *leaderElector) runElectionLoop(runCtx context.Context, callbacks leaderelection.LeaderCallbacks) {
+func (le *leaderElector) handleNewLeader(
+	runCtx context.Context,
+	iter uint64,
+	getLeader func() string,
+	leaderIdentityStr string,
+) {
+	if runCtx.Err() != nil {
+		return
+	}
+	if leaderIdentityStr == "" {
+		logger.Log.Debug("leader lease released, waiting for new leader")
+		return
+	}
+
+	leaderIdentity, err := models.ParseIdentityFromStr(leaderIdentityStr)
+	if err != nil {
+		logger.Log.Warn("failed to parse leader identity", "identity", leaderIdentityStr, "error", err)
+		return
+	}
+	if le.myIdentity.Equal(leaderIdentity) {
+		return
+	}
+
+	// Trigger follower handoff immediately under roleMu BEFORE patching Pod
+	// labels so slow/throttled Kubernetes API PATCH calls never delay follower
+	// RPC registration past the leader's promotion grace period.
+	le.roleMu.Lock()
+	if runCtx.Err() != nil || le.leading || (getLeader != nil && (iter != le.curIter || getLeader() != leaderIdentityStr)) {
+		le.roleMu.Unlock()
+		return
+	}
+	seq := le.roleSeq.Add(1)
+	logger.Log.Debug("granted to follower", "leader", leaderIdentity.Name)
+	le.handler.OnBecomeFollower(leaderIdentity)
+	le.roleMu.Unlock()
+
+	le.addLabelCtx(runCtx, "role", "follower")
+
+	// If this pod won leadership while the follower label PATCH was in flight,
+	// restore the leader label so pod metadata stays consistent.
+	le.roleMu.Lock()
+	becameLeader := le.leading && le.roleSeq.Load() != seq
+	le.roleMu.Unlock()
+
+	if becameLeader && runCtx.Err() == nil {
+		le.addLabelCtx(runCtx, "role", "leader")
+	}
+}
+
+func (le *leaderElector) runElectionLoop(runCtx context.Context) {
 	defer le.wg.Done()
 
 	for runCtx.Err() == nil {
-		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-			Lock: &resourcelock.LeaseLock{
-				LeaseMeta: metav1.ObjectMeta{
-					Name:      le.leaderElectorConfig.LeaseLockName,
-					Namespace: le.leaderElectorConfig.LeaseLockNamespace,
-				},
-				Client: le.client.CoordinationV1(),
-				LockConfig: resourcelock.ResourceLockConfig{
-					Identity: le.myIdentity.String(),
-				},
+		lock := &resourcelock.LeaseLock{
+			LeaseMeta: metav1.ObjectMeta{
+				Name:      le.leaderElectorConfig.LeaseLockName,
+				Namespace: le.leaderElectorConfig.LeaseLockNamespace,
 			},
-			ReleaseOnCancel: true,
+			Client: le.client.CoordinationV1(),
+			LockConfig: resourcelock.ResourceLockConfig{
+				Identity: le.myIdentity.String(),
+			},
+		}
+
+		le.roleMu.Lock()
+		le.curIter++
+		iter := le.curIter
+		le.activeLock = lock
+		le.roleMu.Unlock()
+
+		var electorPtr atomic.Pointer[leaderelection.LeaderElector]
+		callbacks := le.buildCallbacksForIteration(runCtx, iter, func() string {
+			if cur := electorPtr.Load(); cur != nil {
+				return cur.GetLeader()
+			}
+			return ""
+		})
+
+		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+			Lock:            lock,
+			ReleaseOnCancel: false,
 			LeaseDuration:   le.leaderElectorConfig.LeaseDuration,
 			RenewDeadline:   le.leaderElectorConfig.RenewDeadline,
 			RetryPeriod:     le.leaderElectorConfig.RetryPeriod,
@@ -162,6 +252,7 @@ func (le *leaderElector) runElectionLoop(runCtx context.Context, callbacks leade
 			logger.Log.Error("error while creating kubernetes leader elector", "error", err)
 			return
 		}
+		electorPtr.Store(elector)
 
 		elector.Run(runCtx)
 		if runCtx.Err() != nil {
@@ -190,8 +281,7 @@ func (le *leaderElector) Run(ctx context.Context) {
 	le.wg.Add(1)
 	le.mu.Unlock()
 
-	callbacks := le.buildCallbacks(runCtx)
-	go le.runElectionLoop(runCtx, callbacks)
+	go le.runElectionLoop(runCtx)
 }
 
 func (le *leaderElector) Close() {
@@ -223,6 +313,16 @@ func (le *leaderElector) Close() {
 		<-labelDone
 	}
 	le.wg.Wait()
+	le.labelWg.Wait()
+
+	le.roleMu.Lock()
+	shouldRelease := le.releaseLeaseOnClose
+	le.releaseLeaseOnClose = false
+	lock := le.activeLock
+	le.roleMu.Unlock()
+	if shouldRelease && lock != nil {
+		le.releaseLease(lock)
+	}
 }
 
 func (le *leaderElector) runMemberLabelWorker(ctx context.Context, stopCh <-chan struct{}, doneCh chan<- struct{}) {

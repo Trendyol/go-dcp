@@ -52,7 +52,7 @@ metadata:
     # hosts: "meta-cb1:8091,meta-cb2:8091"
     # username: "meta-user"
     # password: "meta-password"
-    # connectionBufferSize: "5mb"
+    # connectionBufferSize: "512kb"
     # maxQueueSize: "2048"
     # maxConcurrency: "64"
     # connectionTimeout: "1m"

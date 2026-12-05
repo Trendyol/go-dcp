@@ -52,7 +52,7 @@ func TestGetCouchbaseMetadata(t *testing.T) {
 	expectedBucket := "mybucket"
 	expectedScope := "myscope"
 	expectedCollection := DefaultCollectionName
-	expectedConnectionBufferSize := helpers.ResolveUnionIntOrStringValue("5mb")
+	expectedConnectionBufferSize := helpers.ResolveUnionIntOrStringValue("512kb")
 	expectedConnectionTimeout := time.Minute
 
 	if couchbaseMetadata.Bucket != expectedBucket {
@@ -262,7 +262,7 @@ func TestDcpApplyDefaultConnectionBufferSize(t *testing.T) {
 	c := &Dcp{}
 	c.applyDefaultConnectionBufferSize()
 
-	if c.ConnectionBufferSize.(int) != 20971520 {
+	if c.ConnectionBufferSize.(int) != 524288 {
 		t.Errorf("ConnectionBufferSize is not set to expected value")
 	}
 }
@@ -319,11 +319,11 @@ func TestDcpApplyDefaultDcp(t *testing.T) {
 	c := &Dcp{}
 	c.applyDefaultDcp()
 
-	if c.Dcp.BufferSize.(int) != 16777216 {
+	if c.Dcp.BufferSize.(int) != 4194304 {
 		t.Errorf("Dcp.BufferSize is not set to expected value")
 	}
 
-	if c.Dcp.ConnectionBufferSize.(int) != 20971520 {
+	if c.Dcp.ConnectionBufferSize.(int) != 1048576 {
 		t.Errorf("Dcp.ConnectionBufferSize is not set to expected value")
 	}
 }

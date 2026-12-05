@@ -874,7 +874,7 @@ func (c *Dcp) parseCouchbaseMetadata() (*CouchbaseMetadata, error) {
 		Collection:           DefaultCollectionName,
 		MaxQueueSize:         2048,
 		MaxConcurrency:       64,
-		ConnectionBufferSize: 5242880, // 5 MB
+		ConnectionBufferSize: 524288, // 512 KB
 		ConnectionTimeout:    time.Minute,
 		SecureConnection:     c.SecureConnection,
 		RootCAPath:           c.RootCAPath,
@@ -1151,7 +1151,7 @@ func (c *Dcp) applyDefaultScopeName() {
 
 func (c *Dcp) applyDefaultConnectionBufferSize() {
 	if c.ConnectionBufferSize == nil {
-		c.ConnectionBufferSize = helpers.ResolveUnionIntOrStringValue("20mb")
+		c.ConnectionBufferSize = helpers.ResolveUnionIntOrStringValue("512kb")
 	}
 }
 
@@ -1188,11 +1188,11 @@ func (c *Dcp) applyDefaultDcp() {
 	c.Dcp.Mode = DcpMode(strings.TrimSpace(string(c.Dcp.Mode)))
 
 	if c.Dcp.BufferSize == nil {
-		c.Dcp.BufferSize = helpers.ResolveUnionIntOrStringValue("16mb")
+		c.Dcp.BufferSize = helpers.ResolveUnionIntOrStringValue("4mb")
 	}
 
 	if c.Dcp.ConnectionBufferSize == nil {
-		c.Dcp.ConnectionBufferSize = helpers.ResolveUnionIntOrStringValue("20mb")
+		c.Dcp.ConnectionBufferSize = helpers.ResolveUnionIntOrStringValue("1mb")
 	}
 
 	if c.Dcp.MaxQueueSize <= 0 {

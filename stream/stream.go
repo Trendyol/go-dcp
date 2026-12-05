@@ -558,6 +558,13 @@ type stream struct {
 	opMu                         sync.Mutex
 	checkpointSaveLock           sync.Mutex
 	checkpointSaveSeq            atomic.Uint64
+	resetWakeCh                  chan struct{}
+	resetWatchInterval           time.Duration
+	resetWatchMu                 sync.Mutex
+	resetWatchWg                 sync.WaitGroup
+	resetEpoch                   atomic.Uint64
+	resetWatchStarted            bool
+	resetWatchStopped            bool
 	rebalanceStateMu             sync.Mutex
 	rebalanceWg                  sync.WaitGroup
 	stateMu                      sync.RWMutex
@@ -2832,7 +2839,7 @@ func (s *stream) newEventDispatcherForVBuckets(vbCount int) *eventDispatcher {
 
 	workers := s.config.Dcp.Prefetch.Workers
 	if workers <= 0 {
-		workers = 1
+		workers = config.DefaultPrefetchWorkers()
 	}
 	workers = min(workers, vbCount)
 
@@ -3136,8 +3143,12 @@ func (s *stream) openLockedForEpoch(waitBarrier bool, approvedEpoch uint64) bool
 	if rawCP, ok := cp.(*checkpoint); ok {
 		rawCP.bindSharedSaveLock(&s.checkpointSaveLock, &s.checkpointSaveSeq)
 		rawCP.bindCloseChannel(s.closedCh)
+		rawCP.bindSaveFencedCallback(s.notifyResetWatch)
 	}
 	offsets, dirtyOffsets, anyDirtyOffset := cp.Load()
+	if rawCP, ok := cp.(*checkpoint); ok {
+		s.resetEpoch.Store(rawCP.loadedResetEpoch())
+	}
 	if s.closed.Load() || s.isDiscoveryClosed() {
 		return false
 	}
@@ -3179,6 +3190,7 @@ func (s *stream) openLockedForEpoch(waitBarrier bool, approvedEpoch uint64) bool
 	s.stateMu.Lock()
 	s.open = true
 	s.stateMu.Unlock()
+	s.startResetWatcher()
 	return false
 }
 
@@ -3560,6 +3572,7 @@ func (s *stream) acquireAddedVBucketsLocked(added, desired []uint16) {
 	if hasAddedRawCP {
 		addedRawCP.bindSharedSaveLock(&s.checkpointSaveLock, &s.checkpointSaveSeq)
 		addedRawCP.bindCloseChannel(s.closedCh)
+		addedRawCP.bindSaveFencedCallback(s.notifyResetWatch)
 	}
 	if hasParentCP && hasAddedRawCP {
 		addedRawCP.shareSaveLockWith(parentCP)
@@ -3583,6 +3596,7 @@ func (s *stream) acquireAddedVBucketsLocked(added, desired []uint16) {
 		forceDirty, needImmediateSave = shouldForceDirtyOnFullStateMerge(
 			parentCP, hasParentCP, addedRawCP, hasAddedRawCP, saveSeqBeforeLoad,
 		)
+		parentCP.mergeResetEpochs(addedRawCP)
 		shouldFinish = s.mergeAddedVBucketsStateLocked(
 			vBuckets, added, desired, addedCP,
 			addedOffsets, addedDirty, addedAnyDirty, forceDirty, addedObservers,
@@ -3610,6 +3624,7 @@ func (s *stream) acquireAddedVBucketsLocked(added, desired []uint16) {
 	if hasActiveTargets {
 		s.openAllStreams(added, lifecycle)
 	}
+	s.notifyResetWatchIfNewer(addedRawCP)
 
 	logger.Log.Info("incremental rebalance acquired vbuckets", "added", len(added), "total", len(desired))
 }
@@ -4470,6 +4485,7 @@ func (s *stream) cancelPendingRebalance() {
 // stopping any armed rebalance timer and waiting for any in-flight rebalance before closing.
 func (s *stream) StopPermanently(closeWithCancel bool) {
 	s.cancelPendingRebalance()
+	s.stopResetWatcher()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.closeLocked(closeWithCancel)
@@ -4532,7 +4548,11 @@ func invalidateCheckpointIfRaw(cp Checkpoint) {
 	}
 }
 
-func (s *stream) finalizeCloseActiveStreams(lifecycle *streamLifecycle) {
+func (s *stream) closeLockedForReset() {
+	s.closeLockedWithOptionsAndTerminal(false, true, true)
+}
+
+func (s *stream) finalizeCloseActiveStreams(lifecycle *streamLifecycle, nonTerminal bool) {
 	if lifecycle != nil {
 		lifecycle.mu.Lock()
 		lifecycle.activeStreams.Store(0)
@@ -4543,15 +4563,20 @@ func (s *stream) finalizeCloseActiveStreams(lifecycle *streamLifecycle) {
 	}
 
 	s.rebalanceStateMu.Lock()
-	balancing := s.balancing && !s.closed.Load()
+	closed := s.closed.Load()
+	balancing := s.balancing && !closed
 	s.rebalanceStateMu.Unlock()
 
 	if lifecycle != nil {
-		lifecycle.finish(!balancing)
+		lifecycle.finish((!balancing && !nonTerminal) || closed)
 	}
 }
 
 func (s *stream) closeLockedWithOptions(closeWithCancel bool, skipCheckpointSave bool) {
+	s.closeLockedWithOptionsAndTerminal(closeWithCancel, skipCheckpointSave, false)
+}
+
+func (s *stream) closeLockedWithOptionsAndTerminal(closeWithCancel bool, skipCheckpointSave bool, nonTerminal bool) {
 	vBuckets := int(s.numVBuckets.Load())
 	if vBuckets <= 0 {
 		vBuckets = defaultPendingAckSlots
@@ -4634,7 +4659,7 @@ func (s *stream) closeLockedWithOptions(closeWithCancel bool, skipCheckpointSave
 
 	logger.Log.Info("stream stopped")
 	s.eventHandler.AfterStreamStop()
-	s.finalizeCloseActiveStreams(lifecycle)
+	s.finalizeCloseActiveStreams(lifecycle, nonTerminal)
 }
 
 func (s *stream) GetOffsets() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
@@ -4896,6 +4921,7 @@ func NewStream(client couchbase.Client,
 		lifecycle:            newStreamLifecycle(),
 		stopCh:               stopCh,
 		closedCh:             make(chan struct{}),
+		resetWakeCh:          make(chan struct{}, 1),
 		eventHandler:         eventHandler,
 		systemEventHandler:   models.DefaultSystemEventHandler,
 		observerMetricTotals: make(map[uint16]observerCounterTotals),

@@ -31,8 +31,53 @@ type CheckpointResetResult struct {
 	Mode       string   `json:"mode"`
 	BucketUUID string   `json:"bucketUUID,omitempty"`
 	VBuckets   []uint16 `json:"vBuckets"`
+	ResetEpoch uint64   `json:"resetEpoch,omitempty"`
 	ResetCount int      `json:"resetCount"`
 	Reopened   bool     `json:"reopened,omitempty"`
+}
+
+// CheckpointResetState stores the per-group cluster-wide checkpoint reset epoch
+// in shared metadata so peer pods converge without pod-to-pod RPC.
+type CheckpointResetState struct {
+	VBuckets      map[uint16]uint64 `json:"vBuckets,omitempty"`
+	ClearVBuckets map[uint16]uint64 `json:"clearVBuckets,omitempty"`
+	Epoch         uint64            `json:"epoch"`
+	NextEpoch     uint64            `json:"nextEpoch,omitempty"`
+	AllEpoch      uint64            `json:"allEpoch,omitempty"`
+	ClearAllEpoch uint64            `json:"clearAllEpoch,omitempty"`
+}
+
+// TargetEpochForVB returns the highest published reset epoch covering vbID.
+func (s *CheckpointResetState) TargetEpochForVB(vbID uint16) uint64 {
+	if s == nil {
+		return 0
+	}
+	return max(s.AllEpoch, s.VBuckets[vbID])
+}
+
+// ClearEpochForVB returns the highest published clear reset epoch covering vbID.
+func (s *CheckpointResetState) ClearEpochForVB(vbID uint16) uint64 {
+	if s == nil {
+		return 0
+	}
+	return max(s.ClearAllEpoch, s.ClearVBuckets[vbID])
+}
+
+// AffectsAny reports whether any published reset strictly newer than sinceEpoch
+// targeted at least one vBucket in vbIDs.
+func (s *CheckpointResetState) AffectsAny(vbIDs []uint16, sinceEpoch uint64) bool {
+	if s == nil || s.Epoch <= sinceEpoch || len(vbIDs) == 0 {
+		return false
+	}
+	if s.AllEpoch > sinceEpoch {
+		return true
+	}
+	for _, vbID := range vbIDs {
+		if s.VBuckets[vbID] > sinceEpoch {
+			return true
+		}
+	}
+	return false
 }
 
 // VBucketLagInfo captures current offset and lag state for a single assigned vBucket.

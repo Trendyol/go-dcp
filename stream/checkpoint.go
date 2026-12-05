@@ -56,6 +56,10 @@ type checkpoint struct {
 	bucketUUID            string
 	vbIds                 []uint16
 	vbIdsMu               sync.RWMutex
+	onSaveFenced          func()
+	vbResetEpochs         map[uint16]uint64
+	vbResetEpochsMu       sync.RWMutex
+	resetEpochLoaded      uint64
 	externalSaveLock      *sync.Mutex
 	sharedSaveSeq         *atomic.Uint64
 	saveSeq               atomic.Uint64
@@ -103,6 +107,104 @@ func (s *checkpoint) bindSharedSaveLock(lock *sync.Mutex, seq *atomic.Uint64) {
 
 func (s *checkpoint) bindCloseChannel(ch <-chan struct{}) {
 	s.closedCh = ch
+}
+
+func (s *checkpoint) bindSaveFencedCallback(fn func()) {
+	s.onSaveFenced = fn
+}
+
+func (s *checkpoint) loadedResetEpoch() uint64 {
+	return s.resetEpochLoaded
+}
+
+func (s *checkpoint) resetEpochForVB(vbID uint16) uint64 {
+	s.vbResetEpochsMu.RLock()
+	ep := s.vbResetEpochs[vbID]
+	s.vbResetEpochsMu.RUnlock()
+	return ep
+}
+
+func (s *checkpoint) mergeResetEpochs(other *checkpoint) {
+	if s == nil || other == nil {
+		return
+	}
+	other.vbResetEpochsMu.RLock()
+	if len(other.vbResetEpochs) == 0 {
+		other.vbResetEpochsMu.RUnlock()
+		return
+	}
+	copied := make(map[uint16]uint64, len(other.vbResetEpochs))
+	for vbID, ep := range other.vbResetEpochs {
+		copied[vbID] = ep
+	}
+	other.vbResetEpochsMu.RUnlock()
+
+	s.vbResetEpochsMu.Lock()
+	if s.vbResetEpochs == nil {
+		s.vbResetEpochs = make(map[uint16]uint64, len(copied))
+	}
+	for vbID, ep := range copied {
+		s.vbResetEpochs[vbID] = ep
+	}
+	s.vbResetEpochsMu.Unlock()
+}
+
+func (s *checkpoint) applyResetStateOnLoad(
+	dump *wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument],
+	vbIDs []uint16,
+	bucketUUID string,
+	resetState *models.CheckpointResetState,
+	exist bool,
+) bool {
+	var epochs map[uint16]uint64
+	replaced := false
+
+	for _, vbID := range vbIDs {
+		doc, ok := dump.Load(vbID)
+		if !ok || doc == nil {
+			continue
+		}
+		targetEpoch := resetState.TargetEpochForVB(vbID)
+		clearEpoch := resetState.ClearEpochForVB(vbID)
+		if clearEpoch > 0 && doc.ResetEpoch < clearEpoch &&
+			(doc.Corrupted || doc.Checkpoint == nil || doc.Checkpoint.SeqNo != 0 || doc.Checkpoint.VbUUID != 0) {
+			logger.Log.Info(
+				"discarding stale pre-clear checkpoint document",
+				"vbID", vbID,
+				"docResetEpoch", doc.ResetEpoch,
+				"clearEpoch", clearEpoch,
+			)
+			empty := models.NewEmptyCheckpointDocument(bucketUUID)
+			empty.ResetEpoch = targetEpoch
+			dump.Store(vbID, empty)
+			doc = empty
+			replaced = true
+		}
+		if effective := max(doc.ResetEpoch, targetEpoch); effective > 0 {
+			if epochs == nil {
+				epochs = make(map[uint16]uint64)
+			}
+			epochs[vbID] = effective
+		}
+	}
+
+	s.vbResetEpochsMu.Lock()
+	s.vbResetEpochs = epochs
+	s.vbResetEpochsMu.Unlock()
+
+	if !replaced {
+		return exist
+	}
+	recomputed := false
+	for _, vbID := range vbIDs {
+		doc, ok := dump.Load(vbID)
+		if ok && doc != nil && !doc.Corrupted && doc.Checkpoint != nil &&
+			(doc.Checkpoint.SeqNo != 0 || doc.Checkpoint.VbUUID != 0) {
+			recomputed = true
+			break
+		}
+	}
+	return recomputed
 }
 
 func (s *checkpoint) loadTimeout() time.Duration {
@@ -240,7 +342,9 @@ func (s *checkpoint) buildCheckpointDump(
 			if !ok || off == nil {
 				continue
 			}
-			checkpointDump[vbID] = buildCheckpointDocument(off, bucketUUID)
+			doc := buildCheckpointDocument(off, bucketUUID)
+			doc.ResetEpoch = s.resetEpochForVB(vbID)
+			checkpointDump[vbID] = doc
 			savedOffsets[vbID] = savedOffset{vbUUID: off.VbUUID, seqNo: off.SeqNo, dirtyGen: gen, hasDirtyGen: hasGen}
 		}
 		return checkpointDump, savedOffsets
@@ -263,7 +367,9 @@ func (s *checkpoint) buildCheckpointDump(
 			}
 			savedOffsets[vbID] = savedOffset{vbUUID: off.VbUUID, seqNo: off.SeqNo, dirtyGen: gen, hasDirtyGen: hasGen}
 		}
-		checkpointDump[vbID] = buildCheckpointDocument(off, bucketUUID)
+		doc := buildCheckpointDocument(off, bucketUUID)
+		doc.ResetEpoch = s.resetEpochForVB(vbID)
+		checkpointDump[vbID] = doc
 		return true
 	})
 
@@ -326,7 +432,14 @@ func (s *checkpoint) Save() {
 		}
 	} else {
 		s.saveError.Add(1)
-		logger.Log.Error("error while saving checkpoint document", "error", err)
+		if errors.Is(err, metadata.ErrCheckpointFenced) {
+			logger.Log.Warn("checkpoint save fenced by concurrent update", "error", err)
+			if s.onSaveFenced != nil {
+				s.onSaveFenced()
+			}
+		} else {
+			logger.Log.Error("error while saving checkpoint document", "error", err)
+		}
 	}
 }
 
@@ -447,6 +560,7 @@ func (s *checkpoint) rollbackAllToZero(
 		vbUUID := zeroVbUUIDs[vbID]
 		zeroDoc := models.NewEmptyCheckpointDocument(bucketUUID)
 		zeroDoc.Checkpoint.VbUUID = uint64(vbUUID)
+		zeroDoc.ResetEpoch = s.resetEpochForVB(vbID)
 
 		offsets.Store(vbID, &models.Offset{
 			SnapshotMarker: &models.SnapshotMarker{
@@ -482,7 +596,9 @@ func (s *checkpoint) rollbackAllToZero(
 					if _, resetting := resetDump[vbID]; resetting {
 						return true
 					}
-					resetDump[vbID] = buildCheckpointDocument(off, bucketUUID)
+					keptDoc := buildCheckpointDocument(off, bucketUUID)
+					keptDoc.ResetEpoch = s.resetEpochForVB(vbID)
+					resetDump[vbID] = keptDoc
 					return true
 				})
 			}
@@ -491,7 +607,14 @@ func (s *checkpoint) rollbackAllToZero(
 		seqAfter := s.effectiveSaveSeq().Add(1)
 		saveLock.Unlock()
 		if err != nil {
-			logger.Log.Error("error while persisting rolled-back zero checkpoints", "error", err)
+			if errors.Is(err, metadata.ErrCheckpointFenced) {
+				logger.Log.Warn("rolled-back zero checkpoint save fenced by concurrent update", "error", err)
+				if s.onSaveFenced != nil {
+					s.onSaveFenced()
+				}
+			} else {
+				logger.Log.Error("error while persisting rolled-back zero checkpoints", "error", err)
+			}
 			for _, vbID := range vbIDs {
 				dirtyOffsets.Store(vbID, true)
 			}
@@ -644,6 +767,27 @@ func (s *checkpoint) initExplicitOffset(ctx context.Context, vbID uint16, curren
 	}, dirty, nil
 }
 
+func (s *checkpoint) loadResetStateBeforeLoad(loadCtx context.Context) *models.CheckpointResetState {
+	var resetState *models.CheckpointResetState
+	if reader, ok := s.metadata.(metadata.ResetStateReader); ok {
+		var rErr error
+		resetState, rErr = reader.LoadResetState(loadCtx)
+		if rErr != nil {
+			if loadCtx.Err() != nil {
+				logger.Log.Error("error while loading checkpoint reset state", "error", rErr)
+				panic(rErr)
+			}
+			logger.Log.Warn("failed to load checkpoint reset state, proceeding with epoch 0", "error", rErr)
+		}
+	}
+	if resetState != nil {
+		s.resetEpochLoaded = resetState.Epoch
+	} else {
+		s.resetEpochLoaded = 0
+	}
+	return resetState
+}
+
 func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {
 	s.loadLock.Lock()
 	defer s.loadLock.Unlock()
@@ -656,6 +800,10 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 
 	bucketUUID := s.currentBucketUUID()
 	vbIDs := s.snapshotVBIds()
+	// Read reset control state BEFORE metadata.Load so any reset published concurrently
+	// with Load leaves resetEpochLoaded behind the remote epoch and triggers a clean reload.
+	resetState := s.loadResetStateBeforeLoad(loadCtx)
+
 	dump, exist, err := s.metadata.Load(vbIDs, bucketUUID)
 	storageCorrupted := false
 	switch {
@@ -672,6 +820,7 @@ func (s *checkpoint) Load() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset]
 				panic(err)
 			}
 		}
+		exist = s.applyResetStateOnLoad(dump, vbIDs, bucketUUID, resetState, exist)
 		logger.Log.Debug("loaded checkpoint")
 	case s.config.Checkpoint.RollbackToZeroWhenCorrupted && errors.Is(err, metadata.ErrCorruptedCheckpoint):
 		storageCorrupted = true
@@ -748,6 +897,20 @@ func (s *checkpoint) setVBuckets(vbIDs []uint16) {
 	copy(copied, vbIDs)
 	s.vbIds = copied
 	s.vbIdsMu.Unlock()
+
+	s.vbResetEpochsMu.Lock()
+	if len(s.vbResetEpochs) > 0 {
+		keep := make(map[uint16]struct{}, len(vbIDs))
+		for _, vbID := range vbIDs {
+			keep[vbID] = struct{}{}
+		}
+		for vbID := range s.vbResetEpochs {
+			if _, ok := keep[vbID]; !ok {
+				delete(s.vbResetEpochs, vbID)
+			}
+		}
+	}
+	s.vbResetEpochsMu.Unlock()
 }
 
 func (s *checkpoint) runUnderSaveLock(fn func()) {

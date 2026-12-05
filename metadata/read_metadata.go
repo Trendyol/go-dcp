@@ -1,6 +1,8 @@
 package metadata
 
 import (
+	"context"
+
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/wrapper"
 )
@@ -22,6 +24,13 @@ func (s *readMetadata) Load(
 
 func (s *readMetadata) Clear(_ []uint16) error {
 	return nil
+}
+
+func (s *readMetadata) LoadResetState(ctx context.Context) (*models.CheckpointResetState, error) {
+	if reader, ok := s.metadata.(ResetStateReader); ok {
+		return reader.LoadResetState(ctx)
+	}
+	return nil, nil
 }
 
 func NewReadMetadata(metadata Metadata) Metadata {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -1184,6 +1185,20 @@ func (c *Dcp) applyDefaultLeaderElection() {
 	}
 }
 
+// DefaultPrefetchWorkers returns the default worker count when dcp.prefetch.enabled
+// is true and dcp.prefetch.workers is unset (0): runtime.GOMAXPROCS(0) clamped to
+// [1, MaxPrefetchWorkers], avoiding single-worker serialization across multi-node clusters.
+func DefaultPrefetchWorkers() int {
+	w := runtime.GOMAXPROCS(0)
+	if w < 1 {
+		return 1
+	}
+	if w > MaxPrefetchWorkers {
+		return MaxPrefetchWorkers
+	}
+	return w
+}
+
 func (c *Dcp) applyDefaultDcp() {
 	c.Dcp.Mode = DcpMode(strings.TrimSpace(string(c.Dcp.Mode)))
 
@@ -1208,7 +1223,7 @@ func (c *Dcp) applyDefaultDcp() {
 			}
 		}
 		if c.Dcp.Prefetch.Workers == 0 {
-			c.Dcp.Prefetch.Workers = 1
+			c.Dcp.Prefetch.Workers = DefaultPrefetchWorkers()
 		}
 	}
 }

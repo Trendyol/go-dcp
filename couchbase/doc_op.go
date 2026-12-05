@@ -12,18 +12,24 @@ import (
 const defaultDocOpTimeout = 30 * time.Second
 
 var (
-	errNilAgent          = errors.New("couchbase agent is nil")
-	createDocumentFn     = CreateDocument
-	addDocumentFn        = AddDocument
-	updateDocumentFn     = UpdateDocument
-	deleteDocumentFn     = DeleteDocument
-	upsertXattrsFn       = UpsertXattrs
-	getXattrsFn          = GetXattrs
-	getDocumentFn        = Get
-	createPathFn         = CreatePath
-	deletePathFn         = DeletePath
-	deletePathsWithCasFn = DeletePathsWithCas
+	errNilAgent              = errors.New("couchbase agent is nil")
+	createDocumentFn         = CreateDocument
+	addDocumentWithCasFn     = AddDocumentWithCas
+	replaceDocumentWithCasFn = ReplaceDocumentWithCas
+	updateDocumentFn         = UpdateDocument
+	deleteDocumentFn         = DeleteDocument
+	upsertXattrsWithCasFn    = UpsertXattrsWithCas
+	getXattrsWithCasFn       = GetXattrsWithCas
+	getDocumentFn            = Get
+	createPathFn             = CreatePath
+	deletePathFn             = DeletePath
+	deletePathsWithCasFn     = DeletePathsWithCas
 )
+
+type casOpOutcome struct {
+	cas gocbcore.Cas
+	err error
+}
 
 func checkDocOpPreconditions(ctx context.Context, agent *gocbcore.Agent) error {
 	if agent == nil {
@@ -72,13 +78,28 @@ func AddDocument(ctx context.Context,
 	flags uint32,
 	expiry uint32,
 ) error {
+	_, err := AddDocumentWithCas(ctx, agent, scopeName, collectionName, id, value, flags, expiry)
+	return err
+}
+
+// AddDocumentWithCas atomically creates a new document only if the key does not
+// exist (CmdAdd) and returns the created document's CAS.
+func AddDocumentWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	value []byte,
+	flags uint32,
+	expiry uint32,
+) (gocbcore.Cas, error) {
 	if err := checkDocOpPreconditions(ctx, agent); err != nil {
-		return err
+		return 0, err
 	}
 
 	opm := NewAsyncOp(ctx)
 	deadline := resolveDocOpDeadline(ctx)
-	ch := make(chan error, 1)
+	ch := make(chan casOpOutcome, 1)
 
 	op, err := agent.Add(gocbcore.AddOptions{
 		Key:            id,
@@ -89,17 +110,70 @@ func AddDocument(ctx context.Context,
 		ScopeName:      scopeName,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(_ *gocbcore.StoreResult, err error) {
-		ch <- err
+	}, func(result *gocbcore.StoreResult, err error) {
+		var nextCas gocbcore.Cas
+		if result != nil {
+			nextCas = result.Cas
+		}
+		ch <- casOpOutcome{cas: nextCas, err: err}
 		opm.Resolve()
 	})
 
 	err = opm.Wait(op, err)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	return <-ch
+	out := <-ch
+	return out.cas, out.err
+}
+
+// ReplaceDocumentWithCas atomically replaces an existing document when its CAS
+// matches cas and returns the updated document's CAS.
+func ReplaceDocumentWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	value []byte,
+	flags uint32,
+	expiry uint32,
+	cas gocbcore.Cas,
+) (gocbcore.Cas, error) {
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return 0, err
+	}
+
+	opm := NewAsyncOp(ctx)
+	deadline := resolveDocOpDeadline(ctx)
+	ch := make(chan casOpOutcome, 1)
+
+	op, err := agent.Replace(gocbcore.ReplaceOptions{
+		Key:            id,
+		Value:          value,
+		Flags:          flags,
+		Cas:            cas,
+		Deadline:       deadline,
+		Expiry:         expiry,
+		ScopeName:      scopeName,
+		CollectionName: collectionName,
+		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+	}, func(result *gocbcore.StoreResult, err error) {
+		var nextCas gocbcore.Cas
+		if result != nil {
+			nextCas = result.Cas
+		}
+		ch <- casOpOutcome{cas: nextCas, err: err}
+		opm.Resolve()
+	})
+
+	err = opm.Wait(op, err)
+	if err != nil {
+		return 0, err
+	}
+
+	out := <-ch
+	return out.cas, out.err
 }
 
 func CreateDocument(ctx context.Context,
@@ -225,16 +299,33 @@ func UpsertXattrs(ctx context.Context,
 	value []byte,
 	expiry uint32,
 ) error {
+	_, err := UpsertXattrsWithCas(ctx, agent, scopeName, collectionName, id, path, value, expiry, 0)
+	return err
+}
+
+// UpsertXattrsWithCas sets an XATTR path on id guarded by cas (when non-zero)
+// and returns the updated document's CAS.
+func UpsertXattrsWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	path string,
+	value []byte,
+	expiry uint32,
+	cas gocbcore.Cas,
+) (gocbcore.Cas, error) {
 	if err := checkDocOpPreconditions(ctx, agent); err != nil {
-		return err
+		return 0, err
 	}
 
 	opm := NewAsyncOp(ctx)
 	deadline := resolveDocOpDeadline(ctx)
-	ch := make(chan error, 1)
+	ch := make(chan casOpOutcome, 1)
 
 	op, err := agent.MutateIn(gocbcore.MutateInOptions{
 		Key: id,
+		Cas: cas,
 		Ops: []gocbcore.SubDocOp{
 			{
 				Op:    memd.SubDocOpDictSet,
@@ -249,16 +340,21 @@ func UpsertXattrs(ctx context.Context,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(result *gocbcore.MutateInResult, err error) {
-		ch <- extractMutateInErr(result, err)
+		var nextCas gocbcore.Cas
+		if result != nil {
+			nextCas = result.Cas
+		}
+		ch <- casOpOutcome{cas: nextCas, err: extractMutateInErr(result, err)}
 		opm.Resolve()
 	})
 
 	err = opm.Wait(op, err)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	return <-ch
+	out := <-ch
+	return out.cas, out.err
 }
 
 func GetXattrs(
@@ -269,14 +365,32 @@ func GetXattrs(
 	id []byte,
 	path string,
 ) ([]byte, error) {
+	val, _, err := GetXattrsWithCas(ctx, agent, scopeName, collectionName, id, path)
+	return val, err
+}
+
+// GetXattrsWithCas fetches an XATTR path on id along with the document's CAS.
+// If the document exists but the path is missing, the returned CAS is still populated.
+func GetXattrsWithCas(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	path string,
+) ([]byte, gocbcore.Cas, error) {
 	if err := checkDocOpPreconditions(ctx, agent); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
+	type lookupOutcome struct {
+		val []byte
+		cas gocbcore.Cas
+		err error
+	}
 	opm := NewAsyncOp(ctx)
 	deadline := resolveDocOpDeadline(ctx)
-	errorCh := make(chan error, 1)
-	documentCh := make(chan []byte, 1)
+	ch := make(chan lookupOutcome, 1)
 
 	op, err := agent.LookupIn(gocbcore.LookupInOptions{
 		Key: id,
@@ -292,19 +406,19 @@ func GetXattrs(
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(result *gocbcore.LookupInResult, err error) {
+		var docCas gocbcore.Cas
+		if result != nil {
+			docCas = result.Cas
+		}
 		switch {
 		case err != nil:
-			documentCh <- nil
-			errorCh <- err
+			ch <- lookupOutcome{cas: docCas, err: err}
 		case result == nil || len(result.Ops) == 0:
-			documentCh <- nil
-			errorCh <- errors.New("empty lookup-in result")
+			ch <- lookupOutcome{cas: docCas, err: errors.New("empty lookup-in result")}
 		case result.Ops[0].Err != nil:
-			documentCh <- nil
-			errorCh <- result.Ops[0].Err
+			ch <- lookupOutcome{cas: docCas, err: result.Ops[0].Err}
 		default:
-			documentCh <- result.Ops[0].Value
-			errorCh <- nil
+			ch <- lookupOutcome{val: result.Ops[0].Value, cas: docCas}
 		}
 
 		opm.Resolve()
@@ -312,13 +426,11 @@ func GetXattrs(
 
 	err = opm.Wait(op, err)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	document := <-documentCh
-	err = <-errorCh
-
-	return document, err
+	out := <-ch
+	return out.val, out.cas, out.err
 }
 
 func Get(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte) (*gocbcore.GetResult, error) {

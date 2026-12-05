@@ -68,7 +68,7 @@ debug: false      # Set true to expose /states/offset, /states/followers, and /d
 
 10. **`POST /checkpoints/reset`** *(registered only when `debug: true`)*
     *   Accepts JSON `{"mode": "clear"|"earliest"|"latest"|"offsets", "vBuckets": [0, 1], "allVBuckets": false, "offsets": {"0": {"seqNo": 100, "vbUUID": 12345}}}`.
-    *   Atomically closes the stream without saving stale offsets, applies the reset (preserving untouched vBuckets on full-state `file` metadata), and reopens the stream if it was running. Rejects `metadata.readOnly: true` (`400 Bad Request`) and requires `?group=` or `?bucket=` when multiple debug instances share a port.
+    *   Omitting `vBuckets` with `allVBuckets: false` resets the local pod's assigned vBuckets; setting `allVBuckets: true` (or explicit `vBuckets`/`offsets` owned by other pods) coordinates **cluster-wide** on `metadata.type: couchbase` via per-vBucket CAS fencing and a per-group control document (`_connector:cbgo:<group>:reset`, polled every `2s` and woken immediately on CAS fencing). Only pods whose assigned vBuckets intersect the reset pause (without flushing stale offsets), reload, and reopen; returns `resetEpoch` in the JSON response. Preserves untouched vBuckets on full-state `file` metadata and existing checkpoint JSON format (`resetEpoch` uses `omitempty`). Rejects `metadata.readOnly: true` (`400 Bad Request`) and requires `?group=` or `?bucket=` when multiple debug instances share a port.
 
 11. **`GET /debug/pprof/*`** *(registered only when `debug: true`)*
     *   Standard Go `pprof` profiling endpoints exposed via Fiber's `pprof` middleware.

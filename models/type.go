@@ -168,6 +168,7 @@ type CheckpointDocumentCheckpoint struct {
 type CheckpointDocument struct {
 	Checkpoint *CheckpointDocumentCheckpoint `json:"checkpoint"`
 	BucketUUID string                        `json:"bucketUuid"`
+	ResetEpoch uint64                        `json:"resetEpoch,omitempty"`
 	Corrupted  bool                          `json:"-"`
 }
 

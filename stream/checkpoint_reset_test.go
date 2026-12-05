@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,9 +196,10 @@ func TestResetCheckpoints_OfflineModesAndPartialFilePreservation(t *testing.T) {
 		vbd := NewVBucketDiscovery(mc, cfg, 2, EventBus.New())
 		defer vbd.Close()
 
+		stopCh := make(chan struct{})
 		st := NewStream(
 			mc, fsMeta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
-			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, stopCh, &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
 		).(*stream)
 		st.Open()
 		defer st.Close(true)
@@ -221,9 +223,431 @@ func TestResetCheckpoints_OfflineModesAndPartialFilePreservation(t *testing.T) {
 		if !res.Reopened || !st.IsOpen() {
 			t.Fatalf("expected stream reopened after live reset, res=%+v open=%v", res, st.IsOpen())
 		}
+		select {
+		case <-stopCh:
+			t.Fatal("live ResetCheckpoints must not close stopCh")
+		default:
+		}
 		off, _ := st.offsets.Load(0)
 		if off == nil || off.SeqNo != 12 {
 			t.Fatalf("expected reopened stream to load reset seqNo=12, got %+v", off)
 		}
 	})
+}
+
+type sharedResetStore struct {
+	mu      sync.Mutex
+	docs    map[uint16]*models.CheckpointDocument
+	cas     map[uint16]uint64
+	nextCas uint64
+	reset   *models.CheckpointResetState
+}
+
+func newSharedResetStore() *sharedResetStore {
+	return &sharedResetStore{
+		docs: make(map[uint16]*models.CheckpointDocument),
+		cas:  make(map[uint16]uint64),
+	}
+}
+
+func cloneCheckpointDoc(doc *models.CheckpointDocument) *models.CheckpointDocument {
+	if doc == nil {
+		return nil
+	}
+	cp := *doc
+	if doc.Checkpoint != nil {
+		inner := *doc.Checkpoint
+		if doc.Checkpoint.Snapshot != nil {
+			snap := *doc.Checkpoint.Snapshot
+			inner.Snapshot = &snap
+		}
+		cp.Checkpoint = &inner
+	}
+	return &cp
+}
+
+func cloneResetState(st *models.CheckpointResetState) *models.CheckpointResetState {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	if len(st.VBuckets) > 0 {
+		cp.VBuckets = make(map[uint16]uint64, len(st.VBuckets))
+		for k, v := range st.VBuckets {
+			cp.VBuckets[k] = v
+		}
+	}
+	if len(st.ClearVBuckets) > 0 {
+		cp.ClearVBuckets = make(map[uint16]uint64, len(st.ClearVBuckets))
+		for k, v := range st.ClearVBuckets {
+			cp.ClearVBuckets[k] = v
+		}
+	}
+	return &cp
+}
+
+func (s *sharedResetStore) newPodView(numVBuckets int) *podResetMetadata {
+	return &podResetMetadata{
+		store:       s,
+		numVBuckets: numVBuckets,
+		trackedCas:  make(map[uint16]uint64),
+		absent:      make(map[uint16]bool),
+	}
+}
+
+type podResetMetadata struct {
+	store       *sharedResetStore
+	mu          sync.Mutex
+	trackedCas  map[uint16]uint64
+	absent      map[uint16]bool
+	numVBuckets int
+}
+
+func (p *podResetMetadata) SupportsDirtyOnlySave() bool { return true }
+
+func (p *podResetMetadata) Save(state map[uint16]*models.CheckpointDocument, dirty map[uint16]bool, _ string) error {
+	return p.save(state, dirty, false)
+}
+
+func (p *podResetMetadata) SaveReset(state map[uint16]*models.CheckpointDocument, dirty map[uint16]bool, _ string) error {
+	return p.save(state, dirty, true)
+}
+
+func (p *podResetMetadata) save(state map[uint16]*models.CheckpointDocument, dirty map[uint16]bool, force bool) error {
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var errs []error
+	for vbID, doc := range state {
+		if !dirty[vbID] {
+			continue
+		}
+		if !force {
+			curCas, exists := p.store.cas[vbID]
+			if p.absent[vbID] && exists {
+				errs = append(errs, metadata.ErrCheckpointFenced)
+				continue
+			}
+			if expected, tracked := p.trackedCas[vbID]; tracked && (!exists || curCas != expected) {
+				errs = append(errs, metadata.ErrCheckpointFenced)
+				continue
+			}
+		}
+		p.store.nextCas++
+		p.store.docs[vbID] = cloneCheckpointDoc(doc)
+		p.store.cas[vbID] = p.store.nextCas
+		delete(p.absent, vbID)
+		p.trackedCas[vbID] = p.store.nextCas
+	}
+	return errors.Join(errs...)
+}
+
+func (p *podResetMetadata) Load(vbIDs []uint16, bucketUUID string) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	out := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(p.numVBuckets))
+	exist := false
+	for _, vbID := range vbIDs {
+		if doc, ok := p.store.docs[vbID]; ok {
+			out.Store(vbID, cloneCheckpointDoc(doc))
+			delete(p.absent, vbID)
+			p.trackedCas[vbID] = p.store.cas[vbID]
+			exist = true
+		} else {
+			out.Store(vbID, models.NewEmptyCheckpointDocument(bucketUUID))
+			delete(p.trackedCas, vbID)
+			p.absent[vbID] = true
+		}
+	}
+	return out, exist, nil
+}
+
+func (p *podResetMetadata) Clear(vbIDs []uint16) error {
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, vbID := range vbIDs {
+		delete(p.store.docs, vbID)
+		delete(p.store.cas, vbID)
+		delete(p.trackedCas, vbID)
+		delete(p.absent, vbID)
+	}
+	return nil
+}
+
+func (p *podResetMetadata) LoadResetState(_ context.Context) (*models.CheckpointResetState, error) {
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	return cloneResetState(p.store.reset), nil
+}
+
+func (p *podResetMetadata) ReserveResetEpoch(_ context.Context) (uint64, error) {
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	if p.store.reset == nil {
+		p.store.reset = &models.CheckpointResetState{}
+	}
+	next := max(p.store.reset.Epoch, p.store.reset.NextEpoch) + 1
+	p.store.reset.NextEpoch = next
+	return next, nil
+}
+
+func (p *podResetMetadata) PublishResetEpoch(_ context.Context, reserved uint64, mode string, vbIDs []uint16, all bool) (uint64, error) {
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	if p.store.reset == nil {
+		p.store.reset = &models.CheckpointResetState{}
+	}
+	st := p.store.reset
+	pub := reserved
+	if pub <= st.Epoch {
+		pub = st.Epoch + 1
+	}
+	st.Epoch = pub
+	if st.NextEpoch < pub {
+		st.NextEpoch = pub
+	}
+	isClear := mode == models.CheckpointResetModeClear
+	if all {
+		st.AllEpoch = pub
+		st.VBuckets = nil
+		if isClear && reserved > st.ClearAllEpoch {
+			st.ClearAllEpoch = reserved
+		}
+		st.ClearVBuckets = nil
+		return pub, nil
+	}
+	if st.VBuckets == nil {
+		st.VBuckets = make(map[uint16]uint64)
+	}
+	for _, vb := range vbIDs {
+		st.VBuckets[vb] = pub
+		if isClear {
+			if st.ClearVBuckets == nil {
+				st.ClearVBuckets = make(map[uint16]uint64)
+			}
+			if reserved > st.ClearVBuckets[vb] {
+				st.ClearVBuckets[vb] = reserved
+			}
+		} else {
+			delete(st.ClearVBuckets, vb)
+		}
+	}
+	return pub, nil
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestClusterWideReset_MultiPodConvergenceFencingAndZombieClear(t *testing.T) {
+	ctx := context.Background()
+	shared := newSharedResetStore()
+	for vb := range uint16(4) {
+		shared.nextCas++
+		shared.cas[vb] = shared.nextCas
+		// Legacy pre-reset checkpoint docs with ResetEpoch == 0.
+		shared.docs[vb] = &models.CheckpointDocument{
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   77,
+				SeqNo:    40 + uint64(vb),
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 40 + uint64(vb), EndSeqNo: 40 + uint64(vb)},
+			},
+		}
+	}
+
+	// Verify ReadMetadata exposes ResetStateReader without exposing write ResetCoordinator.
+	roMeta := metadata.NewReadMetadata(shared.newPodView(4))
+	if _, ok := roMeta.(metadata.ResetStateReader); !ok {
+		t.Fatal("expected readMetadata to implement ResetStateReader")
+	}
+	if _, ok := roMeta.(metadata.ResetCoordinator); ok {
+		t.Fatal("readMetadata must not implement ResetCoordinator")
+	}
+
+	makePod := func(memberNum int) (*stream, chan struct{}, *podResetMetadata) {
+		cfg := &config.Dcp{
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:               membership.StaticMembershipType,
+						AssignmentStrategy: "range",
+						MemberNumber:       memberNum,
+						TotalMembers:       2,
+					},
+				},
+			},
+		}
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](4)
+		for vb := range uint16(4) {
+			seqNos.Store(vb, 1000)
+		}
+		mc := &fullStreamMockClient{numVBuckets: 4, seqNos: seqNos}
+		metaView := shared.newPodView(4)
+		vbd := NewVBucketDiscovery(mc, cfg, 4, EventBus.New())
+		t.Cleanup(vbd.Close)
+		stopCh := make(chan struct{})
+		st := NewStream(
+			mc, metaView, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, stopCh, &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.resetWatchInterval = 15 * time.Millisecond
+		st.Open()
+		t.Cleanup(func() { st.Close(true) })
+		return st, stopCh, metaView
+	}
+
+	podA, stopA, _ := makePod(1) // owns [0, 1]
+	podB, stopB, _ := makePod(2) // owns [2, 3]
+
+	// Pod B holds dirty in-memory offset seqNo=99 that must be fenced and never overwrite the reset.
+	podB.setOffset(2, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 99},
+		VbUUID:         77,
+		SeqNo:          99,
+	}, true)
+
+	// 1. Cluster-wide allVBuckets reset sent only to Pod A converges both pods.
+	res, err := podA.ResetCheckpoints(ctx, models.CheckpointResetRequest{
+		Mode:        models.CheckpointResetModeEarliest,
+		AllVBuckets: true,
+	})
+	if err != nil || res.ResetCount != 4 || res.ResetEpoch != 1 || !res.Reopened {
+		t.Fatalf("unexpected allVBuckets reset result: res=%+v err=%v", res, err)
+	}
+	// Simulate an in-flight stale Save on Pod B immediately after reset: must be fenced, not overwrite 0.
+	podB.Save()
+
+	waitForCondition(t, 2*time.Second, "podB to converge to epoch 1 seqNo=0", func() bool {
+		if podB.resetEpoch.Load() != 1 || !podB.IsOpen() {
+			return false
+		}
+		offs, _, _ := podB.GetOffsets()
+		if offs == nil {
+			return false
+		}
+		off2, ok := offs.Load(2)
+		return ok && off2 != nil && off2.SeqNo == 0
+	})
+	for _, ch := range []chan struct{}{stopA, stopB} {
+		select {
+		case <-ch:
+			t.Fatal("cluster-wide reset closed stopCh on live pod")
+		default:
+		}
+	}
+
+	// 2. Partial reset for Pod B's vb 2 sent via Pod A does NOT bounce Pod A and updates only vb 2 on Pod B.
+	podB.setOffset(3, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 33, EndSeqNo: 33},
+		VbUUID:         77,
+		SeqNo:          33,
+	}, true)
+	podB.Save()
+	res, err = podA.ResetCheckpoints(ctx, models.CheckpointResetRequest{
+		Mode: models.CheckpointResetModeOffsets,
+		Offsets: map[uint16]models.CheckpointResetOffset{
+			2: {SeqNo: 17, VbUUID: 77},
+		},
+	})
+	if err != nil || res.Reopened || res.ResetEpoch != 2 {
+		t.Fatalf("expected remote-only partial reset without local reopen, res=%+v err=%v", res, err)
+	}
+	waitForCondition(t, 2*time.Second, "podB to reload vb 2 at seqNo=17 and preserve vb 3", func() bool {
+		if podB.resetEpoch.Load() != 2 || !podB.IsOpen() {
+			return false
+		}
+		offs, _, _ := podB.GetOffsets()
+		if offs == nil {
+			return false
+		}
+		off2, _ := offs.Load(2)
+		off3, _ := offs.Load(3)
+		return off2 != nil && off2.SeqNo == 17 && off3 != nil && off3.SeqNo == 33
+	})
+	waitForCondition(t, 2*time.Second, "podA to advance resetEpoch to 2 without bouncing", func() bool {
+		return podA.resetEpoch.Load() == 2 && podA.IsOpen()
+	})
+
+	// 3. Partial clear on vb 2 discards a stale pre-clear zombie doc (ResetEpoch=1 < ClearEpoch=3)
+	// while keeping untouched legacy doc vb 3 (ResetEpoch=0) intact.
+	shared.mu.Lock()
+	shared.docs[3] = &models.CheckpointDocument{
+		ResetEpoch: 0,
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   77,
+			SeqNo:    33,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 33, EndSeqNo: 33},
+		},
+	}
+	shared.nextCas++
+	shared.cas[3] = shared.nextCas
+	shared.mu.Unlock()
+
+	// Offline/API clear of vb 2 (epoch 3), then inject stale pre-clear zombie doc for vb 2 before reload.
+	ep3, err := shared.newPodView(4).ReserveResetEpoch(ctx)
+	if err != nil || ep3 != 3 {
+		t.Fatalf("reserve ep3 = %d, %v", ep3, err)
+	}
+	if err := shared.newPodView(4).Clear([]uint16{2}); err != nil {
+		t.Fatal(err)
+	}
+	shared.mu.Lock()
+	shared.nextCas++
+	shared.cas[2] = shared.nextCas
+	shared.docs[2] = &models.CheckpointDocument{
+		ResetEpoch: ep3 - 1,
+		Checkpoint: &models.CheckpointDocumentCheckpoint{
+			VbUUID:   77,
+			SeqNo:    888,
+			Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 888, EndSeqNo: 888},
+		},
+	}
+	shared.mu.Unlock()
+	if _, err := shared.newPodView(4).PublishResetEpoch(ctx, ep3, models.CheckpointResetModeClear, []uint16{2}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 2*time.Second, "podB to discard zombie vb 2 and keep legacy vb 3", func() bool {
+		if podB.resetEpoch.Load() != 3 || !podB.IsOpen() {
+			return false
+		}
+		offs, _, _ := podB.GetOffsets()
+		if offs == nil {
+			return false
+		}
+		off2, _ := offs.Load(2)
+		off3, _ := offs.Load(3)
+		return off2 != nil && off2.SeqNo == 0 && off3 != nil && off3.SeqNo == 33
+	})
+
+	// Post-clear progress saved on vb 2 is stamped with ResetEpoch=3 so future loads keep it.
+	podB.setOffset(2, &models.Offset{
+		SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 5, EndSeqNo: 5},
+		VbUUID:         77,
+		SeqNo:          5,
+	}, true)
+	podB.Save()
+	shared.mu.Lock()
+	savedDoc2 := cloneCheckpointDoc(shared.docs[2])
+	shared.mu.Unlock()
+	if savedDoc2 == nil || savedDoc2.Checkpoint.SeqNo != 5 || savedDoc2.ResetEpoch != 3 {
+		t.Fatalf("expected post-clear save stamped with resetEpoch=3, got %+v", savedDoc2)
+	}
 }

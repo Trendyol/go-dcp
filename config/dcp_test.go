@@ -799,7 +799,7 @@ func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("default config failed validation: %v", err)
 	}
 
-	// Enabled without explicit bufferSize/workers inherits dcp.bufferSize and workers=1.
+	// Enabled without explicit bufferSize/workers inherits dcp.bufferSize and DefaultPrefetchWorkers().
 	enabled := &Dcp{
 		Dcp: ExternalDcp{
 			BufferSize: "8mb",
@@ -807,14 +807,26 @@ func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
 		},
 	}
 	enabled.ApplyDefaults()
-	if enabled.Dcp.Prefetch.Workers != 1 {
-		t.Fatalf("expected default prefetch workers = 1, got %d", enabled.Dcp.Prefetch.Workers)
+	wantWorkers := DefaultPrefetchWorkers()
+	if enabled.Dcp.Prefetch.Workers != wantWorkers || wantWorkers < 1 || wantWorkers > MaxPrefetchWorkers {
+		t.Fatalf("expected default prefetch workers = %d, got %d", wantWorkers, enabled.Dcp.Prefetch.Workers)
 	}
 	if got := helpers.ResolveUnionIntOrStringValue(enabled.Dcp.Prefetch.BufferSize); got != 8*1024*1024 {
 		t.Fatalf("expected prefetch bufferSize to inherit 8mb, got %d", got)
 	}
 	if err := enabled.Validate(); err != nil {
 		t.Fatalf("enabled prefetch config failed validation: %v", err)
+	}
+
+	// Explicit workers=1 is preserved for callers requiring single-worker serialization.
+	single := &Dcp{
+		Dcp: ExternalDcp{
+			Prefetch: DCPPrefetch{Enabled: true, Workers: 1},
+		},
+	}
+	single.ApplyDefaults()
+	if single.Dcp.Prefetch.Workers != 1 {
+		t.Fatalf("expected explicit prefetch workers = 1 to be preserved, got %d", single.Dcp.Prefetch.Workers)
 	}
 
 	// Explicit custom bufferSize and workers are preserved.

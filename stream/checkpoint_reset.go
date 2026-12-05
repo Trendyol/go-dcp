@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/couchbase"
@@ -14,6 +15,12 @@ import (
 	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/couchbase/gocbcore/v10"
+)
+
+const (
+	defaultResetWatchInterval    = 2 * time.Second
+	fastResetWatchRetryInterval  = 100 * time.Millisecond
+	defaultResetWatchReadTimeout = 5 * time.Second
 )
 
 var (
@@ -295,6 +302,9 @@ func saveResetDocs(
 		for _, vbID := range vbIDs {
 			dirty[vbID] = true
 		}
+		if coord, ok := meta.(metadata.ResetCoordinator); ok {
+			return coord.SaveReset(docs, dirty, bucketUUID)
+		}
 		return meta.Save(docs, dirty, bucketUUID)
 	}
 
@@ -378,6 +388,70 @@ func buildResetDocsByMode(
 	}
 }
 
+func isFullResetScope(req models.CheckpointResetRequest, mode string, vbCount, numVBuckets int) bool {
+	return req.AllVBuckets ||
+		(len(req.VBuckets) == 0 && mode != models.CheckpointResetModeOffsets) ||
+		(numVBuckets > 0 && vbCount >= numVBuckets)
+}
+
+func stampResetEpoch(docs map[uint16]*models.CheckpointDocument, epoch uint64) {
+	if epoch == 0 {
+		return
+	}
+	for _, doc := range docs {
+		if doc != nil {
+			doc.ResetEpoch = epoch
+		}
+	}
+}
+
+func publishResetEpochIfCoordinated(
+	ctx context.Context,
+	coord metadata.ResetCoordinator,
+	reservedEpoch uint64,
+	mode string,
+	vbIDs []uint16,
+	isAll bool,
+) (uint64, error) {
+	if coord == nil {
+		return 0, nil
+	}
+	publishedEpoch, err := coord.PublishResetEpoch(ctx, reservedEpoch, mode, vbIDs, isAll)
+	if err != nil {
+		return 0, fmt.Errorf("publish checkpoint reset epoch: %w", err)
+	}
+	return publishedEpoch, nil
+}
+
+func executeCheckpointResetMutation(
+	ctx context.Context,
+	cp *checkpoint,
+	meta metadata.Metadata,
+	req models.CheckpointResetRequest,
+	mode string,
+	vbIDs []uint16,
+	numVBuckets int,
+	bucketUUID string,
+	reservedEpoch uint64,
+) error {
+	if mode == models.CheckpointResetModeClear {
+		partial := len(req.VBuckets) > 0 && !req.AllVBuckets && (numVBuckets <= 0 || len(vbIDs) < numVBuckets)
+		if err := clearResetDocs(meta, vbIDs, partial, bucketUUID); err != nil {
+			return fmt.Errorf("clear checkpoints: %w", err)
+		}
+		return nil
+	}
+	docs, err := buildResetDocsByMode(ctx, cp, mode, vbIDs, req.Offsets, bucketUUID)
+	if err != nil {
+		return err
+	}
+	stampResetEpoch(docs, reservedEpoch)
+	if err := saveResetDocs(meta, docs, vbIDs, numVBuckets, bucketUUID); err != nil {
+		return fmt.Errorf("save reset checkpoints: %w", err)
+	}
+	return nil
+}
+
 // ResetCheckpoints clears or rewrites persisted checkpoints according to req.
 // Safe for offline CLI/ops usage as well as live stream resets (via (*stream).ResetCheckpoints).
 func ResetCheckpoints(
@@ -411,11 +485,7 @@ func ResetCheckpoints(
 		return nil, err
 	}
 
-	cp := &checkpoint{
-		client:   client,
-		metadata: meta,
-		config:   cfg,
-	}
+	cp := &checkpoint{client: client, metadata: meta, config: cfg}
 	if cfg != nil && cfg.Checkpoint.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, cfg.Checkpoint.Timeout)
@@ -427,37 +497,86 @@ func ResetCheckpoints(
 		bucketUUID = cp.currentBucketUUID()
 	}
 
-	if mode == models.CheckpointResetModeClear {
-		partial := len(req.VBuckets) > 0 && !req.AllVBuckets && (numVBuckets <= 0 || len(vbIDs) < numVBuckets)
-		if err := clearResetDocs(meta, vbIDs, partial, bucketUUID); err != nil {
-			return nil, fmt.Errorf("clear checkpoints: %w", err)
+	coord, _ := meta.(metadata.ResetCoordinator)
+	var reservedEpoch uint64
+	if coord != nil {
+		reservedEpoch, err = coord.ReserveResetEpoch(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reserve checkpoint reset epoch: %w", err)
 		}
-		return &models.CheckpointResetResult{
-			Mode:       mode,
-			BucketUUID: bucketUUID,
-			VBuckets:   vbIDs,
-			ResetCount: len(vbIDs),
-		}, nil
 	}
 
-	docs, err := buildResetDocsByMode(ctx, cp, mode, vbIDs, req.Offsets, bucketUUID)
-	if err != nil {
+	if err := executeCheckpointResetMutation(ctx, cp, meta, req, mode, vbIDs, numVBuckets, bucketUUID, reservedEpoch); err != nil {
 		return nil, err
 	}
-	if err := saveResetDocs(meta, docs, vbIDs, numVBuckets, bucketUUID); err != nil {
-		return nil, fmt.Errorf("save reset checkpoints: %w", err)
+	isAll := isFullResetScope(req, mode, len(vbIDs), numVBuckets)
+	publishedEpoch, err := publishResetEpochIfCoordinated(ctx, coord, reservedEpoch, mode, vbIDs, isAll)
+	if err != nil {
+		return nil, err
 	}
 	return &models.CheckpointResetResult{
 		Mode:       mode,
 		BucketUUID: bucketUUID,
 		VBuckets:   vbIDs,
+		ResetEpoch: publishedEpoch,
 		ResetCount: len(vbIDs),
 	}, nil
 }
 
-// ResetCheckpoints atomically pauses the live stream without flushing stale offsets,
-// applies the requested checkpoint reset under the shared checkpoint save lock,
-// and reopens the stream if it was previously running.
+func vBucketsIntersect(a, b []uint16) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[uint16]struct{}, len(a))
+	for _, vb := range a {
+		set[vb] = struct{}{}
+	}
+	for _, vb := range b {
+		if _, ok := set[vb]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *stream) effectiveNumVBuckets() int {
+	n := int(s.numVBuckets.Load())
+	if n <= 0 && s.client != nil {
+		n = s.client.GetNumVBuckets()
+	}
+	return n
+}
+
+func (s *stream) prepareLiveResetLocked(
+	req models.CheckpointResetRequest,
+	numVBuckets int,
+) (models.CheckpointResetRequest, bool, error) {
+	effectiveReq := req
+	mode := normalizeResetMode(req.Mode)
+	s.stateMu.RLock()
+	wasOpen := s.open
+	assigned := s.currentAssignedVBIDsLocked()
+	s.stateMu.RUnlock()
+
+	if len(effectiveReq.VBuckets) == 0 && !effectiveReq.AllVBuckets && mode != models.CheckpointResetModeOffsets && len(assigned) > 0 {
+		effectiveReq.VBuckets = assigned
+	}
+	targetVBIDs, err := resolveResetVBuckets(effectiveReq, mode, numVBuckets)
+	if err != nil {
+		return effectiveReq, false, err
+	}
+	dirtyOnly := false
+	if dom, ok := s.metadata.(metadata.DirtyOnlyMetadata); ok {
+		dirtyOnly = dom.SupportsDirtyOnlySave()
+	}
+	return effectiveReq, wasOpen && (!dirtyOnly || vBucketsIntersect(assigned, targetVBIDs)), nil
+}
+
+// ResetCheckpoints atomically pauses the live stream without flushing stale offsets
+// (when any assigned vBucket or full-state metadata file is affected), applies the
+// requested checkpoint reset under the shared checkpoint save lock, publishes the
+// cluster-wide reset epoch when supported by the metadata backend, and reopens the
+// stream if it was paused.
 func (s *stream) ResetCheckpoints(
 	ctx context.Context,
 	req models.CheckpointResetRequest,
@@ -469,10 +588,7 @@ func (s *stream) ResetCheckpoints(
 		return nil, errors.New("stream is permanently closed")
 	}
 
-	numVBuckets := int(s.numVBuckets.Load())
-	if numVBuckets <= 0 && s.client != nil {
-		numVBuckets = s.client.GetNumVBuckets()
-	}
+	numVBuckets := s.effectiveNumVBuckets()
 	if err := ValidateCheckpointResetRequest(req, numVBuckets); err != nil {
 		return nil, err
 	}
@@ -484,20 +600,14 @@ func (s *stream) ResetCheckpoints(
 		return nil, errors.New("stream is permanently closed")
 	}
 
-	effectiveReq := req
-	mode := normalizeResetMode(req.Mode)
-	s.stateMu.RLock()
-	wasOpen := s.open
-	assigned := s.currentAssignedVBIDsLocked()
-	s.stateMu.RUnlock()
-
-	if len(effectiveReq.VBuckets) == 0 && !effectiveReq.AllVBuckets && mode != models.CheckpointResetModeOffsets && len(assigned) > 0 {
-		effectiveReq.VBuckets = assigned
+	effectiveReq, needLocalBounce, err := s.prepareLiveResetLocked(req, numVBuckets)
+	if err != nil {
+		return nil, err
 	}
-
-	if wasOpen {
-		// Close without saving stale pre-reset offsets so concurrent saves cannot overwrite the reset.
-		s.closeLockedWithOptions(false, true)
+	if needLocalBounce {
+		// Close without saving stale pre-reset offsets and without marking lifecycle terminal
+		// so s.stopCh stays open while the stream reopens from the reset checkpoints.
+		s.closeLockedForReset()
 	}
 
 	s.checkpointSaveLock.Lock()
@@ -507,14 +617,192 @@ func (s *stream) ResetCheckpoints(
 	}
 	s.checkpointSaveLock.Unlock()
 
-	if wasOpen && !s.closed.Load() {
+	s.finishLiveResetLocked(needLocalBounce, res, err)
+	return res, err
+}
+
+func (s *stream) finishLiveResetLocked(needLocalBounce bool, res *models.CheckpointResetResult, err error) {
+	if needLocalBounce && !s.closed.Load() {
 		s.openLocked(false)
 		if res != nil {
 			res.Reopened = true
 		}
+	} else if !needLocalBounce && err == nil && res != nil && res.ResetEpoch > 0 {
+		s.notifyResetWatch()
 	}
 	if err == nil && res != nil {
-		logger.Log.Info("checkpoints reset", "mode", res.Mode, "resetCount", res.ResetCount, "reopened", res.Reopened)
+		logger.Log.Info(
+			"checkpoints reset",
+			"mode", res.Mode,
+			"resetCount", res.ResetCount,
+			"resetEpoch", res.ResetEpoch,
+			"reopened", res.Reopened,
+		)
 	}
-	return res, err
+}
+
+func (s *stream) effectiveResetWatchInterval() time.Duration {
+	if s.resetWatchInterval > 0 {
+		return s.resetWatchInterval
+	}
+	return defaultResetWatchInterval
+}
+
+func (s *stream) resetWatchReadTimeout() time.Duration {
+	timeout := defaultResetWatchReadTimeout
+	if s.config != nil && s.config.Checkpoint.Timeout > 0 && s.config.Checkpoint.Timeout < timeout {
+		timeout = s.config.Checkpoint.Timeout
+	}
+	return timeout
+}
+
+func (s *stream) notifyResetWatch() {
+	if s.resetWakeCh == nil {
+		return
+	}
+	select {
+	case s.resetWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *stream) notifyResetWatchIfNewer(cp *checkpoint) {
+	if cp != nil && cp.loadedResetEpoch() > s.resetEpoch.Load() {
+		s.notifyResetWatch()
+	}
+}
+
+func (s *stream) startResetWatcher() {
+	reader, ok := s.metadata.(metadata.ResetStateReader)
+	if !ok || reader == nil {
+		return
+	}
+	s.resetWatchMu.Lock()
+	if s.resetWatchStarted || s.resetWatchStopped || s.closed.Load() {
+		s.resetWatchMu.Unlock()
+		return
+	}
+	if s.resetWakeCh == nil {
+		s.resetWakeCh = make(chan struct{}, 1)
+	}
+	s.resetWatchStarted = true
+	s.resetWatchWg.Add(1)
+	s.resetWatchMu.Unlock()
+
+	go s.resetWatchLoop(reader)
+}
+
+func (s *stream) stopResetWatcher() {
+	s.resetWatchMu.Lock()
+	s.resetWatchStopped = true
+	s.resetWatchMu.Unlock()
+	s.resetWatchWg.Wait()
+}
+
+func (s *stream) resetWatchLoop(reader metadata.ResetStateReader) {
+	defer s.resetWatchWg.Done()
+
+	interval := s.effectiveResetWatchInterval()
+	retryInterval := min(interval, fastResetWatchRetryInterval)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-s.closedCh:
+			return
+		case <-s.resetWakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
+
+		if s.closed.Load() {
+			return
+		}
+		if s.pollRemoteResetState(reader) {
+			timer.Reset(retryInterval)
+		} else {
+			timer.Reset(interval)
+		}
+	}
+}
+
+func (s *stream) newResetWatchContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.resetWatchReadTimeout())
+	if s.closedCh == nil {
+		return ctx, cancel
+	}
+	done := make(chan struct{})
+	closedCh := s.closedCh
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+		case <-closedCh:
+			cancel()
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-done
+	}
+}
+
+func (s *stream) pollRemoteResetState(reader metadata.ResetStateReader) bool {
+	ctx, cancel := s.newResetWatchContext()
+	state, err := reader.LoadResetState(ctx)
+	cancel()
+	if err != nil {
+		if !s.closed.Load() {
+			logger.Log.Warn("failed to poll checkpoint reset state", "error", err)
+		}
+		return false
+	}
+	if state == nil {
+		return false
+	}
+	localEpoch := s.resetEpoch.Load()
+	if state.Epoch > localEpoch {
+		s.applyRemoteResetState(state)
+		localEpoch = s.resetEpoch.Load()
+	}
+	return state.NextEpoch > localEpoch
+}
+
+func (s *stream) applyRemoteResetState(state *models.CheckpointResetState) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if s.closed.Load() {
+		return
+	}
+	s.stateMu.RLock()
+	wasOpen := s.open
+	assigned := s.currentAssignedVBIDsLocked()
+	s.stateMu.RUnlock()
+
+	localEpoch := s.resetEpoch.Load()
+	if !wasOpen || state.Epoch <= localEpoch {
+		return
+	}
+	if !state.AffectsAny(assigned, localEpoch) {
+		s.resetEpoch.Store(state.Epoch)
+		return
+	}
+
+	logger.Log.Info(
+		"remote checkpoint reset detected, reloading stream",
+		"previousEpoch", localEpoch,
+		"resetEpoch", state.Epoch,
+		"assignedCount", len(assigned),
+	)
+	s.closeLockedForReset()
+	if !s.closed.Load() {
+		s.openLocked(false)
+	}
 }

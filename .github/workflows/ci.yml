@@ -102,6 +102,8 @@ jobs:
     name: Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      coverage: ${{ steps.coverage.outputs.total }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,13 +123,16 @@ jobs:
         run: go test -race -covermode=atomic -coverprofile=coverage.out -v ./...
 
       - name: Generate coverage report
+        id: coverage
         run: |
           go tool cover -func=coverage.out | tee coverage.txt
           go tool cover -html=coverage.out -o coverage.html
+          total="$(tail -n 1 coverage.txt | awk '{print $NF}')"
+          echo "total=${total}" >> "$GITHUB_OUTPUT"
           {
             echo "## Unit Test Coverage Report"
             echo ""
-            echo "**Total Coverage:** \`$(tail -n 1 coverage.txt | awk '{print $NF}')\`"
+            echo "**Total Coverage:** \`${total}\`"
             echo ""
             echo "<details>"
             echo "<summary>Function Coverage Details</summary>"
@@ -150,10 +155,55 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  coverage-badge:
+    name: Update Coverage Badge
+    needs: [unit-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.unit-tests.outputs.coverage != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish coverage badge JSON
+        env:
+          COVERAGE: ${{ needs.unit-tests.outputs.coverage }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$COVERAGE" =~ ^[0-9]+(\.[0-9]+)?%$ ]]; then
+            echo "::error::Unexpected coverage format: ${COVERAGE}"
+            exit 1
+          fi
+          pct="${COVERAGE%\%}"
+          color="$(awk -v p="$pct" 'BEGIN {
+            if (p >= 80) print "brightgreen";
+            else if (p >= 70) print "green";
+            else if (p >= 60) print "yellowgreen";
+            else if (p >= 50) print "yellow";
+            else if (p >= 40) print "orange";
+            else print "red";
+          }')"
+          payload="$(printf '{"schemaVersion":1,"label":"coverage","message":"%s","color":"%s"}\n' "$COVERAGE" "$color")"
+          existing="$(curl -sf "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/badges/coverage.json" || true)"
+          if [ "${existing}" = "${payload%$'\n'}" ]; then
+            echo "Coverage badge unchanged (${COVERAGE}), skipping push."
+            exit 0
+          fi
+          workdir="$(mktemp -d)"
+          cd "$workdir"
+          git init -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '%s\n' "${payload}" > coverage.json
+          git add coverage.json
+          git commit -m "chore: update coverage badge (${COVERAGE})"
+          auth_header="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/badges
+
   security-gates:
     name: Security Gates
     needs: [lint, build, unit-tests]
-    uses: Trendyol/security-actions/.github/workflows/security-gates.yml@master
+    uses: Trendyol/security-actions/.github/workflows/security-gates.yml@ce2b040299c66a974bd6b70ca7b77bcf60cc5fb7 # master
     permissions:
       actions: read
       contents: read

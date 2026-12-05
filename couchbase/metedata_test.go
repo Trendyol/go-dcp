@@ -142,13 +142,12 @@ func setupCBMetadataStore(t *testing.T) map[string][]byte {
 	getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) (*gocbcore.GetResult, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		key := string(id)
-		curCas, exists := docCas[key]
+		curCas, exists := docCas[string(id)]
 		if !exists {
 			return nil, &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
 		}
 		return &gocbcore.GetResult{
-			Value: append([]byte(nil), bodyStore[key]...),
+			Value: append([]byte(nil), bodyStore[string(id)]...),
 			Cas:   curCas,
 		}, nil
 	}

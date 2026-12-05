@@ -19,3 +19,16 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/examples/grafana"
+      - "/examples/grafana/couchbase"
+      - "/examples/simple"
+      - "/test/k8s"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"

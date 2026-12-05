@@ -345,3 +345,30 @@ func TestDecodeDcpPayloadZeroCopy_AndPool(t *testing.T) {
 		}
 	}
 }
+
+func FuzzDecodeDcpPayload(f *testing.F) {
+	rawFramed := buildRawXattrPayload(
+		[]xattrPair{{key: "_sync", val: []byte(`{"rev":"1"}`)}},
+		[]byte(`{"id":1}`),
+	)
+	f.Add([]byte(nil), uint8(0))
+	f.Add(rawFramed, uint8(memd.DatatypeFlagXattrs|memd.DatatypeFlagJSON))
+	f.Add(snappy.Encode(nil, rawFramed), uint8(memd.DatatypeFlagXattrs|memd.DatatypeFlagCompressed|memd.DatatypeFlagJSON))
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0x0f}, uint8(memd.DatatypeFlagCompressed))
+	f.Add([]byte{0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00}, uint8(memd.DatatypeFlagXattrs))
+
+	f.Fuzz(func(t *testing.T, payload []byte, dt uint8) {
+		body1, _, outDT1, err1 := decodeDcpPayload(payload, dt)
+		body2, xattrSec, outDT2, _, _, err2 := decodeDcpPayloadZeroCopy(payload, dt, nil)
+		if (err1 == nil) != (err2 == nil) {
+			t.Fatalf("decoder error mismatch for dt=%08b: alloc=%v zeroCopy=%v", dt, err1, err2)
+		}
+		if err1 == nil {
+			if outDT1 != outDT2 || !bytes.Equal(body1, body2) {
+				t.Fatalf("decoder output mismatch for dt=%08b: outDT=(%d,%d) len=(%d,%d)",
+					dt, outDT1, outDT2, len(body1), len(body2))
+			}
+			_ = xattrSec
+		}
+	})
+}

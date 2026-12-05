@@ -193,3 +193,24 @@ func TestConvertToBytes(t *testing.T) {
 		}
 	}
 }
+
+func FuzzParseUnionIntOrStringValue(f *testing.F) {
+	for _, seed := range []string{
+		"", "0", "1B", "512kb", "1mb", "4mb", "5,5mb", "8.5MB", "10gb",
+		"-4mb", "15TB", " 16mb ", "9999999999999999999999999", "NaN", "invalid",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		val, err := ParseUnionIntOrStringValue(input)
+		if err != nil {
+			return
+		}
+		if val < 0 {
+			t.Fatalf("ParseUnionIntOrStringValue(%q) returned negative value %d", input, val)
+		}
+		if resolved := ResolveUnionIntOrStringValue(input); resolved != val {
+			t.Fatalf("ResolveUnionIntOrStringValue(%q) = %d, want %d", input, resolved, val)
+		}
+	})
+}

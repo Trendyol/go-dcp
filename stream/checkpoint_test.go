@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -933,6 +934,134 @@ func TestCheckpoint_InvalidatedSnapshotBoundsAndMissingFailoverLogDirty(t *testi
 			if d, _ := dirty.Load(vb); !d {
 				t.Fatalf("expected vb %d to remain dirty when vbUUID could not be resolved", vb)
 			}
+		}
+	})
+}
+
+type blockingFailoverClient struct {
+	fakeCheckpointClient
+	started chan struct{}
+}
+
+func (c *blockingFailoverClient) GetFailOverLogsWithContext(ctx context.Context, _ uint16) ([]gocbcore.FailoverEntry, error) {
+	select {
+	case c.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestCheckpoint_IncompleteDumpOffsetsRollbackAndCancelableResolve(t *testing.T) {
+	t.Run("panics on nil or incomplete metadata dump", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		seqNos.Store(0, 10)
+		seqNos.Store(1, 20)
+		fc := &fakeCheckpointClient{numVBuckets: 2, seqNos: seqNos}
+		cfg := &config.Dcp{
+			Checkpoint: config.Checkpoint{AutoReset: config.CheckpointAutoResetEarliest},
+		}
+
+		for _, tc := range []struct {
+			name string
+			dump *wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument]
+		}{
+			{name: "nil dump", dump: nil},
+			{
+				name: "missing vbID",
+				dump: func() *wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument] {
+					m := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+					m.Store(0, models.NewEmptyCheckpointDocument("b1"))
+					return m
+				}(),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				meta := &fakeCheckpointMetadata{loadState: tc.dump, loadExist: true}
+				cp := NewCheckpoint(nil, []uint16{0, 1}, fc, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+				cp.bucketUUID = "b1"
+				defer func() {
+					if r := recover(); r == nil {
+						t.Fatalf("expected panic for %s", tc.name)
+					}
+				}()
+				cp.Load()
+			})
+		}
+	})
+
+	t.Run("rollbackAllToZero resolves non-zero VbUUID for autoReset=offsets", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		seqNos.Store(0, 10)
+		seqNos.Store(1, 0)
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+		loadState.Store(0, &models.CheckpointDocument{
+			BucketUUID: "b1",
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   11,
+				SeqNo:    99,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 99},
+			},
+		})
+		loadState.Store(1, models.NewEmptyCheckpointDocument("b1"))
+
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		fc := &fakeCheckpointClient{
+			numVBuckets: 2,
+			seqNos:      seqNos,
+			failoverLogs: map[uint16][]gocbcore.FailoverEntry{
+				0: {{VbUUID: 700, SeqNo: 0}},
+				1: {{VbUUID: 800, SeqNo: 0}},
+			},
+		}
+		cfg := &config.Dcp{
+			Checkpoint: config.Checkpoint{
+				AutoReset:                   config.CheckpointAutoResetOffsets,
+				RollbackToZeroWhenCorrupted: true,
+			},
+		}
+		cp := NewCheckpoint(nil, []uint16{0, 1}, fc, meta, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+		cp.bucketUUID = "b1"
+
+		offsets, _, _ := cp.Load()
+		o0, _ := offsets.Load(0)
+		o1, _ := offsets.Load(1)
+		if o0 == nil || o0.VbUUID != 700 || o0.SeqNo != 0 {
+			t.Fatalf("vb 0 offset = %+v, want VbUUID=700 SeqNo=0", o0)
+		}
+		if o1 == nil || o1.VbUUID != 800 || o1.SeqNo != 0 {
+			t.Fatalf("vb 1 offset = %+v, want VbUUID=800 SeqNo=0", o1)
+		}
+	})
+
+	t.Run("resolveZeroVbUUIDs exits promptly when closedCh closes", func(t *testing.T) {
+		closedCh := make(chan struct{})
+		bc := &blockingFailoverClient{
+			fakeCheckpointClient: fakeCheckpointClient{numVBuckets: 1},
+			started:              make(chan struct{}, 1),
+		}
+		cfg := &config.Dcp{
+			Checkpoint: config.Checkpoint{AutoReset: CheckpointAutoResetTypeLatest},
+		}
+		cp := NewCheckpoint(nil, []uint16{0}, bc, &fakeCheckpointMetadata{}, cfg, offset.NewOffsetLatestSeqNoInit(cfg)).(*checkpoint)
+		cp.bindCloseChannel(closedCh)
+
+		ctx, cancel := cp.newLoadContext()
+		defer cancel()
+		done := make(chan map[uint16]gocbcore.VbUUID, 1)
+		go func() {
+			done <- cp.resolveZeroVbUUIDs(ctx, []uint16{0})
+		}()
+		<-bc.started
+		close(closedCh)
+
+		select {
+		case res := <-done:
+			if len(res) != 0 {
+				t.Fatalf("expected empty result on cancel, got %+v", res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("resolveZeroVbUUIDs did not exit promptly after closedCh closed")
 		}
 	})
 }

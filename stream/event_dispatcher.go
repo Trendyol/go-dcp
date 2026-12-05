@@ -787,6 +787,24 @@ func (d *eventDispatcher) drainAll() {
 	}
 }
 
+func (d *eventDispatcher) hasInFlight() bool {
+	if d == nil {
+		return false
+	}
+	if d.queuedEvents.Load() > 0 {
+		return true
+	}
+	for _, shard := range d.shards {
+		shard.mu.Lock()
+		busy := shard.inFlight || shard.queue.len() > 0
+		shard.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *eventDispatcher) wait() {
 	if d == nil {
 		return

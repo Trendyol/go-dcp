@@ -3722,7 +3722,7 @@ func TestStream_FiniteModeEndTimeRebalanceRaceZeroVBsAndBacklogCatchup(t *testin
 		}
 		lc := newStreamLifecycle()
 		st := &stream{config: cfg}
-		st.openAssignedStreamsLocked(nil, lc)
+		st.openAssignedStreamsLocked(nil, lc, time.Now())
 
 		select {
 		case terminal := <-lc.done:
@@ -3863,13 +3863,100 @@ func TestStream_IncrementalFullStateConcurrentSaveMarksAddedDirtyAndForceFullReb
 		st.acquireAddedVBucketsLocked([]uint16{1}, []uint16{0, 1})
 		st.opMu.Unlock()
 
+		// Immediate full-state recovery Save() restores vb 1 alongside vb 0 right away.
+		meta.mu.Lock()
+		saved := meta.savedDump
+		saveCount := meta.saveCalls
+		meta.mu.Unlock()
+		if saveCount < 2 {
+			t.Fatalf("expected immediate recovery full-state Save after concurrent Save, got %d save calls", saveCount)
+		}
+		if saved[0] == nil || saved[0].Checkpoint.SeqNo != 12 {
+			t.Fatalf("expected saved vb 0 seqNo=12, got %+v", saved[0])
+		}
+		if saved[1] == nil || saved[1].Checkpoint.SeqNo != 20 {
+			t.Fatalf("expected saved vb 1 seqNo=20 after immediate recovery Save, got %+v", saved[1])
+		}
 		_, dirty, anyDirty := st.GetOffsets()
 		d1, _ := dirty.Load(1)
-		if !d1 || !anyDirty {
-			t.Fatalf("expected added vb 1 to be marked dirty after concurrent full-state Save, d1=%v anyDirty=%v", d1, anyDirty)
+		if d1 || anyDirty {
+			t.Fatalf("expected dirty flags cleared after successful recovery Save, d1=%v anyDirty=%v", d1, anyDirty)
 		}
 		if open, active, assigned := st.ActiveStreamStatus(); !open || active != 2 || assigned != 2 {
 			t.Fatalf("expected atomic ActiveStreamStatus (true, 2, 2), got (%v, %d, %d)", open, active, assigned)
+		}
+	})
+
+	t.Run("failed immediate full-state recovery Save keeps added vBucket dirty", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		seqNos.Store(0, 10)
+		seqNos.Store(1, 20)
+		mockClient := &fullStreamMockClient{numVBuckets: 2, seqNos: seqNos}
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+		loadState.Store(0, &models.CheckpointDocument{
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   11,
+				SeqNo:    10,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 10},
+			},
+		})
+		loadState.Store(1, &models.CheckpointDocument{
+			Checkpoint: &models.CheckpointDocumentCheckpoint{
+				VbUUID:   22,
+				SeqNo:    20,
+				Snapshot: &models.CheckpointDocumentSnapshot{StartSeqNo: 1, EndSeqNo: 20},
+			},
+		})
+
+		var stRef *stream
+		var injectedSave atomic.Bool
+		meta := &hookedFullStateMetadata{
+			loadState: loadState,
+			failOn:    2,
+			onLoad: func(vbIDs []uint16) {
+				if len(vbIDs) == 1 && vbIDs[0] == 1 && injectedSave.CompareAndSwap(false, true) {
+					stRef.setOffset(0, &models.Offset{
+						SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 12},
+						VbUUID:         11,
+						SeqNo:          12,
+					}, true)
+					stRef.Save()
+				}
+			},
+		}
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:               membership.StaticMembershipType,
+						AssignmentStrategy: config.VBucketAssignmentRange,
+						MemberNumber:       1,
+						TotalMembers:       2,
+					},
+				},
+			},
+		}
+		vbd := NewVBucketDiscovery(mockClient, cfg, 2, EventBus.New())
+		defer vbd.Close()
+		st := NewStream(
+			mockClient, meta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		stRef = st
+		st.Open()
+		defer st.Close(true)
+
+		st.opMu.Lock()
+		st.acquireAddedVBucketsLocked([]uint16{1}, []uint16{0, 1})
+		st.opMu.Unlock()
+
+		_, dirty, anyDirty := st.GetOffsets()
+		d1, _ := dirty.Load(1)
+		if !d1 || !anyDirty {
+			t.Fatalf("expected added vb 1 to remain dirty after failed recovery Save, d1=%v anyDirty=%v", d1, anyDirty)
 		}
 	})
 
@@ -3931,12 +4018,18 @@ type hookedFullStateMetadata struct {
 	loadState *wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument]
 	onLoad    func(vbIDs []uint16)
 	savedDump map[uint16]*models.CheckpointDocument
+	saveCalls int
+	failOn    int
 }
 
 func (m *hookedFullStateMetadata) Save(state map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.saveCalls++
+	if m.failOn > 0 && m.saveCalls == m.failOn {
+		return errors.New("injected save failure")
+	}
 	m.savedDump = state
-	m.mu.Unlock()
 	return nil
 }
 
@@ -3954,3 +4047,466 @@ func (m *hookedFullStateMetadata) Load(vbIDs []uint16, _ string) (*wrapper.Concu
 }
 
 func (m *hookedFullStateMetadata) Clear(_ []uint16) error { return nil }
+
+type mockBarrierCoord struct {
+	membership.RebalanceCoordinator
+	onWait func()
+}
+
+func (m *mockBarrierCoord) ReportReleased(_ context.Context, _ uint64) error { return nil }
+
+func (m *mockBarrierCoord) WaitAllReleased(_ context.Context, _ uint64) bool {
+	if m.onWait != nil {
+		m.onWait()
+	}
+	return false
+}
+
+type mockAppliedZeroVBD struct {
+	VBucketDiscovery
+	applied uint64
+	current atomic.Uint64
+}
+
+func (m *mockAppliedZeroVBD) CurrentEpoch() uint64       { return m.current.Load() }
+func (m *mockAppliedZeroVBD) AppliedEpoch() uint64       { return m.applied }
+func (m *mockAppliedZeroVBD) AppliedTotalMembers() int   { return 1 }
+func (m *mockAppliedZeroVBD) HasAppliedAssignment() bool { return true }
+func (m *mockAppliedZeroVBD) Get() []uint16              { return nil }
+
+type ctxSeqNoClient struct {
+	fullStreamMockClient
+	started chan struct{}
+}
+
+func (c *ctxSeqNoClient) GetVBucketSeqNosWithContext(ctx context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	select {
+	case c.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStream_FencingDirtyGenInvalidationBarrierAndEndTime(t *testing.T) {
+	t.Run("onStreamOpenAt rejects stale generation and preserves pendingAcks and offset", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		seqNos.Store(0, 10)
+		mockClient := &fullStreamMockClient{numVBuckets: 1, seqNos: seqNos}
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:         membership.StaticMembershipType,
+						MemberNumber: 1,
+						TotalMembers: 1,
+					},
+				},
+			},
+		}
+		vbd := NewVBucketDiscovery(mockClient, cfg, 1, EventBus.New())
+		defer vbd.Close()
+		st := NewStream(
+			mockClient, meta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		st.setOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 10},
+			VbUUID:         100,
+			SeqNo:          10,
+		}, false)
+		st.pendingAcks.addUnackedOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 11},
+			VbUUID:         100,
+			SeqNo:          11,
+		}, false)
+		st.stateMu.RLock()
+		lc := st.lifecycle
+		curObs, _ := st.observers.Load(0)
+		st.stateMu.RUnlock()
+		gen := lc.currentVBGen(0)
+
+		// Remove + re-clear vBucket to bump generation so previous gen is stale.
+		lc.markVBRemoved(0)
+		lc.clearVBRemoved(0)
+		st.onStreamOpenAt(couchbase.StreamOpenResult{VbID: 0, VbUUID: 999, SeqNo: 0, RolledBack: true}, lc, gen, curObs)
+
+		off, _ := st.offsets.Load(0)
+		if off.VbUUID != 100 || off.SeqNo != 10 {
+			t.Fatalf("stale onStreamOpenAt overwrote offset: got %+v", off)
+		}
+		if st.pendingAcks.count() == 0 {
+			t.Fatal("stale onStreamOpenAt unexpectedly reset pendingAcks")
+		}
+
+		// Evicted/mismatched observer is also rejected even at current gen.
+		curGen := lc.currentVBGen(0)
+		otherObs := &struct{ couchbase.Observer }{}
+		st.onStreamOpenAt(couchbase.StreamOpenResult{VbID: 0, VbUUID: 888, SeqNo: 0, RolledBack: true}, lc, curGen, otherObs)
+		off, _ = st.offsets.Load(0)
+		if off.VbUUID != 100 {
+			t.Fatalf("mismatched observer onStreamOpenAt overwrote offset: got %+v", off)
+		}
+
+		// Stale onEndTimeReachedAt and onBranchInvalidatedAt are ignored.
+		st.onEndTimeReachedAt(0, lc, gen)
+		st.onBranchInvalidatedAt(0, 1, lc, gen)
+		if lc.isVBEnded(0) {
+			t.Fatal("stale onEndTimeReachedAt unexpectedly ended vBucket")
+		}
+	})
+
+	t.Run("MarkForceFullRebalance immediately invalidates checkpoint before Save", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 10)
+		mockClient := &fullStreamMockClient{numVBuckets: 1, seqNos: seqNos}
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:         membership.StaticMembershipType,
+						MemberNumber: 1,
+						TotalMembers: 1,
+					},
+				},
+			},
+		}
+		vbd := NewVBucketDiscovery(mockClient, cfg, 1, EventBus.New())
+		defer vbd.Close()
+		st := NewStream(
+			mockClient, meta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		st.setOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 5},
+			VbUUID:         100,
+			SeqNo:          5,
+		}, true)
+		st.MarkForceFullRebalance()
+		st.Save()
+		if calls := meta.saveCalls.Load(); calls != 0 {
+			t.Fatalf("expected Save() after MarkForceFullRebalance() to be skipped, got %d", calls)
+		}
+	})
+
+	t.Run("unmarkSavedOffsets clears dirty on dirty=false metadata advance and keeps dirty on dirty=true", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 20)
+		mockClient := &fullStreamMockClient{numVBuckets: 1, seqNos: seqNos}
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:         membership.StaticMembershipType,
+						MemberNumber: 1,
+						TotalMembers: 1,
+					},
+				},
+			},
+		}
+		vbd := NewVBucketDiscovery(mockClient, cfg, 1, EventBus.New())
+		defer vbd.Close()
+		st := NewStream(
+			mockClient, meta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		st.setOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 10},
+			VbUUID:         50,
+			SeqNo:          10,
+		}, true)
+		gen := st.snapshotDirtyGen(0, st.usesOffsetTable())
+
+		// Concurrent dirty=false metadata advance should NOT pin dirty forever.
+		st.setOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 12},
+			VbUUID:         50,
+			SeqNo:          12,
+		}, false)
+		st.unmarkSavedOffsets(map[uint16]savedOffset{
+			0: {vbUUID: 50, seqNo: 10, dirtyGen: gen, hasDirtyGen: true},
+		})
+		if d, _ := st.dirtyOffsets.Load(0); d {
+			t.Fatal("expected dirty=false advance during Save to clear dirty flag")
+		}
+
+		// Concurrent dirty=true advance MUST keep dirty flag set.
+		st.setOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 15},
+			VbUUID:         50,
+			SeqNo:          15,
+		}, true)
+		gen2 := st.snapshotDirtyGen(0, st.usesOffsetTable())
+		st.setOffset(0, &models.Offset{
+			SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 16},
+			VbUUID:         50,
+			SeqNo:          16,
+		}, true)
+		st.unmarkSavedOffsets(map[uint16]savedOffset{
+			0: {vbUUID: 50, seqNo: 15, dirtyGen: gen2, hasDirtyGen: true},
+		})
+		if d, _ := st.dirtyOffsets.Load(0); !d {
+			t.Fatal("expected dirty=true advance during Save to preserve dirty flag")
+		}
+	})
+
+	t.Run("appliedMembershipEpoch preserves zero and waitBarrierLoop delays on epoch 0", func(t *testing.T) {
+		vbd := &mockAppliedZeroVBD{applied: 0}
+		vbd.current.Store(7)
+		cfg := &config.Dcp{
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						RebalanceDelay: 40 * time.Millisecond,
+					},
+				},
+			},
+		}
+		st := &stream{
+			config:           cfg,
+			vBucketDiscovery: vbd,
+			eventHandler:     &models.EmptyEventHandler{},
+			closedCh:         make(chan struct{}),
+		}
+		if got := st.appliedMembershipEpoch(); got != 0 {
+			t.Fatalf("appliedMembershipEpoch() = %d, want 0", got)
+		}
+
+		coord := &mockBarrierCoord{
+			onWait: func() {
+				vbd.current.Store(0)
+				st.rebalanceStateMu.Lock()
+				st.rebalancePending = true
+				st.rebalanceStateMu.Unlock()
+			},
+		}
+		start := time.Now()
+		ok, ep := st.waitBarrierLoop(coord, 7, 40*time.Millisecond)
+		elapsed := time.Since(start)
+		if !ok || ep != 0 {
+			t.Fatalf("waitBarrierLoop() = (%v, %d), want (true, 0)", ok, ep)
+		}
+		if elapsed < 30*time.Millisecond {
+			t.Fatalf("expected waitBarrierLoop to delay on supersede to epoch 0, elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("openAllStreams retries ErrDocumentExists after closing stale stream", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](1)
+		seqNos.Store(0, 5)
+		var attempts atomic.Int32
+		mockClient := &fullStreamMockClient{
+			numVBuckets: 1,
+			seqNos:      seqNos,
+			onOpen: func(_ uint16, _ couchbase.Observer) error {
+				if attempts.Add(1) == 1 {
+					return gocbcore.ErrDocumentExists
+				}
+				return nil
+			},
+		}
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1)
+		loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:         membership.StaticMembershipType,
+						MemberNumber: 1,
+						TotalMembers: 1,
+					},
+				},
+			},
+		}
+		vbd := NewVBucketDiscovery(mockClient, cfg, 1, EventBus.New())
+		defer vbd.Close()
+		st := NewStream(
+			mockClient, meta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, make(chan struct{}), &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		if got := attempts.Load(); got < 2 {
+			t.Fatalf("expected at least 2 open attempts on ErrDocumentExists, got %d", got)
+		}
+		if got := mockClient.closeCalls.Load(); got < 1 {
+			t.Fatalf("expected CloseStream call before ErrDocumentExists retry, got %d", got)
+		}
+	})
+
+	t.Run("collectEndTimeCatchupTargets cancels promptly and hasInFlight reports active shard", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		cc := &ctxSeqNoClient{
+			fullStreamMockClient: fullStreamMockClient{numVBuckets: 1},
+			started:              started,
+		}
+		lc := newStreamLifecycle()
+		closedCh := make(chan struct{})
+		offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](1)
+		offsets.Store(0, &models.Offset{VbUUID: 1, SeqNo: 0})
+		st := &stream{
+			client:   cc,
+			config:   &config.Dcp{},
+			offsets:  offsets,
+			closedCh: closedCh,
+		}
+		done := make(chan map[uint16]uint64, 1)
+		go func() {
+			_, _, targets, _ := st.collectEndTimeCatchupTargets(lc)
+			done <- targets
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("GetVBucketSeqNosWithContext was not invoked")
+		}
+		close(closedCh)
+		select {
+		case res := <-done:
+			if res != nil {
+				t.Fatalf("expected nil catchup targets on cancel, got %+v", res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("collectEndTimeCatchupTargets did not exit promptly after closedCh closed")
+		}
+
+		disp := &eventDispatcher{
+			shards: []*dispatchShard{{inFlight: true}},
+		}
+		if !disp.hasInFlight() {
+			t.Fatal("expected hasInFlight() == true when shard is inFlight with queuedEvents == 0")
+		}
+		disp.shards[0].inFlight = false
+		if disp.hasInFlight() {
+			t.Fatal("expected hasInFlight() == false when idle")
+		}
+	})
+
+	t.Run("zero vBuckets with openNow before EndTime sets hasOpenEndedVBs even if wall clock crosses EndTime", func(t *testing.T) {
+		endTime := time.Now().Add(-5 * time.Millisecond)
+		openNow := endTime.Add(-10 * time.Millisecond)
+		cfg := &config.Dcp{
+			Dcp: config.ExternalDcp{Mode: config.DcpModeFinite, EndTime: &endTime},
+		}
+		lc := newStreamLifecycle()
+		st := &stream{config: cfg, closedCh: make(chan struct{})}
+		st.openAssignedStreamsLocked(nil, lc, openNow)
+		select {
+		case <-lc.done:
+			t.Fatal("expected openAssignedStreamsLocked not to finish early when EndTime.After(openNow)")
+		default:
+		}
+		// Arming startEndTimeTimer with hasOpenEndedVBs=true completes cleanly even after wall clock crosses EndTime.
+		st.startEndTimeTimer(lc, true)
+		select {
+		case terminal := <-lc.done:
+			if !terminal {
+				t.Fatal("expected terminal finish from end-time timer")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected end-time timer with hasOpenEndedVBs=true to finish lifecycle")
+		}
+	})
+
+	t.Run("infinite mode reconcile finishes when all desired streams are inactive", func(t *testing.T) {
+		seqNos := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+		seqNos.Store(0, 1)
+		seqNos.Store(1, 1)
+		mockClient := &fullStreamMockClient{
+			numVBuckets: 2,
+			seqNos:      seqNos,
+			onOpen: func(vbID uint16, _ couchbase.Observer) error {
+				if vbID == 0 {
+					return gocbcore.ErrDCPStreamFilterEmpty
+				}
+				return nil
+			},
+		}
+		loadState := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+		loadState.Store(0, models.NewEmptyCheckpointDocument(""))
+		loadState.Store(1, models.NewEmptyCheckpointDocument(""))
+		meta := &fakeCheckpointMetadata{loadState: loadState, loadExist: true}
+		mm := &mutableTestMembership{
+			info: &membership.Model{MemberNumber: 1, TotalMembers: 1, Epoch: 1},
+		}
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			Checkpoint:         config.Checkpoint{Type: CheckpointTypeAuto, AutoReset: config.CheckpointAutoResetEarliest, Interval: time.Hour},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			Dcp: config.ExternalDcp{
+				Mode: config.DcpModeInfinite,
+				Group: config.DCPGroup{
+					Membership: config.DCPGroupMembership{
+						Type:               membership.StaticMembershipType,
+						AssignmentStrategy: config.VBucketAssignmentRange,
+						MemberNumber:       1,
+						TotalMembers:       1,
+					},
+				},
+			},
+		}
+		vbd := &vBucketDiscovery{
+			membership:             mm,
+			vBucketDiscoveryMetric: &VBucketDiscoveryMetric{},
+			vBucketNumber:          2,
+			assignmentStrategy:     config.VBucketAssignmentRange,
+			closedCh:               make(chan struct{}),
+		}
+		finishCh := make(chan struct{})
+		st := NewStream(
+			mockClient, meta, cfg, couchbase.SrvVer720, &couchbase.BucketInfo{},
+			vbd, &recordingConsumer{ack: true}, map[uint32]string{}, finishCh, &models.EmptyEventHandler{}, tracing.NewTracerComponent(),
+		).(*stream)
+		st.Open()
+		defer st.Close(true)
+
+		// Verify stream is still alive with vb 1 active before rebalance drops vb 1.
+		select {
+		case <-finishCh:
+			t.Fatal("stream finished prematurely while vb 1 was still active")
+		default:
+		}
+
+		// Scale to 2 members (range: member 1 keeps only ended vb 0, drops active vb 1).
+		mm.set(&membership.Model{MemberNumber: 1, TotalMembers: 2, Epoch: 2})
+		st.reconcileForRebalance(2)
+
+		select {
+		case <-finishCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected infinite-mode reconcile leaving 0 active streams to close finishStreamWithCloseCh")
+		}
+	})
+}

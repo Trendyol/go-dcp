@@ -264,15 +264,88 @@ func (c *Dcp) Clone() *Dcp {
 	return &cp
 }
 
-func redactURLCredentials(raw string) string {
+// IsSensitiveKey reports whether a configuration or query parameter key name
+// likely carries a secret value that must be redacted in logs.
+func IsSensitiveKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, needle := range []string{
+		"password", "passwd", "pwd", "passphrase", "secret", "token", "authtoken",
+		"apikey", "api_key", "api-key", "credential", "private_key", "privatekey", "private-key", "auth",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactURLQuery(query string) string {
+	if query == "" {
+		return ""
+	}
+	parts := strings.Split(query, "&")
+	changed := false
+	for i, part := range parts {
+		k, _, hasEq := strings.Cut(part, "=")
+		if hasEq && IsSensitiveKey(k) {
+			parts[i] = k + "=*****"
+			changed = true
+		}
+	}
+	if !changed {
+		return query
+	}
+	return strings.Join(parts, "&")
+}
+
+func findAuthorityAtIndex(rest string) int {
+	for idx := len(rest) - 1; idx >= 0; idx-- {
+		if rest[idx] != '@' {
+			continue
+		}
+		after := rest[idx+1:]
+		segEnd := len(after)
+		if sep := strings.IndexAny(after, "/?#"); sep != -1 {
+			segEnd = sep
+		}
+		hostSeg := after[:segEnd]
+		// Query-value '@' (e.g. ?user=alice@corp.com&token=...) is followed by '&' or '=' before any '/'.
+		if hostSeg == "" || strings.ContainsAny(hostSeg, "&=") {
+			continue
+		}
+		// Reject query-value '@host' at the very end when preceded by '?...=' without a slash after '?'.
+		if qIdx := strings.LastIndexByte(rest[:idx], '?'); qIdx != -1 {
+			between := rest[qIdx+1 : idx]
+			if strings.Contains(between, "=") && !strings.Contains(rest[:qIdx], ":") {
+				continue
+			}
+		}
+		return idx
+	}
+	return -1
+}
+
+// SanitizeURLCredentials redacts userinfo (including passwords containing unencoded
+// '/' or '?') and sensitive query parameters from a URL/host string.
+func SanitizeURLCredentials(raw string) string {
 	scheme := ""
 	rest := raw
 	if idx := strings.Index(raw, "://"); idx != -1 {
 		scheme = raw[:idx+3]
 		rest = raw[idx+3:]
 	}
-	if atIdx := strings.LastIndex(rest, "@"); atIdx != -1 {
-		return scheme + "*****@" + rest[atIdx+1:]
+	if atIdx := findAuthorityAtIndex(rest); atIdx != -1 {
+		afterAt := rest[atIdx+1:]
+		if qIdx := strings.IndexByte(afterAt, '?'); qIdx != -1 {
+			afterAt = afterAt[:qIdx+1] + redactURLQuery(afterAt[qIdx+1:])
+		}
+		return scheme + "*****@" + afterAt
+	}
+	if qIdx := strings.IndexByte(rest, '?'); qIdx != -1 {
+		redacted := redactURLQuery(rest[qIdx+1:])
+		if redacted != rest[qIdx+1:] {
+			return scheme + rest[:qIdx+1] + redacted
+		}
 	}
 	return raw
 }
@@ -283,7 +356,7 @@ func redactHostList(hosts []string) []string {
 	}
 	out := make([]string, len(hosts))
 	for i, h := range hosts {
-		out[i] = redactURLCredentials(h)
+		out[i] = SanitizeURLCredentials(h)
 	}
 	return out
 }
@@ -926,6 +999,9 @@ func (c *Dcp) parseKubernetesLeaderElector() (*KubernetesLeaderElector, error) {
 	}
 
 	const leaderElectionJitterFactor = 1.2
+	if kubernetesLeaderElector.LeaseDuration >= time.Duration(math.MaxInt32)*time.Second {
+		return nil, errors.New("leader election leaseDuration exceeds int32 seconds limit")
+	}
 	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline ||
 		kubernetesLeaderElector.LeaseDuration-kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod ||
 		float64(kubernetesLeaderElector.RenewDeadline) <= leaderElectionJitterFactor*float64(kubernetesLeaderElector.RetryPeriod) {

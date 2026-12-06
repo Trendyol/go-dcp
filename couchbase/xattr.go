@@ -65,13 +65,22 @@ func AcquireSnappyBufferForSize(decodedSize int) *[]byte {
 	return &b
 }
 
-// ReleaseSnappyBuffer returns a Snappy scratch buffer to the matching size-class
-// pool if within the maximum pooled capacity.
+func snappyPoolIndexForCap(c int) int {
+	for i := len(snappyBufClassCaps) - 1; i >= 0; i-- {
+		if c >= snappyBufClassCaps[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+// ReleaseSnappyBuffer returns a Snappy scratch buffer to the largest size-class
+// pool whose capacity does not exceed cap(*buf) (preventing undersized pooling).
 func ReleaseSnappyBuffer(buf *[]byte) {
 	if buf == nil || cap(*buf) == 0 || cap(*buf) > maxPooledSnappyBufCap {
 		return
 	}
-	idx := snappyPoolIndexForSize(cap(*buf))
+	idx := snappyPoolIndexForCap(cap(*buf))
 	if idx < 0 {
 		return
 	}

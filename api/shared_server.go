@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,9 +30,14 @@ import (
 
 const disambiguatorLabelName = "dcp_instance"
 
+type sharedServerKey struct {
+	bindAddress string
+	port        int
+}
+
 var (
 	sharedServersMu sync.Mutex
-	sharedServers   = map[int]*sharedServer{}
+	sharedServers   = map[sharedServerKey]*sharedServer{}
 )
 
 type compositeRegistry struct {
@@ -98,8 +104,10 @@ type sharedServer struct {
 
 func acquireServerForInstance(inst *api, cfg *dcp.Dcp) *sharedServer {
 	port := 0
+	bindAddr := ""
 	if cfg != nil {
 		port = cfg.API.Port
+		bindAddr = strings.TrimSpace(cfg.API.BindAddress)
 	}
 
 	if port <= 0 {
@@ -110,14 +118,22 @@ func acquireServerForInstance(inst *api, cfg *dcp.Dcp) *sharedServer {
 		return srv
 	}
 
+	key := sharedServerKey{bindAddress: bindAddr, port: port}
 	sharedServersMu.Lock()
 	defer sharedServersMu.Unlock()
 
-	srv, exists := sharedServers[port]
-	if !exists {
-		srv = newSharedServer(port, cfg, true)
-		sharedServers[port] = srv
+	if srv, exists := sharedServers[key]; exists {
+		srv.mu.Lock()
+		if !srv.stopped {
+			srv.attachLocked(inst, cfg)
+			srv.mu.Unlock()
+			return srv
+		}
+		srv.mu.Unlock()
 	}
+
+	srv := newSharedServer(port, cfg, true)
+	sharedServers[key] = srv
 
 	srv.mu.Lock()
 	srv.attachLocked(inst, cfg)
@@ -211,53 +227,123 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 	return srv
 }
 
-func isProtectedAPIPath(path string) bool {
-	if strings.HasPrefix(path, "/debug/pprof") {
-		return true
+func canonicalAPIPath(raw string) string {
+	if raw == "" {
+		return "/"
 	}
-	switch path {
-	case "/rebalance", "/membership/info", "/checkpoints/reset",
-		"/states/offset", "/states/followers", "/states/lag":
-		return true
-	default:
-		return false
+	cleaned := raw
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
 	}
-}
-
-func (s *sharedServer) requiredAuthTokens() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var tokens []string
-	for _, inst := range s.instances {
-		if inst.config != nil && inst.config.API.AuthToken != "" {
-			tokens = append(tokens, inst.config.API.AuthToken)
+	cleaned = path.Clean(cleaned)
+	if len(cleaned) > 1 {
+		cleaned = strings.TrimRight(cleaned, "/")
+		if cleaned == "" {
+			return "/"
 		}
 	}
-	return tokens
+	return strings.ToLower(cleaned)
 }
 
-func (s *sharedServer) authMiddleware(c *fiber.Ctx) error {
-	if !isProtectedAPIPath(c.Path()) {
-		return c.Next()
+func protectedRoutePredicate(canon string) (bool, func(*api) bool) {
+	if canon == "/debug/pprof" || strings.HasPrefix(canon, "/debug/pprof/") {
+		return true, (*api).isDebug
 	}
-	tokens := s.requiredAuthTokens()
-	if len(tokens) == 0 {
-		return c.Next()
+	switch canon {
+	case "/rebalance":
+		return true, nil
+	case "/membership/info":
+		return true, (*api).isDynamicMembership
+	case "/checkpoints/reset", "/states/offset", "/states/followers", "/states/lag":
+		return true, (*api).isDebug
+	default:
+		return false, nil
 	}
+}
+
+func (s *sharedServer) hasAnyAuthToken() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, inst := range s.instances {
+		if inst.config != nil && inst.config.API.AuthToken != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractBearerToken(c *fiber.Ctx) ([]byte, bool) {
 	authHeader := c.Get(fiber.HeaderAuthorization)
 	const prefix = "Bearer "
 	if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
-		c.Set(fiber.HeaderWWWAuthenticate, "Bearer")
-		return c.Status(fiber.StatusUnauthorized).SendString("unauthorized")
+		return nil, false
 	}
-	got := []byte(authHeader[len(prefix):])
-	for _, expected := range tokens {
-		if subtle.ConstantTimeCompare(got, []byte(expected)) == 1 {
-			return c.Next()
-		}
-	}
+	return []byte(authHeader[len(prefix):]), true
+}
+
+func rejectUnauthorized(c *fiber.Ctx) error {
 	c.Set(fiber.HeaderWWWAuthenticate, "Bearer")
 	return c.Status(fiber.StatusUnauthorized).SendString("unauthorized")
+}
+
+func (s *sharedServer) authMiddleware(c *fiber.Ctx) error {
+	canon := canonicalAPIPath(c.Path())
+	protected, predicate := protectedRoutePredicate(canon)
+	if !protected {
+		return c.Next()
+	}
+
+	targets, release := s.matchingInstances(c, predicate)
+	defer release()
+
+	if len(targets) == 0 {
+		// If any instance on this server configures auth, do not let unauthenticated
+		// callers probe route/instance existence.
+		if !s.hasAnyAuthToken() {
+			return c.Next()
+		}
+		got, ok := extractBearerToken(c)
+		if !ok {
+			return rejectUnauthorized(c)
+		}
+		s.mu.RLock()
+		matchedAny := false
+		for _, inst := range s.instances {
+			if inst.config != nil && inst.config.API.AuthToken != "" &&
+				subtle.ConstantTimeCompare(got, []byte(inst.config.API.AuthToken)) == 1 {
+				matchedAny = true
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if !matchedAny {
+			return rejectUnauthorized(c)
+		}
+		return c.Next()
+	}
+
+	// Collect all distinct non-empty tokens across the targeted instances. Every
+	// targeted instance's configured token must match the presented Bearer token
+	// so one co-hosted instance's token cannot authorize requests against another.
+	var required []string
+	for _, inst := range targets {
+		if inst.config != nil && inst.config.API.AuthToken != "" {
+			required = append(required, inst.config.API.AuthToken)
+		}
+	}
+	if len(required) == 0 {
+		return c.Next()
+	}
+	got, ok := extractBearerToken(c)
+	if !ok {
+		return rejectUnauthorized(c)
+	}
+	for _, expected := range required {
+		if subtle.ConstantTimeCompare(got, []byte(expected)) != 1 {
+			return rejectUnauthorized(c)
+		}
+	}
+	return c.Next()
 }
 
 type promErrorLogger struct{}
@@ -445,14 +531,19 @@ func (s *sharedServer) listenAddress() string {
 	return net.JoinHostPort(s.bindAddress, strconv.Itoa(s.port))
 }
 
+func (s *sharedServer) serverKey() sharedServerKey {
+	return sharedServerKey{bindAddress: s.bindAddress, port: s.port}
+}
+
 func (s *sharedServer) evictFailedSharedServer() {
 	if !s.shared {
 		return
 	}
+	key := s.serverKey()
 	sharedServersMu.Lock()
 	s.mu.Lock()
-	if !s.started && sharedServers[s.port] == s {
-		delete(sharedServers, s.port)
+	if !s.started && sharedServers[key] == s {
+		delete(sharedServers, key)
 	}
 	s.mu.Unlock()
 	sharedServersMu.Unlock()
@@ -499,8 +590,8 @@ func (s *sharedServer) ensureListening(caller *api) bool {
 				s.listener = nil
 			}
 			s.stopped = true
-			if s.shared && sharedServers[s.port] == s {
-				delete(sharedServers, s.port)
+			if s.shared && sharedServers[s.serverKey()] == s {
+				delete(sharedServers, s.serverKey())
 			}
 			s.mu.Unlock()
 			if s.shared {
@@ -550,8 +641,8 @@ func (s *sharedServer) detach(inst *api) {
 	}
 
 	s.stopped = true
-	if s.shared && sharedServers[s.port] == s {
-		delete(sharedServers, s.port)
+	if s.shared && sharedServers[s.serverKey()] == s {
+		delete(sharedServers, s.serverKey())
 	}
 	ln := s.listener
 	s.listener = nil
@@ -716,14 +807,19 @@ func (s *sharedServer) handleRebalance(c *fiber.Ctx) error {
 	}
 
 	rebalanced := false
+	allShuttingDown := true
 	for _, inst := range targets {
 		if inst.isShuttingDown() {
 			continue
 		}
+		allShuttingDown = false
 		if inst.stream != nil && inst.stream.IsOpen() {
 			inst.stream.Rebalance()
 			rebalanced = true
 		}
+	}
+	if allShuttingDown {
+		return c.Status(fiber.StatusServiceUnavailable).SendString("server is shutting down")
 	}
 	if !rebalanced {
 		return c.SendString("rebalance skipped, stream is not open")

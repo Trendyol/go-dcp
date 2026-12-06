@@ -38,22 +38,42 @@ type CheckpointResetResult struct {
 
 // CheckpointResetState stores the per-group cluster-wide checkpoint reset epoch
 // in shared metadata so peer pods converge without pod-to-pod RPC.
+//
+// Epoch / AllEpoch / VBuckets track monotonic notification epochs (used to detect
+// peer reload triggers even when concurrent resets publish out of order).
+// ReservedAllEpoch / ReservedVBuckets / ClearAllEpoch / ClearVBuckets track the
+// winning reservedEpoch namespace matching CheckpointDocument.ResetEpoch in KV.
 type CheckpointResetState struct {
-	VBuckets      map[uint16]uint64 `json:"vBuckets,omitempty"`
-	ClearVBuckets map[uint16]uint64 `json:"clearVBuckets,omitempty"`
-	Generation    string            `json:"generation,omitempty"`
-	Epoch         uint64            `json:"epoch"`
-	NextEpoch     uint64            `json:"nextEpoch,omitempty"`
-	AllEpoch      uint64            `json:"allEpoch,omitempty"`
-	ClearAllEpoch uint64            `json:"clearAllEpoch,omitempty"`
+	VBuckets         map[uint16]uint64 `json:"vBuckets,omitempty"`
+	ReservedVBuckets map[uint16]uint64 `json:"reservedVBuckets,omitempty"`
+	ClearVBuckets    map[uint16]uint64 `json:"clearVBuckets,omitempty"`
+	Generation       string            `json:"generation,omitempty"`
+	Epoch            uint64            `json:"epoch"`
+	NextEpoch        uint64            `json:"nextEpoch,omitempty"`
+	AllEpoch         uint64            `json:"allEpoch,omitempty"`
+	ReservedAllEpoch uint64            `json:"reservedAllEpoch,omitempty"`
+	ClearAllEpoch    uint64            `json:"clearAllEpoch,omitempty"`
 }
 
-// TargetEpochForVB returns the highest published reset epoch covering vbID.
+// TargetEpochForVB returns the highest published notification epoch covering vbID.
 func (s *CheckpointResetState) TargetEpochForVB(vbID uint16) uint64 {
 	if s == nil {
 		return 0
 	}
 	return max(s.AllEpoch, s.VBuckets[vbID])
+}
+
+// ReservedEpochForVB returns the highest winning reserved reset epoch covering vbID
+// (matching CheckpointDocument.ResetEpoch). Falls back to TargetEpochForVB for
+// legacy control documents written before ReservedAllEpoch/ReservedVBuckets existed.
+func (s *CheckpointResetState) ReservedEpochForVB(vbID uint16) uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.ReservedAllEpoch == 0 && len(s.ReservedVBuckets) == 0 {
+		return max(s.TargetEpochForVB(vbID), s.ClearEpochForVB(vbID))
+	}
+	return max(s.ReservedAllEpoch, s.ReservedVBuckets[vbID], s.ClearEpochForVB(vbID))
 }
 
 // ClearEpochForVB returns the highest published clear reset epoch covering vbID.

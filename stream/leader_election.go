@@ -89,8 +89,13 @@ func (l *leaderElection) isFollowerAttemptCanceled(ctx context.Context, gen uint
 	return l.stopped.Load() || l.generation.Load() != gen || ctx.Err() != nil
 }
 
+type leaderRegistrationMarker interface {
+	MarkLeaderRegistered(expected *servicediscovery.Service)
+}
+
 func (l *leaderElection) registerAssignedLeader(
 	ctx context.Context,
+	leaderService *servicediscovery.Service,
 	leaderClient servicediscovery.Client,
 	leaderIdentity *models.Identity,
 	gen uint64,
@@ -101,6 +106,9 @@ func (l *leaderElection) registerAssignedLeader(
 	err := leaderClient.Register()
 	canceledDuringRegister := !stopClose()
 	if err == nil && !canceledDuringRegister && !l.isFollowerAttemptCanceled(ctx, gen) {
+		if marker, ok := l.serviceDiscovery.(leaderRegistrationMarker); ok {
+			marker.MarkLeaderRegistered(leaderService)
+		}
 		return true
 	}
 
@@ -154,7 +162,7 @@ func (l *leaderElection) connectAndRegisterFollower(ctx context.Context, leaderI
 	l.serviceDiscovery.AssignLeader(leaderService)
 	l.newLeaderLock.Unlock()
 
-	return l.registerAssignedLeader(ctx, leaderClient, leaderIdentity, gen)
+	return l.registerAssignedLeader(ctx, leaderService, leaderClient, leaderIdentity, gen)
 }
 
 func (l *leaderElection) OnBecomeFollower(leaderIdentity *models.Identity) {

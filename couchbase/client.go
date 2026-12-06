@@ -792,6 +792,7 @@ func (s *client) Connect() error {
 
 	s.agentMu.Lock()
 	if s.connectEpoch != myEpoch {
+		installed = true
 		s.agentMu.Unlock()
 		closeReplacedAgents(agent, metaAgent)
 		return gocbcore.ErrShutdown

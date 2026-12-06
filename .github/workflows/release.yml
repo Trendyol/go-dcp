@@ -33,6 +33,7 @@ jobs:
 
       - name: Verify and test
         run: |
+          go mod download
           go mod verify
           go test -race ./...
 

@@ -24,6 +24,7 @@ import (
 
 const (
 	maxRPCConnections              = 1024
+	maxRPCConnsPerRemoteIP         = 64
 	maxRPCConcurrentStreamsPerConn = 8
 	maxRPCMessageBytes             = 1 << 20
 	rpcConnectionTimeout           = 10 * time.Second
@@ -140,6 +141,19 @@ func (l *connTrackingListener) Accept() (net.Conn, error) {
 	}
 }
 
+func hostIPFromAddrKey(key string) string {
+	host, _, err := net.SplitHostPort(key)
+	if err == nil {
+		return host
+	}
+	return key
+}
+
+func isLoopbackIPString(raw string) bool {
+	ip := net.ParseIP(raw)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *server) trackConn(key string, c net.Conn) bool {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
@@ -149,8 +163,21 @@ func (s *server) trackConn(key string, c net.Conn) bool {
 	if s.conns == nil {
 		s.conns = make(map[string]net.Conn)
 	}
-	if _, exists := s.conns[key]; !exists && len(s.conns) >= maxRPCConnections {
-		return false
+	if _, exists := s.conns[key]; !exists {
+		if len(s.conns) >= maxRPCConnections {
+			return false
+		}
+		if remoteIP := hostIPFromAddrKey(key); remoteIP != "" && !isLoopbackIPString(remoteIP) {
+			sameIP := 0
+			for existingKey := range s.conns {
+				if hostIPFromAddrKey(existingKey) == remoteIP {
+					sameIP++
+					if sameIP >= maxRPCConnsPerRemoteIP {
+						return false
+					}
+				}
+			}
+		}
 	}
 	s.conns[key] = c
 	return true
@@ -364,7 +391,7 @@ func (s *server) handleStreamRequest(
 			OK:   true,
 		}
 	case messageKindRegisterRequest:
-		resp := s.handleRegisterRequest(sess, req, stateMu, registeredService)
+		resp := s.handleRegisterRequestWithContext(streamCtx, sess, req, stateMu, registeredService)
 		if resp != nil && resp.OK && onRegistered != nil {
 			onRegistered()
 		}
@@ -388,30 +415,43 @@ func (s *server) handleRegisterRequest(
 	stateMu *sync.Mutex,
 	registeredService **Service,
 ) *sessionMessage {
+	return s.handleRegisterRequestWithContext(context.Background(), sess, req, stateMu, registeredService)
+}
+
+func (s *server) validateRegisterRequest(streamCtx context.Context, req *sessionMessage) string {
 	if err := isValidRegisterIdentity(s.handler.myIdentity, req.Identity); err != nil {
-		return &sessionMessage{
-			Kind:  messageKindRegisterResponse,
-			From:  s.handler.myIdentity,
-			OK:    false,
-			Error: err.Error(),
-		}
+		return err.Error()
+	}
+	if peerIP := peerIPFromContext(streamCtx); peerIP != "" && !isLoopbackIPString(peerIP) && !ipMatches(req.Identity.IP, peerIP) {
+		return fmt.Sprintf("invalid register payload: identity IP %q does not match peer IP %q", req.Identity.IP, peerIP)
 	}
 	if err := validateAssignmentStrategy(req.AssignmentStrategy); err != nil {
-		return &sessionMessage{
-			Kind:  messageKindRegisterResponse,
-			From:  s.handler.myIdentity,
-			OK:    false,
-			Error: "invalid register payload: " + err.Error(),
-		}
+		return "invalid register payload: " + err.Error()
 	}
-
 	if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok && !sd.amILeader.Load() {
-		return &sessionMessage{
-			Kind:  messageKindRegisterResponse,
-			From:  s.handler.myIdentity,
-			OK:    false,
-			Error: errNotLeaderMsg,
-		}
+		return errNotLeaderMsg
+	}
+	return ""
+}
+
+func (s *server) registerErrorResponse(msg string) *sessionMessage {
+	return &sessionMessage{
+		Kind:  messageKindRegisterResponse,
+		From:  s.handler.myIdentity,
+		OK:    false,
+		Error: msg,
+	}
+}
+
+func (s *server) handleRegisterRequestWithContext(
+	streamCtx context.Context,
+	sess *bidiSession,
+	req *sessionMessage,
+	stateMu *sync.Mutex,
+	registeredService **Service,
+) *sessionMessage {
+	if errMsg := s.validateRegisterRequest(streamCtx, req); errMsg != "" {
+		return s.registerErrorResponse(errMsg)
 	}
 
 	var replaced *Service
@@ -641,6 +681,10 @@ func (s *server) Listen() {
 		panic(err)
 	}
 
+	idleDeadline := s.registerDeadline
+	if idleDeadline <= 0 {
+		idleDeadline = defaultRPCRegisterDeadline
+	}
 	grpcOpts := []grpc.ServerOption{
 		grpc.ForceServerCodecV2(sessionCodec{}),
 		grpc.MaxConcurrentStreams(maxRPCConcurrentStreamsPerConn),
@@ -648,12 +692,13 @@ func (s *server) Listen() {
 		grpc.MaxSendMsgSize(maxRPCMessageBytes),
 		grpc.ConnectionTimeout(rpcConnectionTimeout),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			Time:    serverKeepaliveTime,
-			Timeout: serverKeepaliveTimeout,
+			MaxConnectionIdle: idleDeadline,
+			Time:              serverKeepaliveTime,
+			Timeout:           serverKeepaliveTimeout,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             serverKeepaliveMinTime,
-			PermitWithoutStream: true,
+			PermitWithoutStream: false,
 		}),
 	}
 	if tlsCfg != nil {

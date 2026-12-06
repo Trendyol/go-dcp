@@ -12,6 +12,7 @@ import (
 	"github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/membership"
+	"github.com/Trendyol/go-dcp/models"
 	"github.com/asaskevich/EventBus"
 	"github.com/bytedance/sonic"
 	"github.com/couchbase/gocbcore/v10"
@@ -1078,6 +1079,7 @@ func TestCBMembership_ForceRebalanceOrderingJoinTimeChangeAndCasBackoff(t *testi
 	cbm.nowFn = func() time.Time { return curTime }
 	cbm.monitor() // seed peer observation
 	curTime = curTime.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
+	cbm.recordHeartbeatSuccess(curTime)
 	start := time.Now()
 	cbm.monitor()
 	if elapsed := time.Since(start); elapsed < pruneCasBackoffBase {
@@ -1287,6 +1289,46 @@ func TestCBMembership_Iteration3Hardening(t *testing.T) {
 		cbm.barrierMu.Unlock()
 		if !hasDep {
 			t.Fatal("expected barrierHasDeparture=true when fresh pod prunes dead peer")
+		}
+	})
+
+	t.Run("monitor does not consume forceRebalance while heartbeatFenced is true", func(t *testing.T) {
+		bus := EventBus.New()
+		var published atomic.Int32
+		_ = bus.Subscribe(helpers.MembershipChangedBusEventName, func(_ *membership.Model) {
+			published.Add(1)
+		})
+		cbm := newTestCBMembership(newFastMembershipConfig(), bus)
+		cbm.heartbeatFenced.Store(true)
+		cbm.forceRebalance.Store(true)
+		raw, _ := sonic.Marshal(map[string]Instance{
+			"self": {Type: _type, HeartbeatTime: time.Now().UnixNano(), ClusterJoinTime: 1},
+		})
+		getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+			return &gocbcore.GetResult{Value: raw, Cas: 1}, nil
+		}
+		cbm.monitor()
+		if published.Load() != 0 || !cbm.forceRebalance.Load() {
+			t.Fatalf("expected monitor skipped while fenced: published=%d force=%v", published.Load(), cbm.forceRebalance.Load())
+		}
+	})
+
+	t.Run("out-of-order reset publish epochs do not falsely supersede newer reservedEpoch", func(t *testing.T) {
+		st := &models.CheckpointResetState{Generation: "g1"}
+		// R3(vb=2), R2(vb=1), R1(vb=0) publish out of order -> R1 gets publishEpoch=5 while reservedEpoch=1.
+		applyPublishedResetOutcome(st, 3, models.CheckpointResetModeEarliest, []uint16{2}, []uint16{2}, false)
+		applyPublishedResetOutcome(st, 2, models.CheckpointResetModeEarliest, []uint16{1}, []uint16{1}, false)
+		applyPublishedResetOutcome(st, 1, models.CheckpointResetModeEarliest, []uint16{0}, []uint16{0}, false)
+		if st.Epoch != 5 || st.VBuckets[0] != 5 || st.ReservedVBuckets[0] != 1 {
+			t.Fatalf("unexpected intermediate reset state: %+v", st)
+		}
+		// R4 (reserved=4 > R1's reserved=1) targeting vb 0 MUST NOT be considered superseded!
+		if isResetSuperseded(st, 4, []uint16{0}, false) {
+			t.Fatal("newer reservedEpoch=4 falsely superseded by inflated publishEpoch=5 of reservedEpoch=1")
+		}
+		pub := applyPublishedResetOutcome(st, 4, models.CheckpointResetModeClear, []uint16{0}, []uint16{0}, false)
+		if pub != 6 || st.ReservedVBuckets[0] != 4 || st.ClearVBuckets[0] != 4 {
+			t.Fatalf("expected R4 clear published at epoch 6, got pub=%d state=%+v", pub, st)
 		}
 	})
 }

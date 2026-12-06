@@ -241,7 +241,34 @@ func (h *cbMembership) recordHeartbeatSuccess(ts time.Time) {
 	h.hbMu.Lock()
 	h.lastHeartbeatOK = ts
 	h.hbMu.Unlock()
-	h.heartbeatFenced.Store(false)
+	if h.heartbeatFenced.Swap(false) {
+		h.triggerMonitor()
+	}
+}
+
+func (h *cbMembership) heartbeatRPCTimeout(now time.Time) time.Duration {
+	timeout := h.membershipConfig.Timeout
+	if timeout <= 0 {
+		return timeout
+	}
+	if h.heartbeatFenced.Load() {
+		return timeout
+	}
+	h.hbMu.Lock()
+	lastOK := h.lastHeartbeatOK
+	h.hbMu.Unlock()
+	if lastOK.IsZero() {
+		return timeout
+	}
+	limit := upperWaitLimitDuration(h.membershipConfig)
+	remaining := limit - now.Sub(lastOK)
+	if remaining <= 0 {
+		return min(timeout, 250*time.Millisecond)
+	}
+	if remaining < timeout {
+		return max(remaining, min(timeout, 250*time.Millisecond))
+	}
+	return timeout
 }
 
 func (h *cbMembership) publishFence() {
@@ -425,7 +452,12 @@ func (h *cbMembership) registerSelfLocked() error {
 	nowTime := h.now()
 	floor := max(nowTime.UnixNano(), h.lastHeartbeatNano.Load())
 	now := nextMonotonicNano(&h.lastJoinTime, floor)
-	nextMonotonicNano(&h.lastHeartbeatNano, now-1)
+	for {
+		prev := h.lastHeartbeatNano.Load()
+		if prev >= now || h.lastHeartbeatNano.CompareAndSwap(prev, now) {
+			break
+		}
+	}
 
 	if err := h.createIndex(ctx, now); err != nil {
 		h.incErrorIfActive(&h.metricErrorRegister)
@@ -696,11 +728,11 @@ func (h *cbMembership) startHeartbeat() {
 }
 
 func (h *cbMembership) heartbeat() {
-	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
+	nowTime := h.now()
+	ctx, cancel := context.WithTimeout(h.baseCtx(), h.heartbeatRPCTimeout(nowTime))
 	defer cancel()
 
 	regGen := h.registerGen.Load()
-	nowTime := h.now()
 	nowNano := nextMonotonicNano(&h.lastHeartbeatNano, max(nowTime.UnixNano(), h.lastJoinTime.Load()))
 	var buf [24]byte
 	payload := strconv.AppendInt(buf[:0], nowNano, 10)
@@ -731,7 +763,7 @@ func (h *cbMembership) heartbeat() {
 		}
 		h.incErrorIfActive(&h.metricErrorHeartbeat)
 		logger.Log.Error("error while heartbeat", "error", err)
-		h.maybeFenceOnHeartbeatFailure(nowTime)
+		h.maybeFenceOnHeartbeatFailure(h.now())
 		return
 	}
 	h.recordHeartbeatSuccess(nowTime)
@@ -919,6 +951,10 @@ func (h *cbMembership) canSkipMonitorFastPath(cas gocbcore.Cas, now time.Time) b
 }
 
 func (h *cbMembership) monitor() {
+	h.maybeFenceOnHeartbeatFailure(h.now())
+	if h.heartbeatFenced.Load() {
+		return
+	}
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 

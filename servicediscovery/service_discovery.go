@@ -238,7 +238,7 @@ type serviceDiscovery struct {
 	selfReleasedEpoch    uint64
 	barrierDepartureAt   time.Time
 	nowFn                func() time.Time
-	leaderUnhealthySince time.Time
+	lastLeaderHealthyAt  time.Time
 	leaderFenced         bool
 	leaderEverAssigned   bool
 	barrierHasLegacy     bool
@@ -470,22 +470,55 @@ func (s *serviceDiscovery) leaderFenceThreshold() time.Duration {
 }
 
 func (s *serviceDiscovery) resetLeaderHealthState() {
+	now := s.now()
 	s.mu.Lock()
-	s.leaderUnhealthySince = time.Time{}
+	s.lastLeaderHealthyAt = now
 	s.leaderFenced = false
 	s.mu.Unlock()
 }
 
-func (s *serviceDiscovery) recordLeaderHealthFailure(expectedLeader *Service) {
+// MarkLeaderRegistered marks the assigned leader as healthy once initial Register
+// completes, resetting the follower fence timer after leader failover.
+func (s *serviceDiscovery) MarkLeaderRegistered(expected *Service) {
+	now := s.now()
+	s.mu.Lock()
+	if s.leaderService == expected && !s.amILeader.Load() {
+		s.lastLeaderHealthyAt = now
+		s.leaderFenced = false
+	}
+	s.mu.Unlock()
+}
+
+func (s *serviceDiscovery) remainingFollowerFenceBudget() time.Duration {
+	threshold := s.leaderFenceThreshold()
+	if threshold <= 0 {
+		return 0
+	}
+	now := s.now()
+	s.mu.Lock()
+	lastOK := s.lastLeaderHealthyAt
+	fenced := s.leaderFenced
+	s.mu.Unlock()
+	if fenced || lastOK.IsZero() {
+		return 0
+	}
+	rem := threshold - now.Sub(lastOK)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (s *serviceDiscovery) maybeFenceFollower(leaderName string) {
 	now := s.now()
 	threshold := s.leaderFenceThreshold()
 	shouldFence := false
 	s.mu.Lock()
-	if s.leaderService == expectedLeader && !s.amILeader.Load() {
-		if s.leaderUnhealthySince.IsZero() {
-			s.leaderUnhealthySince = now
+	if !s.amILeader.Load() && s.leaderEverAssigned {
+		if s.lastLeaderHealthyAt.IsZero() {
+			s.lastLeaderHealthyAt = now
 		}
-		if threshold > 0 && now.Sub(s.leaderUnhealthySince) >= threshold && !s.leaderFenced {
+		if threshold > 0 && now.Sub(s.lastLeaderHealthyAt) >= threshold && !s.leaderFenced {
 			s.leaderFenced = true
 			shouldFence = true
 		}
@@ -494,7 +527,7 @@ func (s *serviceDiscovery) recordLeaderHealthFailure(expectedLeader *Service) {
 	if shouldFence {
 		s.forceFullRebalance.Store(true)
 		logger.Log.Warn("leader unreachable beyond fence threshold, fencing checkpoints",
-			"leader", expectedLeader.Name,
+			"leader", leaderName,
 			"threshold", threshold,
 		)
 		s.publishFence()
@@ -575,7 +608,7 @@ func (s *serviceDiscovery) BeLeader() {
 	s.regMu.Unlock()
 	s.mu.Lock()
 	s.leaderEverAssigned = true
-	s.leaderUnhealthySince = time.Time{}
+	s.lastLeaderHealthyAt = time.Time{}
 	s.leaderFenced = false
 	s.mu.Unlock()
 	s.rotateTermCtx()
@@ -596,11 +629,19 @@ func (s *serviceDiscovery) DontBeLeader() {
 	s.regMu.Lock()
 	wasLeader := s.amILeader.Swap(false)
 	s.leaderTerm.Add(1)
+	if wasLeader {
+		// Set forceFullRebalance under regMu so concurrent setLeaderTopologyInfo
+		// (which holds regMu.RLock) cannot observe the old term and steal the flag.
+		s.forceFullRebalance.Store(true)
+	}
 	s.regMu.Unlock()
 	s.rotateTermCtx()
 	s.leaderGraceUntil.Store(nil)
 	if wasLeader {
-		s.forceFullRebalance.Store(true)
+		s.mu.Lock()
+		s.lastLeaderHealthyAt = s.now()
+		s.leaderFenced = true
+		s.mu.Unlock()
 		s.publishFence()
 	}
 	s.barrierMu.Lock()
@@ -610,16 +651,18 @@ func (s *serviceDiscovery) DontBeLeader() {
 }
 
 func (s *serviceDiscovery) AssignLeader(leaderService *Service) {
+	now := s.now()
 	s.mu.Lock()
 	oldLeader := s.leaderService
 	hadLeaderBefore := s.leaderEverAssigned
 	s.leaderService = leaderService
 	if leaderService != nil {
 		s.leaderEverAssigned = true
-	}
-	if oldLeader != leaderService {
-		s.leaderUnhealthySince = time.Time{}
-		s.leaderFenced = false
+		// Seed initial health timestamp only on the first leader assignment (never reset
+		// across failover retries until Ping or Register actually succeeds).
+		if s.lastLeaderHealthyAt.IsZero() && !hadLeaderBefore {
+			s.lastLeaderHealthyAt = now
+		}
 	}
 	s.mu.Unlock()
 
@@ -764,12 +807,17 @@ func (s *serviceDiscovery) checkLeaderAndServicesCtx(hbCtx context.Context) {
 }
 
 func (s *serviceDiscovery) checkLeaderHealthCtx(hbCtx context.Context) {
-	leader := s.getLeader()
-	if leader == nil || leader.Client == nil {
+	if s.amILeader.Load() {
+		if s.getLeader() != nil {
+			s.RemoveLeader()
+		}
 		return
 	}
-	if s.amILeader.Load() {
-		s.RemoveLeader()
+	leader, everAssigned := s.getLeaderState()
+	if leader == nil || leader.Client == nil {
+		if everAssigned {
+			s.maybeFenceFollower("")
+		}
 		return
 	}
 	pingCtx, cancelPing := combineContexts(s.currentLeaderOpCtx(), hbCtx)
@@ -786,19 +834,32 @@ func (s *serviceDiscovery) checkLeaderHealthCtx(hbCtx context.Context) {
 	if s.getLeader() != leader || s.amILeader.Load() {
 		return
 	}
+	// Check fence immediately after Ping fails (before blocking on multi-attempt Reconnect).
+	s.maybeFenceFollower(leader.Name)
+
+	reconnCtx := hbCtx
+	var cancelReconn context.CancelFunc
+	if rem := s.remainingFollowerFenceBudget(); rem > 0 {
+		reconnCtx, cancelReconn = context.WithTimeout(hbCtx, max(rem, 250*time.Millisecond))
+	}
 	logger.Log.Error("leader is down, health check failed for leader")
-	if err := s.reassignLeaderServiceCtx(hbCtx, leader); err != nil {
+	reconnErr := s.reassignLeaderServiceCtx(reconnCtx, leader)
+	if cancelReconn != nil {
+		cancelReconn()
+	}
+	switch {
+	case reconnErr != nil:
 		if hbCtx.Err() != nil {
 			return
 		}
-		s.recordLeaderHealthFailure(leader)
+		s.maybeFenceFollower(leader.Name)
 		// Retain s.leaderService while still following this leader so subsequent
 		// heartbeat ticks keep retrying instead of permanently orphaning the follower.
-		logger.Log.Warn("failed to reconnect to leader, will retry on next heartbeat", "leader", leader.Name, "error", err)
-	} else if s.getLeader() != leader || s.amILeader.Load() {
+		logger.Log.Warn("failed to reconnect to leader, will retry on next heartbeat", "leader", leader.Name, "error", reconnErr)
+	case s.getLeader() != leader || s.amILeader.Load():
 		// Leadership changed while Reconnect/Register was in flight; close stale client.
 		_ = leader.Client.Close()
-	} else {
+	default:
 		s.resetLeaderHealthState()
 	}
 }
@@ -1081,10 +1142,13 @@ func (s *serviceDiscovery) onPeerReleased(peerName string, epoch uint64) {
 	}
 	s.peerReleasedEpochs[peerName] = epoch
 	satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
+	var termCtx context.Context
+	if satisfied {
+		termCtx = s.currentTermCtx()
+	}
 	s.barrierMu.Unlock()
 
 	if satisfied {
-		termCtx := s.currentTermCtx()
 		go s.broadcastBarrierReadyCtx(termCtx, epoch)
 	}
 }
@@ -1467,13 +1531,16 @@ func (s *serviceDiscovery) setLeaderTopologyInfo(
 ) bool {
 	newInfo, _ := buildTopologyModel(memberNumber, totalMembers, memberID, memberIDs, epoch, strategy)
 
+	s.regMu.RLock()
 	s.infoMu.Lock()
 	if !s.isLeaderTermCurrent(term) {
 		s.infoMu.Unlock()
+		s.regMu.RUnlock()
 		return false
 	}
 	s.publishModelIfChangedLocked(newInfo)
 	s.infoMu.Unlock()
+	s.regMu.RUnlock()
 
 	s.barrierMu.Lock()
 	if s.isLeaderTermCurrent(term) {

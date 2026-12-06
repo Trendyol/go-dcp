@@ -427,6 +427,19 @@ func (s *api) fetchHighSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], er
 		if s.isShuttingDown() {
 			return nil, context.Canceled
 		}
+		if ttl > 0 {
+			s.seqNoCacheMu.Lock()
+			if s.seqNoCache != nil && time.Now().Before(s.seqNoCacheUntil) {
+				cached := s.seqNoCache
+				s.seqNoCacheMu.Unlock()
+				return cached, nil
+			}
+			s.seqNoCacheMu.Unlock()
+		}
+		var (
+			m        *wrapper.ConcurrentSwissMap[uint16, uint64]
+			fetchErr error
+		)
 		if ctxClient, ok := s.client.(couchbase.VBucketSeqNosContextClient); ok {
 			ctx, cancel := context.WithTimeout(context.Background(), defaultLagSeqNoTimeout)
 			defer cancel()
@@ -441,20 +454,25 @@ func (s *api) fetchHighSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], er
 					}
 				}()
 			}
-			return ctxClient.GetVBucketSeqNosWithContext(ctx, true)
+			m, fetchErr = ctxClient.GetVBucketSeqNosWithContext(ctx, true)
+		} else {
+			m, fetchErr = s.client.GetVBucketSeqNos(true)
 		}
-		return s.client.GetVBucketSeqNos(true)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if m, ok := v.(*wrapper.ConcurrentSwissMap[uint16, uint64]); ok {
-		if ttl > 0 {
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		if m != nil && ttl > 0 && !s.isShuttingDown() {
 			s.seqNoCacheMu.Lock()
 			s.seqNoCache = m
 			s.seqNoCacheUntil = time.Now().Add(ttl)
 			s.seqNoCacheMu.Unlock()
 		}
+		return m, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := v.(*wrapper.ConcurrentSwissMap[uint16, uint64]); ok {
 		return m, nil
 	}
 	return nil, nil

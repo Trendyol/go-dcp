@@ -746,7 +746,7 @@ func (s *cbMetadata) ReserveResetEpoch(ctx context.Context) (uint64, error) {
 }
 
 func isVBSuperseded(state *models.CheckpointResetState, reservedEpoch uint64, vb uint16) bool {
-	return state.TargetEpochForVB(vb) > reservedEpoch || state.ClearEpochForVB(vb) > reservedEpoch
+	return state.ReservedEpochForVB(vb) > reservedEpoch
 }
 
 func isResetSuperseded(
@@ -758,11 +758,16 @@ func isResetSuperseded(
 	if state == nil || reservedEpoch == 0 {
 		return false
 	}
-	if state.AllEpoch > reservedEpoch || state.ClearAllEpoch > reservedEpoch {
+	legacy := state.ReservedAllEpoch == 0 && len(state.ReservedVBuckets) == 0
+	if state.ReservedAllEpoch > reservedEpoch || state.ClearAllEpoch > reservedEpoch || (legacy && state.AllEpoch > reservedEpoch) {
 		return true
 	}
 	if allVBuckets {
-		for _, ep := range state.VBuckets {
+		vbMap := state.ReservedVBuckets
+		if legacy {
+			vbMap = state.VBuckets
+		}
+		for _, ep := range vbMap {
 			if ep > reservedEpoch {
 				return true
 			}
@@ -891,15 +896,25 @@ func (s *cbMetadata) replaceResetState(
 	mutateFn func(state *models.CheckpointResetState) uint64,
 ) (uint64, bool, error) {
 	state := &models.CheckpointResetState{}
+	corruptOrNew := false
 	if res != nil && len(res.Value) > 0 {
 		if uErr := sonic.Unmarshal(res.Value, state); uErr != nil {
 			logger.Log.Warn("corrupted checkpoint reset state document, replacing", "key", string(id), "error", uErr)
 			state = &models.CheckpointResetState{Generation: uuid.NewString()}
+			corruptOrNew = true
+		} else if state.Generation == "" {
+			state.Generation = uuid.NewString()
+			corruptOrNew = true
 		}
 	} else {
 		state.Generation = uuid.NewString()
+		corruptOrNew = true
 	}
+	beforeEpoch, beforeNext := state.Epoch, state.NextEpoch
 	val := mutateFn(state)
+	if !corruptOrNew && state.Epoch == beforeEpoch && state.NextEpoch == beforeNext {
+		return val, true, nil
+	}
 	payload, mErr := sonic.Marshal(state)
 	if mErr != nil {
 		return 0, true, mErr
@@ -944,6 +959,10 @@ func applyPublishedResetOutcome(
 		publishEpoch := nextPublishEpoch(state, reservedEpoch)
 		state.AllEpoch = publishEpoch
 		state.VBuckets = nil
+		if reservedEpoch > state.ReservedAllEpoch {
+			state.ReservedAllEpoch = reservedEpoch
+		}
+		state.ReservedVBuckets = nil
 		if isClear {
 			if reservedEpoch > state.ClearAllEpoch {
 				state.ClearAllEpoch = reservedEpoch
@@ -965,14 +984,23 @@ func applyPublishedResetOutcome(
 	if state.VBuckets == nil {
 		state.VBuckets = make(map[uint16]uint64, len(activeAttempted)+len(activeSucceeded))
 	}
+	if state.ReservedVBuckets == nil {
+		state.ReservedVBuckets = make(map[uint16]uint64, len(activeAttempted)+len(activeSucceeded))
+	}
 	for _, vb := range activeAttempted {
 		if publishEpoch > state.VBuckets[vb] {
 			state.VBuckets[vb] = publishEpoch
+		}
+		if reservedEpoch > state.ReservedVBuckets[vb] {
+			state.ReservedVBuckets[vb] = reservedEpoch
 		}
 	}
 	for _, vb := range activeSucceeded {
 		if publishEpoch > state.VBuckets[vb] {
 			state.VBuckets[vb] = publishEpoch
+		}
+		if reservedEpoch > state.ReservedVBuckets[vb] {
+			state.ReservedVBuckets[vb] = reservedEpoch
 		}
 		applySucceededClearState(state, vb, reservedEpoch, isClear)
 	}

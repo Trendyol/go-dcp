@@ -421,9 +421,7 @@ func savePartialResetDocsAtomic(
 		if exists {
 			inheritExistingBucketUUID(docs, existing, bucketUUID)
 			for vbID, doc := range existing {
-				if doc != nil {
-					merged[vbID] = doc
-				}
+				merged[vbID] = doc
 			}
 		}
 		for _, vbID := range vbIDs {
@@ -517,9 +515,7 @@ func clearResetDocs(
 				}
 				cleaned := make(map[uint16]*models.CheckpointDocument, len(existing))
 				for vbID, doc := range existing {
-					if doc != nil {
-						cleaned[vbID] = doc
-					}
+					cleaned[vbID] = doc
 				}
 				for _, vbID := range vbIDs {
 					delete(cleaned, vbID)

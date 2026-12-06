@@ -2288,16 +2288,53 @@ func TestServiceDiscovery_Iteration3Hardening(t *testing.T) {
 
 		// Follower losing leader beyond monitorInterval+RebalanceDelay fences once until recovery.
 		badCli := &mockRPCClient{connected: true, pingErr: errors.New("down"), reconnectErr: errors.New("still down")}
-		sd.AssignLeader(NewService(badCli, "leader-x", 1))
+		leaderSvc := NewService(badCli, "leader-x", 1)
+		sd.AssignLeader(leaderSvc)
+		sd.MarkLeaderRegistered(leaderSvc)
 		sd.checkLeaderHealthCtx(context.Background())
 		if got := fenced.Load(); got != 1 {
-			t.Fatalf("should not fence on first failure before threshold, got %d", got)
+			t.Fatalf("should not fence before threshold elapsed, got %d", got)
 		}
 		curTime = curTime.Add(250 * time.Millisecond)
 		sd.checkLeaderHealthCtx(context.Background())
 		sd.checkLeaderHealthCtx(context.Background())
 		if got := fenced.Load(); got != 2 {
 			t.Fatalf("expected single fence event once threshold exceeded, got %d", got)
+		}
+
+		// Follower orphaned across failover (RemoveLeader -> leader==nil) also fences past threshold.
+		sd.MarkLeaderRegistered(leaderSvc)
+		sd.RemoveLeader()
+		curTime = curTime.Add(250 * time.Millisecond)
+		sd.checkLeaderHealthCtx(context.Background())
+		if got := fenced.Load(); got != 3 {
+			t.Fatalf("expected leaderless follower fence after failover threshold, got %d", got)
+		}
+	})
+
+	t.Run("non-loopback RegisterRequest rejects mismatched peer IP and enforces per-IP cap", func(t *testing.T) {
+		sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		sd.BeLeader()
+		srv := NewServer(0, &models.Identity{IP: "10.0.0.1", Name: "leader"}, sd).(*server)
+		var stateMu sync.Mutex
+		var regSvc *Service
+		sess := newBidiSession(nil, nil, nil, nil)
+		peerCtx := peer.NewContext(context.Background(), &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.99"), Port: 50000}})
+		r := srv.handleRegisterRequestWithContext(peerCtx, sess, &sessionMessage{
+			Kind:     messageKindRegisterRequest,
+			Identity: &models.Identity{IP: "10.0.0.2", Name: "spoofed"},
+		}, &stateMu, &regSvc)
+		if r.OK || !strings.Contains(r.Error, "does not match peer IP") {
+			t.Fatalf("expected mismatched non-loopback peer IP rejected, got %+v", r)
+		}
+		sCap := &server{conns: make(map[string]net.Conn)}
+		for i := range maxRPCConnsPerRemoteIP {
+			if !sCap.trackConn(fmt.Sprintf("10.1.2.3:%d", 10000+i), nil) {
+				t.Fatalf("unexpected reject at %d", i)
+			}
+		}
+		if sCap.trackConn("10.1.2.3:20000", nil) {
+			t.Fatal("expected per-IP connection limit to reject excess non-loopback conn")
 		}
 	})
 

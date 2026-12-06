@@ -396,4 +396,47 @@ func TestBatchConsumer_Iteration4Hardening(t *testing.T) {
 			t.Fatalf("expected compacted batch bytes=8, got %d", got[0].Bytes)
 		}
 	})
+
+	t.Run("re-entrant Close flushes items appended mid-handler and Stop suppresses ticker flush", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []uint64
+		var bc *BatchConsumer
+		bc = NewBatchConsumer(BatchConfig{MaxEvents: 1, FlushInterval: 10 * time.Millisecond}, func(b *Batch) error {
+			mu.Lock()
+			for i := range b.Items {
+				seen = append(seen, b.Items[i].Offset.SeqNo)
+			}
+			first := len(seen) == 1
+			mu.Unlock()
+			if first {
+				// Append a second item while handler holds flushMu, then call Close() re-entrantly.
+				bc.mu.Lock()
+				bc.items = append(bc.items, BatchItem{Offset: EventOffset{SeqNo: 2}})
+				bc.mu.Unlock()
+				_ = bc.Close()
+			}
+			return nil
+		})
+		bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("k1")}, Offset: EventOffset{SeqNo: 1}})
+		mu.Lock()
+		got := append([]uint64(nil), seen...)
+		mu.Unlock()
+		if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+			t.Fatalf("expected re-entrant Close to drain item 2, got %v", got)
+		}
+
+		// Stop prevents queued ticker flushes and subsequent appends from invoking handler.
+		var afterStop atomic.Int32
+		bc2 := NewBatchConsumer(BatchConfig{MaxEvents: 10}, func(_ *Batch) error {
+			afterStop.Add(1)
+			return nil
+		})
+		bc2.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("x")}, Offset: EventOffset{SeqNo: 1}})
+		bc2.Stop()
+		bc2.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("y")}, Offset: EventOffset{SeqNo: 2}})
+		_ = bc2.flushInternal(true, true)
+		if afterStop.Load() != 0 {
+			t.Fatalf("expected 0 handler calls after Stop, got %d", afterStop.Load())
+		}
+	})
 }

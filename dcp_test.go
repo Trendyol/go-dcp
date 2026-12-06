@@ -1450,6 +1450,14 @@ func TestDcp_Iteration4Hardening(t *testing.T) {
 		if strings.Contains(got, "p/a") || strings.Contains(got, "rawval") || strings.Contains(got, "tokval999") {
 			t.Fatalf("credentials leaked in sanitizeHostURL: %q", got)
 		}
+		gotEmail := sanitizeHostURL("couchbases://admin:psecret@cb.local/b?user=alice@corp.com&token=qsecret99")
+		if strings.Contains(gotEmail, "psecret") || strings.Contains(gotEmail, "qsecret99") {
+			t.Fatalf("query token leaked when query contains @: %q", gotEmail)
+		}
+		cfgQ := config.Dcp{Hosts: []string{"couchbases://u:upass@cb.local/b?token=cfgsecret"}}
+		if strings.Contains(cfgQ.String(), "upass") || strings.Contains(cfgQ.String(), "cfgsecret") {
+			t.Fatalf("Dcp.String() leaked query token: %s", cfgQ.String())
+		}
 		if !strings.Contains(got, "*****@db.example.com:11207/bucket") || !strings.Contains(got, "ok=1") {
 			t.Fatalf("unexpected sanitized URL: %q", got)
 		}

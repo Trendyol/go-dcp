@@ -114,8 +114,8 @@ type dcp struct {
 func (s *dcp) SetMetadata(metadata metadata.Metadata) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		logger.Log.Warn("ignoring SetMetadata call after Start")
+	if s.started || s.closing {
+		logger.Log.Warn("ignoring SetMetadata call after Start/Close")
 		return
 	}
 	s.metadata = metadata
@@ -124,8 +124,8 @@ func (s *dcp) SetMetadata(metadata metadata.Metadata) {
 func (s *dcp) SetMetricCollectors(metricCollectors ...prometheus.Collector) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		logger.Log.Warn("ignoring SetMetricCollectors call after Start")
+	if s.started || s.closing {
+		logger.Log.Warn("ignoring SetMetricCollectors call after Start/Close")
 		return
 	}
 	s.metricCollectors = append(s.metricCollectors, metricCollectors...)
@@ -134,8 +134,8 @@ func (s *dcp) SetMetricCollectors(metricCollectors ...prometheus.Collector) {
 func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		logger.Log.Warn("ignoring SetEventHandler call after Start")
+	if s.started || s.closing {
+		logger.Log.Warn("ignoring SetEventHandler call after Start/Close")
 		return
 	}
 	if eventHandler == nil {
@@ -150,8 +150,8 @@ func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
 func (s *dcp) SetSystemEventHandler(handler models.SystemEventHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		logger.Log.Warn("ignoring SetSystemEventHandler call after Start")
+	if s.started || s.closing {
+		logger.Log.Warn("ignoring SetSystemEventHandler call after Start/Close")
 		return
 	}
 	if handler == nil {
@@ -642,10 +642,11 @@ func (s *dcp) close() {
 		closeWithCancel := s.closeWithCancel
 		st := s.stream
 		vbd := s.vBucketDiscovery
+		collectors := slices.Clone(s.metricCollectors)
 		s.mu.Unlock()
 
 		s.closeReadyCh()
-		for _, col := range s.metricCollectors {
+		for _, col := range collectors {
 			if closer, ok := col.(interface{ Close() }); ok {
 				closer.Close()
 			}
@@ -697,7 +698,9 @@ func (s *dcp) close() {
 			s.api.UnregisterMetricCollectors()
 		}
 
+		s.mu.Lock()
 		s.metricCollectors = []prometheus.Collector{}
+		s.mu.Unlock()
 
 		logger.Log.Info("dcp stream closed")
 	})
@@ -846,9 +849,12 @@ func NewExtendedDcp(cfg any, consumer models.Consumer) (Dcp, error) {
 	}
 	switch v := cfg.(type) {
 	case *config.Dcp:
-		return newDcp(v, consumer)
+		if v == nil {
+			return nil, errors.New("config cannot be nil")
+		}
+		return newDcp(v.Clone(), consumer)
 	case config.Dcp:
-		return newDcp(&v, consumer)
+		return newDcp(v.Clone(), consumer)
 	case string:
 		return newDcpWithPath(v, consumer)
 	default:
@@ -888,9 +894,12 @@ func NewDcp(cfg any, listener models.Listener) (Dcp, error) {
 	}
 	switch v := cfg.(type) {
 	case *config.Dcp:
-		return newDcp(v, NewSimpleConsumer(listener))
+		if v == nil {
+			return nil, errors.New("config cannot be nil")
+		}
+		return newDcp(v.Clone(), NewSimpleConsumer(listener))
 	case config.Dcp:
-		return newDcp(&v, NewSimpleConsumer(listener))
+		return newDcp(v.Clone(), NewSimpleConsumer(listener))
 	case string:
 		return newDcpWithPath(v, NewSimpleConsumer(listener))
 	default:
@@ -1197,50 +1206,8 @@ func ResetCheckpoints(
 	return stream.ResetCheckpoints(ctx, client, meta, dcpCfg, req)
 }
 
-func redactQueryParams(query string) string {
-	if query == "" {
-		return ""
-	}
-	parts := strings.Split(query, "&")
-	changed := false
-	for i, part := range parts {
-		k, _, hasEq := strings.Cut(part, "=")
-		if hasEq && isSensitiveConfigKey(k) {
-			parts[i] = k + "=*****"
-			changed = true
-		}
-	}
-	if !changed {
-		return query
-	}
-	return strings.Join(parts, "&")
-}
-
 func sanitizeHostURL(host string) string {
-	schemePrefix := ""
-	rest := host
-	if schemeIdx := strings.Index(host, "://"); schemeIdx != -1 {
-		schemePrefix = host[:schemeIdx+3]
-		rest = host[schemeIdx+3:]
-	}
-
-	// Use LastIndex("@") across the full remainder before query/path parsing so
-	// unencoded "/" or "?" characters inside a password cannot bypass redaction.
-	if atIdx := strings.LastIndex(rest, "@"); atIdx != -1 {
-		afterAt := rest[atIdx+1:]
-		if qIdx := strings.IndexByte(afterAt, '?'); qIdx != -1 {
-			afterAt = afterAt[:qIdx+1] + redactQueryParams(afterAt[qIdx+1:])
-		}
-		return schemePrefix + "*****@" + afterAt
-	}
-
-	if qIdx := strings.IndexByte(rest, '?'); qIdx != -1 {
-		redacted := redactQueryParams(rest[qIdx+1:])
-		if redacted != rest[qIdx+1:] {
-			return schemePrefix + rest[:qIdx+1] + redacted
-		}
-	}
-	return host
+	return config.SanitizeURLCredentials(host)
 }
 
 func cloneAndSanitizeHosts(hosts []string) []string {
@@ -1255,16 +1222,7 @@ func cloneAndSanitizeHosts(hosts []string) []string {
 }
 
 func isSensitiveConfigKey(key string) bool {
-	lower := strings.ToLower(key)
-	for _, needle := range []string{
-		"password", "passwd", "pwd", "passphrase", "secret", "token", "authtoken",
-		"apikey", "api_key", "api-key", "credential", "private_key", "privatekey", "private-key", "auth",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
+	return config.IsSensitiveKey(key)
 }
 
 const redactedSecretMask = "*****"

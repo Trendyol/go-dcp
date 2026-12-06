@@ -222,8 +222,11 @@ func (so *observer) OnStreamOpen(result StreamOpenResult) {
 	if result.RolledBack && (result.LatestSeqNo != 0 || result.SeqNo == 0) {
 		so.latestSeqNo.Store(uint64(result.LatestSeqNo))
 	}
-	if so.streamOpenHandler != nil {
-		so.streamOpenHandler(result)
+	so.persistMu.RLock()
+	handler := so.streamOpenHandler
+	so.persistMu.RUnlock()
+	if handler != nil {
+		handler(result)
 	}
 }
 

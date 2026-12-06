@@ -4722,3 +4722,49 @@ func TestStream_Iteration1HardeningRegressions(t *testing.T) {
 		t.Fatalf("expected typedEventPrefetchBytes >= 256 KiB, got %d", got)
 	}
 }
+
+type testTypedAdapter struct {
+	tc models.TypedConsumer
+}
+
+func (*testTypedAdapter) ConsumeEvent(*models.ListenerContext)        {}
+func (*testTypedAdapter) TrackOffset(uint16, *models.Offset)          {}
+func (a *testTypedAdapter) UnwrapTypedConsumer() models.TypedConsumer { return a.tc }
+
+func TestStream_BatchConsumerLifecycleWiredThroughTypedAdapter(t *testing.T) {
+	var flushed atomic.Int32
+	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 100}, func(b *models.Batch) error {
+		flushed.Add(int32(b.Len()))
+		return nil
+	})
+	st := NewStream(
+		nil, nil, &config.Dcp{}, nil, nil, nil,
+		&testTypedAdapter{tc: bc}, nil, make(chan struct{}), bc.WrapEventHandler(nil), nil,
+	).(*stream)
+
+	if st.batchLifecycle() != bc {
+		t.Fatal("expected stream.batchLifecycle() to resolve wrapped *models.BatchConsumer via s.typedConsumer")
+	}
+
+	// Forced-full rebalance / skipCheckpointSave discards buffered items without invoking BatchHandler.
+	bc.OnMutation(&models.MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 0, Key: []byte("stale")}, Offset: models.EventOffset{SeqNo: 1}})
+	st.notifyBeforeRebalanceStart(true)
+	if flushed.Load() != 0 {
+		t.Fatalf("expected forced-full BeforeRebalanceStart to discard stale items, flushed=%d", flushed.Load())
+	}
+
+	bc.OnMutation(&models.MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 0, Key: []byte("stale2")}, Offset: models.EventOffset{SeqNo: 2}})
+	st.notifyBeforeStreamStop(true)
+	bc.OnMutation(&models.MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 0, Key: []byte("stale3")}, Offset: models.EventOffset{SeqNo: 3}})
+	st.finalizeBatchConsumerOnClose(true)
+	if flushed.Load() != 0 {
+		t.Fatalf("expected skipCheckpointSave close hooks to discard stale items, flushed=%d", flushed.Load())
+	}
+
+	// Normal close flushes tail items after eventDisp.wait() before cp.Save().
+	bc.OnMutation(&models.MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 1, Key: []byte("tail")}, Offset: models.EventOffset{SeqNo: 4}})
+	st.finalizeBatchConsumerOnClose(false)
+	if flushed.Load() != 1 {
+		t.Fatalf("expected normal finalizeBatchConsumerOnClose to flush 1 tail item, got %d", flushed.Load())
+	}
+}

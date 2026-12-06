@@ -109,7 +109,7 @@ func writeFileAtomic(target string, state map[uint16]*models.CheckpointDocument)
 	return syncDir(dir)
 }
 
-func readValidEntries(target string) (map[uint16]*models.CheckpointDocument, bool, error) {
+func readAllEntries(target string) (map[uint16]*models.CheckpointDocument, bool, error) {
 	file, err := os.ReadFile(target)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -123,6 +123,14 @@ func readValidEntries(target string) (map[uint16]*models.CheckpointDocument, boo
 	}
 	if raw == nil {
 		return nil, true, fmt.Errorf("%w: checkpoint file decoded to null", ErrCorruptedCheckpoint)
+	}
+	return raw, true, nil
+}
+
+func readValidEntries(target string) (map[uint16]*models.CheckpointDocument, bool, error) {
+	raw, exists, err := readAllEntries(target)
+	if err != nil || !exists {
+		return raw, exists, err
 	}
 	valid := make(map[uint16]*models.CheckpointDocument, len(raw))
 	for vbID, doc := range raw {
@@ -244,7 +252,7 @@ func (s *fileMetadata) Update(
 	}
 	defer unlock()
 
-	existing, exists, err := readValidEntries(target)
+	existing, exists, err := readAllEntries(target)
 	if err != nil {
 		return err
 	}
@@ -265,9 +273,6 @@ func (s *fileMetadata) Clear(_ []uint16) error {
 	target, err := resolveTargetFile(s.fileName)
 	if err != nil {
 		return err
-	}
-	if _, statErr := os.Stat(target); errors.Is(statErr, os.ErrNotExist) {
-		return nil
 	}
 	unlock, err := acquireFileLock(target)
 	if err != nil {

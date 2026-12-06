@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -368,6 +369,12 @@ func (le *leaderElector) membershipChangedListener(model *membership.Model) {
 func validateLeaderElectorConfig(cfg *config.KubernetesLeaderElector) error {
 	if cfg == nil {
 		return errors.New("kubernetes leader elector config is nil")
+	}
+	if cfg.LeaseDuration <= 0 || cfg.RenewDeadline <= 0 || cfg.RetryPeriod <= 0 {
+		return errors.New("leaseDuration, renewDeadline, and retryPeriod must be positive")
+	}
+	if cfg.LeaseDuration >= time.Duration(math.MaxInt32)*time.Second {
+		return fmt.Errorf("leaseDuration (%s) exceeds int32 seconds limit", cfg.LeaseDuration)
 	}
 	if cfg.LeaseDuration <= cfg.RenewDeadline {
 		return fmt.Errorf("leaseDuration (%s) must be greater than renewDeadline (%s)", cfg.LeaseDuration, cfg.RenewDeadline)

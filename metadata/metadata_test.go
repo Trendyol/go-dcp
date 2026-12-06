@@ -489,3 +489,38 @@ func TestFileMetadata_SymlinkAtomicUpdateAndReadWrapper(t *testing.T) {
 		t.Fatalf("unexpected LoadResetState: st=%+v err=%v", st, err)
 	}
 }
+
+func TestFileMetadata_UpdatePreservesUntouchedCorruptedEntry(t *testing.T) {
+	cpPath := filepath.Join(t.TempDir(), "cp.json")
+	if err := os.WriteFile(cpPath, []byte(`{"0":null,"1":{"checkpoint":{"vbUUID":11,"seqNo":5,"snapshot":{"startSeqNo":1,"endSeqNo":5}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: cpPath},
+		},
+	}
+	fm := NewFSMetadata(cfg, 2).(*fileMetadata)
+	err := fm.Update(func(existing map[uint16]*models.CheckpointDocument, exists bool) (map[uint16]*models.CheckpointDocument, bool, error) {
+		if !exists {
+			t.Fatal("expected file to exist")
+		}
+		if _, hasZero := existing[0]; !hasZero {
+			t.Fatal("expected untouched corrupted vb 0 key preserved in Update input")
+		}
+		existing[1] = models.NewEmptyCheckpointDocument("b-uuid")
+		return existing, false, nil
+	})
+	if err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	dump, _, err := fm.Load([]uint16{0, 1}, "b-uuid")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	doc0, ok := dump.Load(0)
+	if !ok || doc0 == nil || !doc0.Corrupted {
+		t.Fatalf("expected untouched vb 0 to remain marked Corrupted=true, got %+v", doc0)
+	}
+}

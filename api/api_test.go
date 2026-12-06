@@ -809,7 +809,7 @@ func TestAPI_SharedServerListenerUnexpectedExitCleansUp(t *testing.T) {
 
 	// Shared server map must have evicted the dead server so a fresh instance can bind the same port.
 	sharedServersMu.Lock()
-	_, stillRegistered := sharedServers[port]
+	_, stillRegistered := sharedServers[sharedServerKey{port: port}]
 	sharedServersMu.Unlock()
 	if stillRegistered {
 		t.Fatalf("expected dead sharedServer on port %d to be evicted", port)
@@ -1536,6 +1536,81 @@ func TestAPI_Iteration4Hardening(t *testing.T) {
 		comp := &compositeRegistry{Registerer: a1.server.baseRegistry, server: a1.server}
 		if _, err := comp.Gather(); err == nil {
 			t.Fatal("expected error from recovered panic in compositeRegistry.Gather")
+		}
+	})
+
+	t.Run("authMiddleware resists case and trailing-slash bypass and isolates shared-port tokens", func(t *testing.T) {
+		port := allocateFreePort(t)
+		cfgA := &config.Dcp{
+			Debug:      true,
+			BucketName: "b",
+			API:        config.API{Port: port, AuthToken: "token-A"},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "gA"}},
+		}
+		cfgB := &config.Dcp{
+			Debug:      true,
+			BucketName: "b",
+			API:        config.API{Port: port, AuthToken: "token-B"},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "gB"}},
+		}
+		aA := NewAPI(cfgA, &fakeAPIClient{}, &stallAndResetMockStream{open: true, resetRes: &models.CheckpointResetResult{Mode: "clear"}}, nil, nil, EventBus.New()).(*api)
+		aB := NewAPI(cfgB, &fakeAPIClient{}, &stallAndResetMockStream{open: true, resetRes: &models.CheckpointResetResult{Mode: "clear"}}, nil, nil, EventBus.New()).(*api)
+		defer aA.Shutdown()
+		defer aB.Shutdown()
+
+		// Case variations and trailing slashes must never bypass auth.
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodPost, "/REBALANCE"},
+			{http.MethodPost, "/rebalance/"},
+			{http.MethodPost, "/checkpoints/reset/?group=gA"},
+			{http.MethodPost, "/Checkpoints/Reset?group=gA"},
+			{http.MethodGet, "/STATES/LAG/?group=gA"},
+		} {
+			if code, _ := doRequest(t, aA, tc.method, tc.path, []byte(`{"mode":"clear"}`)); code != http.StatusUnauthorized {
+				t.Fatalf("%s %s without token = %d, want 401", tc.method, tc.path, code)
+			}
+		}
+
+		// Token A must NOT authorize requests targeting instance B or unfiltered broadcast.
+		callWithTok := func(method, target, tok string, body []byte) int {
+			req := httptest.NewRequest(method, target, bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+tok)
+			resp, err := aA.app.Test(req)
+			if err != nil {
+				t.Fatalf("%s %s failed: %v", method, target, err)
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode
+		}
+		if code := callWithTok(http.MethodPost, "/checkpoints/reset?group=gB", "token-A", []byte(`{"mode":"clear"}`)); code != http.StatusUnauthorized {
+			t.Fatalf("token-A accessing gB = %d, want 401", code)
+		}
+		if code := callWithTok(http.MethodPost, "/rebalance", "token-A", nil); code != http.StatusUnauthorized {
+			t.Fatalf("token-A broadcast across distinct-token instances = %d, want 401", code)
+		}
+		if code := callWithTok(http.MethodPost, "/checkpoints/reset?group=gA", "token-A", []byte(`{"mode":"clear"}`)); code != http.StatusOK {
+			t.Fatalf("token-A accessing gA = %d, want 200", code)
+		}
+	})
+
+	t.Run("sharedServers isolates bindAddress and never attaches to stopped server", func(t *testing.T) {
+		port := allocateFreePort(t)
+		aLoop := NewAPI(&config.Dcp{API: config.API{BindAddress: "127.0.0.1", Port: port}}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, nil, EventBus.New()).(*api)
+		aWild := NewAPI(&config.Dcp{API: config.API{BindAddress: "", Port: port}}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, nil, EventBus.New()).(*api)
+		defer aLoop.Shutdown()
+		defer aWild.Shutdown()
+		if aLoop.server == aWild.server {
+			t.Fatal("distinct bindAddresses on same port must not share a sharedServer")
+		}
+
+		// Simulate a stopped server still present in sharedServers map during bind-failure window.
+		aLoop.server.mu.Lock()
+		aLoop.server.stopped = true
+		aLoop.server.mu.Unlock()
+		aFresh := NewAPI(&config.Dcp{API: config.API{BindAddress: "127.0.0.1", Port: port}}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, nil, EventBus.New()).(*api)
+		defer aFresh.Shutdown()
+		if aFresh.server == aLoop.server || aFresh.server.stopped {
+			t.Fatal("acquireServerForInstance attached to a stopped sharedServer")
 		}
 	})
 }

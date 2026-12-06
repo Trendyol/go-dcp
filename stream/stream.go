@@ -3535,7 +3535,7 @@ func (s *stream) releaseRemovedVBucketsLocked(removed, kept []uint16) {
 		eventDisp.drainVBuckets(removedSet)
 	}
 
-	if bc, ok := s.consumer.(batchLifecycleConsumer); ok {
+	if bc := s.batchLifecycle(); bc != nil {
 		bc.DiscardVBuckets(removed)
 	}
 
@@ -3920,7 +3920,7 @@ func (s *stream) releaseForRebalance() uint64 {
 		}
 	}
 
-	s.eventHandler.BeforeRebalanceStart()
+	s.notifyBeforeRebalanceStart(forcedFull)
 	s.opMu.Lock()
 	if s.pendingForceFullRebalance.Swap(false) {
 		forcedFull = true
@@ -4854,6 +4854,35 @@ func (s *stream) closeLockedWithOptionsAndTerminal(closeWithCancel bool, skipChe
 	s.finalizeCloseActiveStreams(lifecycle, nonTerminal)
 }
 
+func (s *stream) batchLifecycle() batchLifecycleConsumer {
+	if s.typedConsumer != nil {
+		if bc, ok := s.typedConsumer.(batchLifecycleConsumer); ok {
+			return bc
+		}
+	}
+	if s.consumer != nil {
+		if bc, ok := s.consumer.(batchLifecycleConsumer); ok {
+			return bc
+		}
+	}
+	return nil
+}
+
+func (s *stream) notifyBeforeRebalanceStart(forcedFull bool) {
+	if !forcedFull {
+		s.eventHandler.BeforeRebalanceStart()
+		return
+	}
+	if dh, ok := s.eventHandler.(discardingRebalanceEventHandler); ok {
+		dh.BeforeRebalanceStartDiscard()
+		return
+	}
+	if bc := s.batchLifecycle(); bc != nil {
+		bc.DiscardAllBuffered()
+	}
+	s.eventHandler.BeforeRebalanceStart()
+}
+
 func (s *stream) notifyBeforeStreamStop(skipCheckpointSave bool) {
 	if !skipCheckpointSave {
 		s.eventHandler.BeforeStreamStop()
@@ -4863,15 +4892,15 @@ func (s *stream) notifyBeforeStreamStop(skipCheckpointSave bool) {
 		dh.BeforeStreamStopDiscard()
 		return
 	}
-	if bc, ok := s.consumer.(batchLifecycleConsumer); ok {
+	if bc := s.batchLifecycle(); bc != nil {
 		bc.DiscardAllBuffered()
 	}
 	s.eventHandler.BeforeStreamStop()
 }
 
 func (s *stream) finalizeBatchConsumerOnClose(skipCheckpointSave bool) {
-	bc, ok := s.consumer.(batchLifecycleConsumer)
-	if !ok {
+	bc := s.batchLifecycle()
+	if bc == nil {
 		return
 	}
 	if skipCheckpointSave {
@@ -4885,6 +4914,10 @@ type batchLifecycleConsumer interface {
 	FlushBeforeCheckpoint()
 	DiscardAllBuffered()
 	DiscardVBuckets(removed []uint16)
+}
+
+type discardingRebalanceEventHandler interface {
+	BeforeRebalanceStartDiscard()
 }
 
 type discardingStopEventHandler interface {

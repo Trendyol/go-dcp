@@ -307,7 +307,7 @@ func TestLeaderElection_GuardAndRegisterErrorBranches(t *testing.T) {
 	// registerAssignedLeader: error from Register() logs, closes client, and removes leader for matching gen.
 	gen := le.generation.Load()
 	failCli := &failingSDClient{registerErr: errors.New("register refused")}
-	if le.registerAssignedLeader(context.Background(), failCli, &models.Identity{Name: "l"}, gen) {
+	if le.registerAssignedLeader(context.Background(), nil, failCli, &models.Identity{Name: "l"}, gen) {
 		t.Fatal("expected registerAssignedLeader to return false on non-canceled Register error")
 	}
 	if !failCli.closed.Load() || sd.removeLeaderCalls.Load() != 1 {
@@ -323,7 +323,7 @@ func TestLeaderElection_GuardAndRegisterErrorBranches(t *testing.T) {
 			return errors.New("canceled")
 		},
 	}
-	if !le.registerAssignedLeader(ctx2, cxlCli, &models.Identity{Name: "l"}, gen) {
+	if !le.registerAssignedLeader(ctx2, nil, cxlCli, &models.Identity{Name: "l"}, gen) {
 		t.Fatal("expected registerAssignedLeader to return true when canceled during Register")
 	}
 	if !cxlCli.closed.Load() {

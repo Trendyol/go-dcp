@@ -199,7 +199,7 @@ func (s *checkpoint) applyResetStateOnLoad(
 		if !ok || doc == nil {
 			continue
 		}
-		targetEpoch := resetState.TargetEpochForVB(vbID)
+		reservedEpoch := resetState.ReservedEpochForVB(vbID)
 		clearEpoch := resetState.ClearEpochForVB(vbID)
 		if clearEpoch > 0 && doc.ResetEpoch < clearEpoch && !doc.Corrupted &&
 			(doc.Checkpoint == nil || doc.Checkpoint.SeqNo != 0 || doc.Checkpoint.VbUUID != 0) {
@@ -210,12 +210,12 @@ func (s *checkpoint) applyResetStateOnLoad(
 				"clearEpoch", clearEpoch,
 			)
 			empty := models.NewEmptyCheckpointDocument(bucketUUID)
-			empty.ResetEpoch = targetEpoch
+			empty.ResetEpoch = reservedEpoch
 			dump.Store(vbID, empty)
 			doc = empty
 			replaced = true
 		}
-		if effective := max(doc.ResetEpoch, targetEpoch); effective > 0 {
+		if effective := max(doc.ResetEpoch, reservedEpoch); effective > 0 {
 			if epochs == nil {
 				epochs = make(map[uint16]uint64)
 			}

@@ -156,10 +156,13 @@ type BatchConsumer struct {
 	arena    []byte
 	bytes    int
 
-	tickerMu     sync.Mutex
-	tickerStopCh chan struct{}
-	tickerDoneCh chan struct{}
-	closed       bool
+	tickerMu            sync.Mutex
+	tickerStopCh        chan struct{}
+	tickerDoneCh        chan struct{}
+	closed              bool
+	closedFlag          atomic.Bool
+	stoppedFlag         atomic.Bool
+	closeFlushRequested atomic.Bool
 }
 
 // NewBatchConsumer constructs a BatchConsumer with the provided config and handler.
@@ -224,7 +227,7 @@ func (bc *BatchConsumer) ensureTicker() {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				_ = bc.flushWithCallback()
+				_ = bc.flushInternal(true, true)
 			}
 		}
 	}()
@@ -239,6 +242,7 @@ func (bc *BatchConsumer) stopTicker(markClosed bool) {
 	bc.tickerMu.Lock()
 	if markClosed {
 		bc.closed = true
+		bc.closedFlag.Store(true)
 	}
 	stopCh := bc.tickerStopCh
 	doneCh := bc.tickerDoneCh
@@ -271,6 +275,10 @@ func (bc *BatchConsumer) discardBuffered() {
 func (bc *BatchConsumer) DiscardVBuckets(removed []uint16) {
 	if len(removed) == 0 {
 		return
+	}
+	if !bc.isOnFlushGoroutine() {
+		bc.flushMu.Lock()
+		defer bc.flushMu.Unlock()
 	}
 	dropSet := make(map[uint16]struct{}, len(removed))
 	for _, vb := range removed {
@@ -333,6 +341,10 @@ func (bc *BatchConsumer) appendItem(item BatchItem, key, val, xattrRaw []byte) {
 	itemBytes := len(key) + len(val) + len(xattrRaw)
 
 	bc.mu.Lock()
+	if bc.stoppedFlag.Load() {
+		bc.mu.Unlock()
+		return
+	}
 	if bc.items == nil && bc.cfg.MaxEvents > 0 {
 		bc.items = make([]BatchItem, 0, min(bc.cfg.MaxEvents, 1024))
 	}
@@ -422,20 +434,10 @@ func (bc *BatchConsumer) OnExpiration(ev *ExpirationEvent) bool {
 	return false
 }
 
-func (bc *BatchConsumer) flushInternal(invokeOnError bool) error {
-	if bc.isOnFlushGoroutine() {
-		return nil
-	}
-	bc.flushMu.Lock()
-	bc.flushGID.Store(currentGoroutineID())
-	defer func() {
-		bc.flushGID.Store(0)
-		bc.flushMu.Unlock()
-	}()
-
+func (bc *BatchConsumer) popBatchLocked() *Batch {
 	bc.mu.Lock()
+	defer bc.mu.Unlock()
 	if len(bc.items) == 0 {
-		bc.mu.Unlock()
 		return nil
 	}
 	batch := &Batch{
@@ -446,15 +448,16 @@ func (bc *BatchConsumer) flushInternal(invokeOnError bool) error {
 	bc.items = nil
 	bc.arena = nil
 	bc.bytes = 0
-	bc.mu.Unlock()
+	return batch
+}
 
+func (bc *BatchConsumer) deliverBatch(batch *Batch, invokeOnError bool) error {
 	if bc.handler == nil {
 		if bc.cfg.AutoAck {
 			batch.Ack()
 		}
 		return nil
 	}
-
 	err := bc.handler(batch)
 	if err == nil && bc.cfg.AutoAck {
 		batch.Ack()
@@ -474,13 +477,53 @@ func (bc *BatchConsumer) flushInternal(invokeOnError bool) error {
 	return err
 }
 
+func (bc *BatchConsumer) flushInternal(invokeOnError bool, fromTicker bool) error {
+	if bc.isOnFlushGoroutine() {
+		if !fromTicker && !bc.stoppedFlag.Load() {
+			bc.closeFlushRequested.Store(true)
+		}
+		return nil
+	}
+	bc.flushMu.Lock()
+	bc.flushGID.Store(currentGoroutineID())
+	defer func() {
+		bc.flushGID.Store(0)
+		bc.flushMu.Unlock()
+	}()
+
+	var firstErr error
+	for {
+		if bc.stoppedFlag.Load() {
+			bc.mu.Lock()
+			bc.items = nil
+			bc.arena = nil
+			bc.bytes = 0
+			bc.mu.Unlock()
+			bc.closeFlushRequested.Store(false)
+			return firstErr
+		}
+		if fromTicker && bc.closedFlag.Load() {
+			return firstErr
+		}
+		batch := bc.popBatchLocked()
+		if batch != nil {
+			if err := bc.deliverBatch(batch, invokeOnError); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if !bc.closeFlushRequested.Swap(false) || bc.stoppedFlag.Load() {
+			return firstErr
+		}
+	}
+}
+
 func (bc *BatchConsumer) flushWithCallback() error {
-	return bc.flushInternal(true)
+	return bc.flushInternal(true, false)
 }
 
 // Flush synchronously delivers all currently buffered items to BatchHandler in FIFO order.
 func (bc *BatchConsumer) Flush() error {
-	return bc.flushInternal(false)
+	return bc.flushInternal(false, false)
 }
 
 // Close permanently stops the background flush ticker (if active) and flushes any buffered items.
@@ -492,20 +535,29 @@ func (bc *BatchConsumer) Close() error {
 // Stop permanently stops the background flush ticker and discards any unacked buffered items
 // without invoking the batch handler (used after stream shutdown has already released offsets).
 func (bc *BatchConsumer) Stop() {
+	bc.stoppedFlag.Store(true)
+	bc.closeFlushRequested.Store(false)
 	bc.stopTicker(true)
 	bc.discardBuffered()
 }
 
 // EventHandler implementation: flush cleanly before rebalances and stream stops.
-func (bc *BatchConsumer) BeforeRebalanceStart() { _ = bc.flushWithCallback() }
-func (bc *BatchConsumer) AfterRebalanceStart()  {}
-func (bc *BatchConsumer) BeforeRebalanceEnd()   {}
-func (bc *BatchConsumer) AfterRebalanceEnd()    {}
-func (bc *BatchConsumer) BeforeStreamStart()    {}
-func (bc *BatchConsumer) AfterStreamStart()     {}
+func (bc *BatchConsumer) BeforeRebalanceStart()        { _ = bc.flushWithCallback() }
+func (bc *BatchConsumer) BeforeRebalanceStartDiscard() { bc.DiscardAllBuffered() }
+func (bc *BatchConsumer) AfterRebalanceStart()         {}
+func (bc *BatchConsumer) BeforeRebalanceEnd()          {}
+func (bc *BatchConsumer) AfterRebalanceEnd()           {}
+func (bc *BatchConsumer) BeforeStreamStart()           {}
+func (bc *BatchConsumer) AfterStreamStart()            {}
 func (bc *BatchConsumer) BeforeStreamStop() {
 	bc.stopTicker(false)
 	_ = bc.flushWithCallback()
+}
+
+// BeforeStreamStopDiscard stops the background flush ticker and discards buffered items
+// without invoking BatchHandler (used for forced-full rebalance and checkpoint reset).
+func (bc *BatchConsumer) BeforeStreamStopDiscard() {
+	bc.DiscardAllBuffered()
 }
 
 func (bc *BatchConsumer) AfterStreamStop() {
@@ -520,6 +572,11 @@ type chainedBatchEventHandler struct {
 
 func (h *chainedBatchEventHandler) BeforeRebalanceStart() {
 	h.batch.BeforeRebalanceStart()
+	h.inner.BeforeRebalanceStart()
+}
+
+func (h *chainedBatchEventHandler) BeforeRebalanceStartDiscard() {
+	h.batch.BeforeRebalanceStartDiscard()
 	h.inner.BeforeRebalanceStart()
 }
 

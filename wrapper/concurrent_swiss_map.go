@@ -9,7 +9,7 @@ import (
 
 const (
 	defaultShardCount      = 32
-	maxInitialPerShardHint = 1 << 20
+	maxInitialPerShardHint = 1 << 14
 )
 
 type mapShard[K comparable, V any] struct {

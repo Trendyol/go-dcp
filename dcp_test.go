@@ -1466,6 +1466,29 @@ func TestDcp_Iteration4Hardening(t *testing.T) {
 		if gotNoMangle != "couchbases://cb.local:11207/b?user=alice@corp.com" {
 			t.Fatalf("unexpectedly mangled URL without userinfo: %q", gotNoMangle)
 		}
+		for _, raw := range []string{
+			"https://admin:psecret@host.local/v1/k=v",
+			"ldap://admin:psecret@ldap.local/dc=example,dc=com",
+			"couchbases://admin:psecret@cb.local:11207/a&b?token=qsecret",
+			"couchbases://admin:1234?psecret@cb.local:11207/b",
+			"couchbases://admin:1234/xyz?psecret@cb.local:11207/b",
+			"couchbases://admin:1234?a=1&psecret@cb.local:11207/b",
+			"couchbases://admin:psecret]?x@cb.local:11207/b",
+			"couchbases://psecret?x@cb.local:11207/b",
+			"couchbases://?psecret@cb.local",
+			"couchbases://admin:psecret?a=1@cb.local/v1/k=v",
+			"couchbases://admin:1234/x?a=1&psecret@cb.local:11207/v1/k=v",
+			"couchbases://[admin:psecret]?a=1@cb.local/b",
+		} {
+			san := sanitizeHostURL(raw)
+			if strings.Contains(san, "psecret") || strings.Contains(san, "qsecret") {
+				t.Fatalf("sanitizeHostURL(%q) leaked secret: %q", raw, san)
+			}
+		}
+		gotIPv6NoMangle := sanitizeHostURL("couchbases://[2001:db8::1]:11207/b?user=alice@corp.com")
+		if gotIPv6NoMangle != "couchbases://[2001:db8::1]:11207/b?user=alice@corp.com" {
+			t.Fatalf("unexpectedly mangled IPv6 URL without userinfo: %q", gotIPv6NoMangle)
+		}
 		cfgQ := config.Dcp{Hosts: []string{"couchbases://u:upass@cb.local/b?token=cfgsecret"}}
 		if strings.Contains(cfgQ.String(), "upass") || strings.Contains(cfgQ.String(), "cfgsecret") {
 			t.Fatalf("Dcp.String() leaked query token: %s", cfgQ.String())

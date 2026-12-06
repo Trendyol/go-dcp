@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net/netip"
 	"os"
 	"runtime"
 	"slices"
@@ -298,32 +299,74 @@ func redactURLQuery(query string) string {
 	return strings.Join(parts, "&")
 }
 
-func looksLikeHostPortPrefix(beforeQuery string) bool {
-	if strings.Contains(beforeQuery, "@") {
+func parseValidPort(raw string) bool {
+	if raw == "" || len(raw) > 5 {
 		return false
 	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(raw)
+	return err == nil && p >= 1 && p <= 65535
+}
+
+func looksLikeQueryHostPrefix(beforeQuery string) bool {
+	if beforeQuery == "" || strings.Contains(beforeQuery, "@") {
+		return false
+	}
+	slash := strings.IndexByte(beforeQuery, '/')
 	hostPart := beforeQuery
-	if slash := strings.IndexByte(beforeQuery, '/'); slash != -1 {
+	if slash != -1 {
 		hostPart = beforeQuery[:slash]
+	}
+	if hostPart == "" {
+		return false
+	}
+	if strings.HasPrefix(hostPart, "[") {
+		return isValidBracketedIPv6Host(hostPart)
 	}
 	colon := strings.LastIndexByte(hostPart, ':')
 	if colon == -1 {
 		return true
 	}
-	// Bracketed IPv6 without port (e.g. [::1]) or with numeric port ([::1]:11207).
-	if strings.HasSuffix(hostPart, "]") {
-		return true
-	}
-	port := hostPart[colon+1:]
-	if port == "" {
+	// Fail closed on ambiguous "user:digits?..." when no path slash precedes '?'.
+	if slash == -1 {
 		return false
 	}
-	for i := range len(port) {
-		if port[i] < '0' || port[i] > '9' {
-			return false
-		}
+	return parseValidPort(hostPart[colon+1:])
+}
+
+func isValidBracketedIPv6Host(hostPart string) bool {
+	endBracket := strings.IndexByte(hostPart, ']')
+	if endBracket <= 1 {
+		return false
 	}
-	return true
+	if addr, err := netip.ParseAddr(hostPart[1:endBracket]); err != nil || !addr.Is6() {
+		return false
+	}
+	if endBracket == len(hostPart)-1 {
+		return true
+	}
+	return hostPart[endBracket+1] == ':' && parseValidPort(hostPart[endBracket+2:])
+}
+
+func isQueryEmbeddedAt(beforeAt, after, hostSeg string, qIdx int) bool {
+	beforeQ := beforeAt[:qIdx]
+	if !strings.Contains(beforeAt[qIdx+1:], "=") || strings.Contains(after, "?") {
+		return false
+	}
+	if !strings.Contains(beforeQ, "@") && !looksLikeQueryHostPrefix(beforeQ) {
+		return false
+	}
+	beforeQAfter := after
+	if sep := strings.IndexAny(after, "?#"); sep != -1 {
+		beforeQAfter = after[:sep]
+	}
+	return strings.Contains(beforeQAfter, "&") ||
+		strings.Contains(hostSeg, "=") ||
+		!strings.Contains(hostSeg, ":")
 }
 
 func findAuthorityAtIndex(rest string) int {
@@ -332,19 +375,22 @@ func findAuthorityAtIndex(rest string) int {
 			continue
 		}
 		after := rest[idx+1:]
-		beforeQAfter := after
-		if sep := strings.IndexAny(after, "?#"); sep != -1 {
-			beforeQAfter = after[:sep]
-		}
-		// Any '@' inside a query string whose remaining query contains '&' or '='
-		// before another '?' cannot be the authority delimiter (even if the value contains '/').
-		if beforeQAfter == "" || strings.ContainsAny(beforeQAfter, "&=") {
+		if after == "" {
 			continue
 		}
-		if qIdx := strings.IndexByte(rest[:idx], '?'); qIdx != -1 {
-			if !strings.Contains(after, "?") && looksLikeHostPortPrefix(rest[:qIdx]) {
+		hostSeg := after
+		if sep := strings.IndexAny(after, "/?#"); sep != -1 {
+			hostSeg = after[:sep]
+		}
+		qIdx := strings.IndexByte(rest[:idx], '?')
+		if qIdx == -1 {
+			if hostSeg == "" || strings.ContainsAny(hostSeg, "&=") {
 				continue
 			}
+			return idx
+		}
+		if isQueryEmbeddedAt(rest[:idx], after, hostSeg, qIdx) {
+			continue
 		}
 		return idx
 	}

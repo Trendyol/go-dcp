@@ -2310,6 +2310,18 @@ func TestServiceDiscovery_Iteration3Hardening(t *testing.T) {
 		if got := fenced.Load(); got != 3 {
 			t.Fatalf("expected leaderless follower fence after failover threshold, got %d", got)
 		}
+
+		// Ping OK against an assigned-but-unregistered leader must NOT clear fence or extend health.
+		okPingCli := &mockRPCClient{connected: true}
+		unregSvc := NewService(okPingCli, "leader-unreg", 2)
+		sd.AssignLeader(unregSvc)
+		sd.checkLeaderHealthCtx(context.Background())
+		sd.mu.RLock()
+		stillFenced := sd.leaderFenced
+		sd.mu.RUnlock()
+		if !stillFenced {
+			t.Fatal("Ping OK before Register succeeded must not clear leaderFenced")
+		}
 	})
 
 	t.Run("non-loopback RegisterRequest rejects mismatched peer IP and enforces per-IP cap", func(t *testing.T) {

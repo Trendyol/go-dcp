@@ -1330,5 +1330,18 @@ func TestCBMembership_Iteration3Hardening(t *testing.T) {
 		if pub != 6 || st.ReservedVBuckets[0] != 4 || st.ClearVBuckets[0] != 4 {
 			t.Fatalf("expected R4 clear published at epoch 6, got pub=%d state=%+v", pub, st)
 		}
+
+		// Legacy control doc backfill preserves AllEpoch and untouched VBuckets on first partial reset.
+		legacy := &models.CheckpointResetState{
+			Generation: "leg",
+			Epoch:      10,
+			NextEpoch:  10,
+			AllEpoch:   10,
+			VBuckets:   map[uint16]uint64{1: 8},
+		}
+		applyPublishedResetOutcome(legacy, 11, models.CheckpointResetModeEarliest, []uint16{5}, []uint16{5}, false)
+		if legacy.ReservedEpochForVB(6) != 10 || legacy.ReservedEpochForVB(1) != 10 || legacy.ReservedEpochForVB(5) != 11 {
+			t.Fatalf("legacy partial reset dropped untouched epoch floors: %+v", legacy)
+		}
 	})
 }

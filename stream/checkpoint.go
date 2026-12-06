@@ -140,11 +140,11 @@ func (s *checkpoint) populateResetEpochsFromState(vbIDs []uint16, resetState *mo
 	}
 	var epochs map[uint16]uint64
 	for _, vbID := range vbIDs {
-		if target := resetState.TargetEpochForVB(vbID); target > 0 {
+		if reserved := resetState.ReservedEpochForVB(vbID); reserved > 0 {
 			if epochs == nil {
 				epochs = make(map[uint16]uint64, len(vbIDs))
 			}
-			epochs[vbID] = target
+			epochs[vbID] = reserved
 		}
 	}
 	s.vbResetEpochsMu.Lock()

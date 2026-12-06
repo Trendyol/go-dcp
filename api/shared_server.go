@@ -245,19 +245,19 @@ func canonicalAPIPath(raw string) string {
 	return strings.ToLower(cleaned)
 }
 
-func protectedRoutePredicate(canon string) (bool, func(*api) bool) {
+func protectedRouteSpec(canon string) (protected bool, processWide bool, predicate func(*api) bool) {
 	if canon == "/debug/pprof" || strings.HasPrefix(canon, "/debug/pprof/") {
-		return true, (*api).isDebug
+		return true, true, (*api).isDebug
 	}
 	switch canon {
 	case "/rebalance":
-		return true, nil
+		return true, false, nil
 	case "/membership/info":
-		return true, (*api).isDynamicMembership
+		return true, false, (*api).isDynamicMembership
 	case "/checkpoints/reset", "/states/offset", "/states/followers", "/states/lag":
-		return true, (*api).isDebug
+		return true, false, (*api).isDebug
 	default:
-		return false, nil
+		return false, false, nil
 	}
 }
 
@@ -288,12 +288,22 @@ func rejectUnauthorized(c *fiber.Ctx) error {
 
 func (s *sharedServer) authMiddleware(c *fiber.Ctx) error {
 	canon := canonicalAPIPath(c.Path())
-	protected, predicate := protectedRoutePredicate(canon)
+	protected, processWide, predicate := protectedRouteSpec(canon)
 	if !protected {
 		return c.Next()
 	}
 
-	targets, release := s.matchingInstances(c, predicate)
+	var (
+		targets []*api
+		release func()
+	)
+	if processWide {
+		// Process-wide routes (e.g. /debug/pprof/*) ignore ?instance=/?group=/?bucket=
+		// when served, so authorize against every matching instance on the server.
+		targets, release = s.snapshotInstances(predicate)
+	} else {
+		targets, release = s.matchingInstances(c, predicate)
+	}
 	defer release()
 
 	if len(targets) == 0 {

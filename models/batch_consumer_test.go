@@ -425,6 +425,36 @@ func TestBatchConsumer_Iteration4Hardening(t *testing.T) {
 			t.Fatalf("expected re-entrant Close to drain item 2, got %v", got)
 		}
 
+		// Re-entrant Close from ticker-driven flush (fromTicker=true) must also drain mid-handler items.
+		var tMu sync.Mutex
+		var tSeen []uint64
+		tDone := make(chan struct{})
+		var bcTick *BatchConsumer
+		bcTick = NewBatchConsumer(BatchConfig{MaxEvents: 100, FlushInterval: 10 * time.Millisecond}, func(b *Batch) error {
+			tMu.Lock()
+			for i := range b.Items {
+				tSeen = append(tSeen, b.Items[i].Offset.SeqNo)
+			}
+			n := len(tSeen)
+			tMu.Unlock()
+			switch n {
+			case 1:
+				bcTick.mu.Lock()
+				bcTick.items = append(bcTick.items, BatchItem{Offset: EventOffset{SeqNo: 20}})
+				bcTick.mu.Unlock()
+				_ = bcTick.Close()
+			case 2:
+				close(tDone)
+			}
+			return nil
+		})
+		bcTick.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("t1")}, Offset: EventOffset{SeqNo: 10}})
+		select {
+		case <-tDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("re-entrant Close from ticker flush dropped mid-handler item; seen=%v", tSeen)
+		}
+
 		// Stop prevents queued ticker flushes and subsequent appends from invoking handler.
 		var afterStop atomic.Int32
 		bc2 := NewBatchConsumer(BatchConfig{MaxEvents: 10}, func(_ *Batch) error {

@@ -946,6 +946,22 @@ func pruneClearVBuckets(state *models.CheckpointResetState, threshold uint64) {
 	}
 }
 
+func backfillLegacyReservedEpochs(state *models.CheckpointResetState, extraCap int) {
+	if state.ReservedAllEpoch != 0 || len(state.ReservedVBuckets) != 0 {
+		return
+	}
+	if state.AllEpoch == 0 && len(state.VBuckets) == 0 {
+		return
+	}
+	state.ReservedAllEpoch = state.AllEpoch
+	if len(state.VBuckets) > 0 {
+		state.ReservedVBuckets = make(map[uint16]uint64, len(state.VBuckets)+extraCap)
+		for vb, ep := range state.VBuckets {
+			state.ReservedVBuckets[vb] = ep
+		}
+	}
+}
+
 func applyPublishedResetOutcome(
 	state *models.CheckpointResetState,
 	reservedEpoch uint64,
@@ -981,6 +997,7 @@ func applyPublishedResetOutcome(
 	}
 
 	publishEpoch := nextPublishEpoch(state, reservedEpoch)
+	backfillLegacyReservedEpochs(state, len(activeAttempted)+len(activeSucceeded))
 	if state.VBuckets == nil {
 		state.VBuckets = make(map[uint16]uint64, len(activeAttempted)+len(activeSucceeded))
 	}

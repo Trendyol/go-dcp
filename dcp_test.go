@@ -1454,6 +1454,18 @@ func TestDcp_Iteration4Hardening(t *testing.T) {
 		if strings.Contains(gotEmail, "psecret") || strings.Contains(gotEmail, "qsecret99") {
 			t.Fatalf("query token leaked when query contains @: %q", gotEmail)
 		}
+		gotSlashEmail := sanitizeHostURL("couchbases://cb.local:11207/b?next=alice@corp.com/cb&token=qsecret99")
+		if strings.Contains(gotSlashEmail, "qsecret99") || !strings.HasPrefix(gotSlashEmail, "couchbases://cb.local:11207/b?") {
+			t.Fatalf("query token leaked or host mangled: %q", gotSlashEmail)
+		}
+		gotAuthSlashEmail := sanitizeHostURL("couchbases://admin:psecret@cb.local/b?user=alice@corp.com/team&token=qsecret99")
+		if strings.Contains(gotAuthSlashEmail, "psecret") || strings.Contains(gotAuthSlashEmail, "qsecret99") {
+			t.Fatalf("credentials leaked with @.../ in query: %q", gotAuthSlashEmail)
+		}
+		gotNoMangle := sanitizeHostURL("couchbases://cb.local:11207/b?user=alice@corp.com")
+		if gotNoMangle != "couchbases://cb.local:11207/b?user=alice@corp.com" {
+			t.Fatalf("unexpectedly mangled URL without userinfo: %q", gotNoMangle)
+		}
 		cfgQ := config.Dcp{Hosts: []string{"couchbases://u:upass@cb.local/b?token=cfgsecret"}}
 		if strings.Contains(cfgQ.String(), "upass") || strings.Contains(cfgQ.String(), "cfgsecret") {
 			t.Fatalf("Dcp.String() leaked query token: %s", cfgQ.String())

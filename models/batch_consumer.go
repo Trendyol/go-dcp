@@ -514,6 +514,9 @@ func (bc *BatchConsumer) flushInternal(invokeOnError bool, fromTicker bool) erro
 		if !bc.closeFlushRequested.Swap(false) || bc.stoppedFlag.Load() {
 			return firstErr
 		}
+		// A re-entrant Close()/Flush() requested draining items buffered during handler execution;
+		// clear fromTicker so the closedFlag ticker guard does not abort the requested drain.
+		fromTicker = false
 	}
 }
 

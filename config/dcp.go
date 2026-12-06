@@ -298,25 +298,51 @@ func redactURLQuery(query string) string {
 	return strings.Join(parts, "&")
 }
 
+func looksLikeHostPortPrefix(beforeQuery string) bool {
+	if strings.Contains(beforeQuery, "@") {
+		return false
+	}
+	hostPart := beforeQuery
+	if slash := strings.IndexByte(beforeQuery, '/'); slash != -1 {
+		hostPart = beforeQuery[:slash]
+	}
+	colon := strings.LastIndexByte(hostPart, ':')
+	if colon == -1 {
+		return true
+	}
+	// Bracketed IPv6 without port (e.g. [::1]) or with numeric port ([::1]:11207).
+	if strings.HasSuffix(hostPart, "]") {
+		return true
+	}
+	port := hostPart[colon+1:]
+	if port == "" {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func findAuthorityAtIndex(rest string) int {
 	for idx := len(rest) - 1; idx >= 0; idx-- {
 		if rest[idx] != '@' {
 			continue
 		}
 		after := rest[idx+1:]
-		segEnd := len(after)
-		if sep := strings.IndexAny(after, "/?#"); sep != -1 {
-			segEnd = sep
+		beforeQAfter := after
+		if sep := strings.IndexAny(after, "?#"); sep != -1 {
+			beforeQAfter = after[:sep]
 		}
-		hostSeg := after[:segEnd]
-		// Query-value '@' (e.g. ?user=alice@corp.com&token=...) is followed by '&' or '=' before any '/'.
-		if hostSeg == "" || strings.ContainsAny(hostSeg, "&=") {
+		// Any '@' inside a query string whose remaining query contains '&' or '='
+		// before another '?' cannot be the authority delimiter (even if the value contains '/').
+		if beforeQAfter == "" || strings.ContainsAny(beforeQAfter, "&=") {
 			continue
 		}
-		// Reject query-value '@host' at the very end when preceded by '?...=' without a slash after '?'.
-		if qIdx := strings.LastIndexByte(rest[:idx], '?'); qIdx != -1 {
-			between := rest[qIdx+1 : idx]
-			if strings.Contains(between, "=") && !strings.Contains(rest[:qIdx], ":") {
+		if qIdx := strings.IndexByte(rest[:idx], '?'); qIdx != -1 {
+			if !strings.Contains(after, "?") && looksLikeHostPortPrefix(rest[:qIdx]) {
 				continue
 			}
 		}

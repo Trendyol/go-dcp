@@ -1591,6 +1591,21 @@ func TestAPI_Iteration4Hardening(t *testing.T) {
 		if code := callWithTok(http.MethodPost, "/checkpoints/reset?group=gA", "token-A", []byte(`{"mode":"clear"}`)); code != http.StatusOK {
 			t.Fatalf("token-A accessing gA = %d, want 200", code)
 		}
+		// Process-wide /debug/pprof/* must ignore ?group= bypasses (non-matching or unauthenticated debug sibling).
+		cfgNoAuthDbg := &config.Dcp{
+			Debug:      true,
+			BucketName: "b",
+			API:        config.API{Port: port},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "gDbgOpen"}},
+		}
+		aDbgOpen := NewAPI(cfgNoAuthDbg, &fakeAPIClient{}, &stallAndResetMockStream{open: true}, nil, nil, EventBus.New()).(*api)
+		defer aDbgOpen.Shutdown()
+		if code, _ := doRequest(t, aA, http.MethodGet, "/debug/pprof/?group=gDbgOpen", nil); code != http.StatusUnauthorized {
+			t.Fatalf("GET /debug/pprof/?group=gDbgOpen without token = %d, want 401", code)
+		}
+		if code := callWithTok(http.MethodGet, "/debug/pprof/?group=nonexistent", "token-A", nil); code != http.StatusUnauthorized {
+			t.Fatalf("GET /debug/pprof/?group=nonexistent with only token-A across A+B = %d, want 401", code)
+		}
 	})
 
 	t.Run("sharedServers isolates bindAddress and never attaches to stopped server", func(t *testing.T) {

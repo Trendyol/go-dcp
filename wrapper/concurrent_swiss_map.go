@@ -7,7 +7,10 @@ import (
 	"github.com/bytedance/sonic"
 )
 
-const defaultShardCount = 32
+const (
+	defaultShardCount      = 32
+	maxInitialPerShardHint = 1 << 20
+)
 
 type mapShard[K comparable, V any] struct {
 	items map[K]V
@@ -30,7 +33,11 @@ func (m *ConcurrentSwissMap[K, V]) init(size uint64) {
 	m.initOnce.Do(func() {
 		m.seed = maphash.MakeSeed()
 		m.shards = make([]mapShard[K, V], defaultShardCount)
-		perShard := int(size / defaultShardCount)
+		q := size / defaultShardCount
+		if q > maxInitialPerShardHint {
+			q = maxInitialPerShardHint
+		}
+		perShard := int(q)
 		for i := range m.shards {
 			if perShard > 0 {
 				m.shards[i].items = make(map[K]V, perShard)
@@ -153,14 +160,21 @@ func (m *ConcurrentSwissMap[K, V]) UnmarshalJSON(data []byte) error {
 	}
 
 	for i := range m.shards {
-		s := &m.shards[i]
-		s.mu.Lock()
-		clear(s.items)
-		s.mu.Unlock()
+		m.shards[i].mu.Lock()
+	}
+	defer func() {
+		for i := len(m.shards) - 1; i >= 0; i-- {
+			m.shards[i].mu.Unlock()
+		}
+	}()
+
+	for i := range m.shards {
+		clear(m.shards[i].items)
 	}
 
 	for k, v := range result {
-		m.Store(k, v)
+		idx := maphash.Comparable(m.seed, k) & (defaultShardCount - 1)
+		m.shards[idx].items[k] = v
 	}
 
 	return nil

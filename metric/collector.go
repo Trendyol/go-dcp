@@ -3,6 +3,7 @@ package metric
 import (
 	"context"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Trendyol/go-dcp/couchbase"
@@ -15,7 +16,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const defaultMetricSeqNoTimeout = 3 * time.Second
+const (
+	defaultMetricSeqNoTimeout  = 3 * time.Second
+	defaultMetricSeqNoCacheTTL = 2 * time.Second
+)
 
 type metricCollector struct {
 	stream           stream.Stream
@@ -23,6 +27,12 @@ type metricCollector struct {
 	vBucketDiscovery stream.VBucketDiscovery
 	seqNoFlight      singleflight.Group
 	seqNoTimeout     time.Duration
+	seqNoCacheMu     sync.Mutex
+	seqNoCache       *wrapper.ConcurrentSwissMap[uint16, uint64]
+	seqNoCacheUntil  time.Time
+	seqNoCacheTTL    time.Duration
+	stopCh           chan struct{}
+	stopOnce         sync.Once
 
 	mutation   *prometheus.Desc
 	deletion   *prometheus.Desc
@@ -215,11 +225,65 @@ func (s *metricCollector) effectiveSeqNoTimeout() time.Duration {
 	return defaultMetricSeqNoTimeout
 }
 
+// Close cancels any in-flight lag seqNo fetches during shutdown.
+func (s *metricCollector) Close() {
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
+}
+
+func (s *metricCollector) effectiveSeqNoCacheTTL() time.Duration {
+	if s.seqNoCacheTTL > 0 {
+		return s.seqNoCacheTTL
+	}
+	return defaultMetricSeqNoCacheTTL
+}
+
+func (s *metricCollector) isStopped() bool {
+	if s.stopCh == nil {
+		return false
+	}
+	select {
+	case <-s.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *metricCollector) fetchSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	if s.isStopped() {
+		return nil, context.Canceled
+	}
+	now := time.Now()
+	s.seqNoCacheMu.Lock()
+	if s.seqNoCache != nil && now.Before(s.seqNoCacheUntil) {
+		cached := s.seqNoCache
+		s.seqNoCacheMu.Unlock()
+		return cached, nil
+	}
+	s.seqNoCacheMu.Unlock()
+
 	v, err, _ := s.seqNoFlight.Do("seqnos", func() (interface{}, error) {
+		if s.isStopped() {
+			return nil, context.Canceled
+		}
 		if ctxClient, ok := s.client.(couchbase.VBucketSeqNosContextClient); ok {
 			ctx, cancel := context.WithTimeout(context.Background(), s.effectiveSeqNoTimeout())
 			defer cancel()
+			if s.stopCh != nil {
+				done := make(chan struct{})
+				defer close(done)
+				go func() {
+					select {
+					case <-s.stopCh:
+						cancel()
+					case <-done:
+					}
+				}()
+			}
 			return ctxClient.GetVBucketSeqNosWithContext(ctx, true)
 		}
 		return s.client.GetVBucketSeqNos(true)
@@ -228,6 +292,10 @@ func (s *metricCollector) fetchSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uin
 		return nil, err
 	}
 	if m, ok := v.(*wrapper.ConcurrentSwissMap[uint16, uint64]); ok {
+		s.seqNoCacheMu.Lock()
+		s.seqNoCache = m
+		s.seqNoCacheUntil = time.Now().Add(s.effectiveSeqNoCacheTTL())
+		s.seqNoCacheMu.Unlock()
 		return m, nil
 	}
 	return nil, nil
@@ -421,6 +489,7 @@ func NewMetricCollectorWithLabels(
 		stream:                stream,
 		client:                client,
 		vBucketDiscovery:      vBucketDiscovery,
+		stopCh:                make(chan struct{}),
 		mutation:              desc("mutation", "total", "Mutation count", "vbId"),
 		deletion:              desc("deletion", "total", "Deletion count", "vbId"),
 		expiration:            desc("expiration", "total", "Expiration count", "vbId"),

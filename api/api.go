@@ -1,11 +1,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	dcp "github.com/Trendyol/go-dcp/config"
@@ -25,14 +29,16 @@ import (
 )
 
 const (
-	defaultAPIReadTimeout     = 10 * time.Second
-	defaultAPIWriteTimeout    = 10 * time.Second
-	defaultAPIIdleTimeout     = 30 * time.Second
-	defaultAPIShutdownTimeout = 5 * time.Second
-	defaultStatusPingTimeout  = 2 * time.Second
-	defaultStatusPingCacheTTL = 2 * time.Second
-	defaultLagSeqNoTimeout    = 3 * time.Second
-	defaultAPIBodyLimit       = 1024 * 1024
+	defaultAPIReadTimeout         = 10 * time.Second
+	defaultAPIWriteTimeout        = 10 * time.Second
+	defaultAPIIdleTimeout         = 30 * time.Second
+	defaultAPIShutdownTimeout     = 5 * time.Second
+	defaultStatusPingTimeout      = 2 * time.Second
+	defaultStatusPingCacheTTL     = 2 * time.Second
+	defaultLagSeqNoTimeout        = 3 * time.Second
+	defaultLagSeqNoCacheTTL       = 2 * time.Second
+	defaultCheckpointResetTimeout = 30 * time.Second
+	defaultAPIBodyLimit           = 1024 * 1024
 )
 
 type API interface {
@@ -64,6 +70,11 @@ type api struct {
 	pingCacheErr     error
 	pingCacheUntil   time.Time
 	pingCacheTTL     time.Duration
+	seqNoCacheMu     sync.Mutex
+	seqNoCache       *wrapper.ConcurrentSwissMap[uint16, uint64]
+	seqNoCacheUntil  time.Time
+	seqNoCacheTTL    time.Duration
+	resetInFlight    atomic.Bool
 	inFlight         sync.WaitGroup
 	membershipInfoMu sync.Mutex
 	lifecycleMu      sync.Mutex
@@ -382,9 +393,35 @@ func (s *api) offset(c *fiber.Ctx) error {
 	return c.JSON(offsets)
 }
 
+func decodeStrictJSON(body []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing struct{}
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
 func (s *api) fetchHighSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
 	if s.client == nil {
 		return nil, nil
+	}
+	if s.isShuttingDown() {
+		return nil, context.Canceled
+	}
+	ttl := s.seqNoCacheTTL
+	if ttl > 0 {
+		s.seqNoCacheMu.Lock()
+		if s.seqNoCache != nil && time.Now().Before(s.seqNoCacheUntil) {
+			cached := s.seqNoCache
+			s.seqNoCacheMu.Unlock()
+			return cached, nil
+		}
+		s.seqNoCacheMu.Unlock()
 	}
 	v, err, _ := s.seqNoGroup.Do("seqnos", func() (any, error) {
 		if s.isShuttingDown() {
@@ -393,6 +430,17 @@ func (s *api) fetchHighSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], er
 		if ctxClient, ok := s.client.(couchbase.VBucketSeqNosContextClient); ok {
 			ctx, cancel := context.WithTimeout(context.Background(), defaultLagSeqNoTimeout)
 			defer cancel()
+			if s.doneCh != nil {
+				done := make(chan struct{})
+				defer close(done)
+				go func() {
+					select {
+					case <-s.doneCh:
+						cancel()
+					case <-done:
+					}
+				}()
+			}
 			return ctxClient.GetVBucketSeqNosWithContext(ctx, true)
 		}
 		return s.client.GetVBucketSeqNos(true)
@@ -401,6 +449,12 @@ func (s *api) fetchHighSeqNos() (*wrapper.ConcurrentSwissMap[uint16, uint64], er
 		return nil, err
 	}
 	if m, ok := v.(*wrapper.ConcurrentSwissMap[uint16, uint64]); ok {
+		if ttl > 0 {
+			s.seqNoCacheMu.Lock()
+			s.seqNoCache = m
+			s.seqNoCacheUntil = time.Now().Add(ttl)
+			s.seqNoCacheMu.Unlock()
+		}
 		return m, nil
 	}
 	return nil, nil
@@ -479,19 +533,31 @@ func (s *api) lag(c *fiber.Ctx) error {
 	return c.JSON(snap)
 }
 
+func (s *api) checkpointResetTimeout() time.Duration {
+	if s.config != nil && s.config.Checkpoint.Timeout > defaultCheckpointResetTimeout {
+		return s.config.Checkpoint.Timeout
+	}
+	return defaultCheckpointResetTimeout
+}
+
 func (s *api) resetCheckpoints(c *fiber.Ctx) error {
 	if s.isShuttingDown() {
 		return c.Status(fiber.StatusServiceUnavailable).SendString("server is shutting down")
 	}
 	var req models.CheckpointResetRequest
-	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
+	if err := decodeStrictJSON(c.Body(), &req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid request body: " + err.Error())
 	}
 	resetter, ok := s.stream.(streamCheckpointResetter)
 	if !ok || resetter == nil {
 		return c.Status(fiber.StatusNotImplemented).SendString("checkpoint reset not supported")
 	}
-	ctx, cancel := context.WithCancel(c.UserContext())
+	if !s.resetInFlight.CompareAndSwap(false, true) {
+		return c.Status(fiber.StatusConflict).SendString("checkpoint reset already in progress")
+	}
+	defer s.resetInFlight.Store(false)
+
+	ctx, cancel := context.WithTimeout(c.UserContext(), s.checkpointResetTimeout())
 	defer cancel()
 	if s.doneCh != nil {
 		done := make(chan struct{})
@@ -516,6 +582,9 @@ func (s *api) resetCheckpoints(c *fiber.Ctx) error {
 }
 
 func (s *api) rebalance(c *fiber.Ctx) error {
+	if s.isShuttingDown() {
+		return c.Status(fiber.StatusServiceUnavailable).SendString("server is shutting down")
+	}
 	if s.stream == nil || !s.stream.IsOpen() {
 		return c.SendString("rebalance skipped, stream is not open")
 	}
@@ -551,8 +620,8 @@ func (s *api) applyMembershipInfo(req models.SetInfoRequest) {
 
 func (s *api) info(c *fiber.Ctx) error {
 	var req models.SetInfoRequest
-	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
+	if err := decodeStrictJSON(c.Body(), &req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid request body: " + err.Error())
 	}
 
 	if err := validateSetInfoRequest(req); err != nil {
@@ -591,6 +660,7 @@ func NewAPI(config *dcp.Dcp,
 		bus:              bus,
 		doneCh:           make(chan struct{}),
 		pingCacheTTL:     defaultStatusPingCacheTTL,
+		seqNoCacheTTL:    defaultLagSeqNoCacheTTL,
 	}
 
 	if err := inst.registerer.RegisterAll(collectors); err != nil {

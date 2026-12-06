@@ -112,14 +112,32 @@ type dcp struct {
 }
 
 func (s *dcp) SetMetadata(metadata metadata.Metadata) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		logger.Log.Warn("ignoring SetMetadata call after Start")
+		return
+	}
 	s.metadata = metadata
 }
 
 func (s *dcp) SetMetricCollectors(metricCollectors ...prometheus.Collector) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		logger.Log.Warn("ignoring SetMetricCollectors call after Start")
+		return
+	}
 	s.metricCollectors = append(s.metricCollectors, metricCollectors...)
 }
 
 func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		logger.Log.Warn("ignoring SetEventHandler call after Start")
+		return
+	}
 	if eventHandler == nil {
 		eventHandler = models.DefaultEventHandler
 	}
@@ -130,6 +148,12 @@ func (s *dcp) SetEventHandler(eventHandler models.EventHandler) {
 }
 
 func (s *dcp) SetSystemEventHandler(handler models.SystemEventHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		logger.Log.Warn("ignoring SetSystemEventHandler call after Start")
+		return
+	}
 	if handler == nil {
 		handler = models.DefaultSystemEventHandler
 	}
@@ -203,7 +227,9 @@ func (s *dcp) initCollectionRegistry() (*couchbase.CollectionRegistry, map[uint3
 		collectionIDs = make(map[uint32]string)
 		for _, sf := range s.config.Scopes {
 			if slices.Contains(sf.Collections, config.WildcardCollectionName) {
-				continue
+				err := fmt.Errorf("collection manifest unavailable; cannot expand wildcard collections for scope %q", sf.Name)
+				logger.Log.Error("error while initializing collection registry", "scope", sf.Name, "error", err)
+				panic(err)
 			}
 			ids, err := s.client.GetCollectionIDs(sf.Name, sf.Collections)
 			if err != nil {
@@ -453,6 +479,9 @@ func (s *dcp) Start() {
 
 	if !s.config.HealthCheck.Disabled {
 		s.healthCheck = couchbase.NewHealthCheck(&s.config.HealthCheck, s.client)
+		if setter, ok := s.healthCheck.(interface{ SetFailureHandler(func(error)) }); ok {
+			setter.SetFailureHandler(s.onHealthCheckFailure)
+		}
 		s.healthCheck.Start()
 	}
 
@@ -479,12 +508,26 @@ func (s *dcp) reconcilePendingMembershipAfterOpen(st stream.Stream, vbd stream.V
 	}
 }
 
+func (s *dcp) onHealthCheckFailure(err error) {
+	logger.Log.Error("health check failed, initiating graceful shutdown", "error", err)
+	select {
+	case s.cancelCh <- syscall.SIGTERM:
+	default:
+	}
+}
+
+func (s *dcp) closeReadyCh() {
+	s.readyOnce.Do(func() {
+		if s.readyCh != nil {
+			close(s.readyCh)
+		}
+	})
+}
+
 func (s *dcp) markReadyAndWait() {
 	logger.Log.Info("dcp stream started")
 
-	s.readyOnce.Do(func() {
-		close(s.readyCh)
-	})
+	s.closeReadyCh()
 
 	select {
 	case <-s.stopCh:
@@ -601,6 +644,13 @@ func (s *dcp) close() {
 		vbd := s.vBucketDiscovery
 		s.mu.Unlock()
 
+		s.closeReadyCh()
+		for _, col := range s.metricCollectors {
+			if closer, ok := col.(interface{ Close() }); ok {
+				closer.Close()
+			}
+		}
+
 		if s.config != nil && !s.config.HealthCheck.Disabled && s.healthCheck != nil {
 			s.healthCheck.Stop()
 		}
@@ -663,7 +713,10 @@ func (s *dcp) Commit() {
 }
 
 func (s *dcp) GetConfig() *config.Dcp {
-	return s.config
+	if s.config == nil {
+		return nil
+	}
+	return s.config.Clone()
 }
 
 func (s *dcp) GetVersion() *couchbase.Version {
@@ -706,7 +759,9 @@ func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
 		return nil, errors.New("consumer cannot be nil")
 	}
 
-	cfg.ApplyDefaultsWithoutLogging()
+	if err := cfg.ApplyDefaultsWithoutLoggingErr(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -918,17 +973,45 @@ func newDcpConfig(path string) (config.Dcp, error) {
 	return c, nil
 }
 
+func validateConfigInputBeforeLogger(cfg any) (*config.Dcp, error) {
+	dcpCfg, err := resolveDcpConfigInput(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := dcpCfg.ApplyDefaultsWithoutLoggingErr(); err != nil {
+		return nil, err
+	}
+	if err := dcpCfg.Validate(); err != nil {
+		return nil, err
+	}
+	return dcpCfg, nil
+}
+
 // NewDcpWithLogger creates a new Dcp client configured to log through the standard library *slog.Logger.
 func NewDcpWithLogger(cfg any, listener models.Listener, log *slog.Logger) (Dcp, error) {
+	if listener == nil {
+		return nil, errors.New("listener cannot be nil")
+	}
+	dcpCfg, err := validateConfigInputBeforeLogger(cfg)
+	if err != nil {
+		return nil, err
+	}
 	logger.Set(log)
-	return NewDcp(cfg, listener)
+	return newDcp(dcpCfg, NewSimpleConsumer(listener))
 }
 
 // NewTypedDcpWithLogger creates a new zero-allocation TypedConsumer Dcp client configured to log
 // through the standard library *slog.Logger.
 func NewTypedDcpWithLogger(cfg any, consumer models.TypedConsumer, log *slog.Logger) (Dcp, error) {
+	if consumer == nil {
+		return nil, errors.New("consumer cannot be nil")
+	}
+	dcpCfg, err := validateConfigInputBeforeLogger(cfg)
+	if err != nil {
+		return nil, err
+	}
 	logger.Set(log)
-	return NewTypedDcp(cfg, consumer)
+	return NewTypedDcp(dcpCfg, consumer)
 }
 
 // NewBatchDcp creates a Dcp client wrapped with a micro-batch models.BatchConsumer
@@ -958,8 +1041,15 @@ func NewBatchDcpWithLogger(
 	handler models.BatchHandler,
 	log *slog.Logger,
 ) (Dcp, error) {
+	if handler == nil {
+		return nil, models.ErrNilBatchHandler
+	}
+	dcpCfg, err := validateConfigInputBeforeLogger(cfg)
+	if err != nil {
+		return nil, err
+	}
 	logger.Set(log)
-	return NewBatchDcp(cfg, batchCfg, handler)
+	return NewBatchDcp(dcpCfg, batchCfg, handler)
 }
 
 func resolveDcpConfigInput(cfg any) (*config.Dcp, error) {
@@ -968,10 +1058,9 @@ func resolveDcpConfigInput(cfg any) (*config.Dcp, error) {
 		if v == nil {
 			return nil, errors.New("invalid config")
 		}
-		cp := *v
-		return &cp, nil
+		return v.Clone(), nil
 	case config.Dcp:
-		return &v, nil
+		return v.Clone(), nil
 	case string:
 		parsed, err := newDcpConfig(v)
 		if err != nil {
@@ -1018,6 +1107,37 @@ func resetNeedsCouchbaseClient(cfg *config.Dcp, req models.CheckpointResetReques
 	return needKV, needDCP
 }
 
+func initOfflineResetMetadata(dcpCfg *config.Dcp, client couchbase.Client, vBuckets int) (metadata.Metadata, error) {
+	switch {
+	case dcpCfg.IsCouchbaseMetadata():
+		return couchbase.NewCBMetadata(client, dcpCfg), nil
+	case dcpCfg.IsFileMetadata():
+		return metadata.NewFSMetadata(dcpCfg, vBuckets), nil
+	case dcpCfg.IsNoopMetadata():
+		return metadata.NewNoopMetadata(dcpCfg, vBuckets), nil
+	default:
+		return nil, errors.New("invalid metadata type")
+	}
+}
+
+func attachOfflineResetRegistry(client couchbase.Client, dcpCfg *config.Dcp) {
+	mc, ok := client.(couchbase.ManifestClient)
+	if !ok {
+		return
+	}
+	manifest, mErr := mc.GetCollectionManifest()
+	if mErr != nil || manifest == nil {
+		return
+	}
+	reg, rErr := couchbase.NewCollectionRegistry(dcpCfg, manifest, nil)
+	if rErr != nil {
+		return
+	}
+	if regAware, ok := client.(couchbase.CollectionRegistryAware); ok {
+		regAware.SetCollectionRegistry(reg)
+	}
+}
+
 // ResetCheckpoints clears or resets persisted checkpoints offline using the
 // provided configuration (YAML path, config.Dcp, or *config.Dcp). For file/noop
 // metadata with explicit vBuckets (or explicit vbUUIDs), no Couchbase connection
@@ -1027,11 +1147,19 @@ func ResetCheckpoints(
 	cfg any,
 	req models.CheckpointResetRequest,
 ) (*models.CheckpointResetResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dcpCfg, err := resolveDcpConfigInput(cfg)
 	if err != nil {
 		return nil, err
 	}
-	dcpCfg.ApplyDefaultsWithoutLogging()
+	if err := dcpCfg.ApplyDefaultsWithoutLoggingErr(); err != nil {
+		return nil, err
+	}
 	if err := dcpCfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -1056,32 +1184,36 @@ func ResetCheckpoints(
 				return nil, err
 			}
 			defer client.DcpClose()
-			if mc, ok := client.(couchbase.ManifestClient); ok {
-				if manifest, mErr := mc.GetCollectionManifest(); mErr == nil && manifest != nil {
-					if reg, rErr := couchbase.NewCollectionRegistry(dcpCfg, manifest, nil); rErr == nil {
-						if regAware, ok := client.(couchbase.CollectionRegistryAware); ok {
-							regAware.SetCollectionRegistry(reg)
-						}
-					}
-				}
-			}
+			attachOfflineResetRegistry(client, dcpCfg)
 		}
 		vBuckets = client.GetNumVBuckets()
 	}
 
-	var meta metadata.Metadata
-	switch {
-	case dcpCfg.IsCouchbaseMetadata():
-		meta = couchbase.NewCBMetadata(client, dcpCfg)
-	case dcpCfg.IsFileMetadata():
-		meta = metadata.NewFSMetadata(dcpCfg, vBuckets)
-	case dcpCfg.IsNoopMetadata():
-		meta = metadata.NewNoopMetadata(dcpCfg, vBuckets)
-	default:
-		return nil, errors.New("invalid metadata type")
+	meta, err := initOfflineResetMetadata(dcpCfg, client, vBuckets)
+	if err != nil {
+		return nil, err
 	}
 
 	return stream.ResetCheckpoints(ctx, client, meta, dcpCfg, req)
+}
+
+func redactQueryParams(query string) string {
+	if query == "" {
+		return ""
+	}
+	parts := strings.Split(query, "&")
+	changed := false
+	for i, part := range parts {
+		k, _, hasEq := strings.Cut(part, "=")
+		if hasEq && isSensitiveConfigKey(k) {
+			parts[i] = k + "=*****"
+			changed = true
+		}
+	}
+	if !changed {
+		return query
+	}
+	return strings.Join(parts, "&")
 }
 
 func sanitizeHostURL(host string) string {
@@ -1092,18 +1224,23 @@ func sanitizeHostURL(host string) string {
 		rest = host[schemeIdx+3:]
 	}
 
-	authorityEnd := len(rest)
-	if slashIdx := strings.IndexAny(rest, "/?"); slashIdx != -1 {
-		authorityEnd = slashIdx
+	// Use LastIndex("@") across the full remainder before query/path parsing so
+	// unencoded "/" or "?" characters inside a password cannot bypass redaction.
+	if atIdx := strings.LastIndex(rest, "@"); atIdx != -1 {
+		afterAt := rest[atIdx+1:]
+		if qIdx := strings.IndexByte(afterAt, '?'); qIdx != -1 {
+			afterAt = afterAt[:qIdx+1] + redactQueryParams(afterAt[qIdx+1:])
+		}
+		return schemePrefix + "*****@" + afterAt
 	}
 
-	authority := rest[:authorityEnd]
-	atIdx := strings.LastIndex(authority, "@")
-	if atIdx == -1 {
-		return host
+	if qIdx := strings.IndexByte(rest, '?'); qIdx != -1 {
+		redacted := redactQueryParams(rest[qIdx+1:])
+		if redacted != rest[qIdx+1:] {
+			return schemePrefix + rest[:qIdx+1] + redacted
+		}
 	}
-
-	return schemePrefix + "*****@" + authority[atIdx+1:] + rest[authorityEnd:]
+	return host
 }
 
 func cloneAndSanitizeHosts(hosts []string) []string {
@@ -1120,7 +1257,8 @@ func cloneAndSanitizeHosts(hosts []string) []string {
 func isSensitiveConfigKey(key string) bool {
 	lower := strings.ToLower(key)
 	for _, needle := range []string{
-		"password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "credential", "private_key", "auth",
+		"password", "passwd", "pwd", "passphrase", "secret", "token", "authtoken",
+		"apikey", "api_key", "api-key", "credential", "private_key", "privatekey", "private-key", "auth",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
@@ -1128,6 +1266,8 @@ func isSensitiveConfigKey(key string) bool {
 	}
 	return false
 }
+
+const redactedSecretMask = "*****"
 
 func cloneAndRedactMap(src map[string]string) map[string]string {
 	if src == nil {
@@ -1137,13 +1277,15 @@ func cloneAndRedactMap(src map[string]string) map[string]string {
 	for k, v := range src {
 		switch {
 		case isSensitiveConfigKey(k):
-			cloned[k] = "*****"
+			cloned[k] = redactedSecretMask
 		case strings.EqualFold(k, config.CouchbaseMetadataHostsConfig):
 			parts := strings.Split(v, ",")
 			for i, p := range parts {
 				parts[i] = sanitizeHostURL(strings.TrimSpace(p))
 			}
 			cloned[k] = strings.Join(parts, ",")
+		case strings.Contains(v, "://") && (strings.Contains(v, "@") || strings.Contains(v, "?")):
+			cloned[k] = sanitizeHostURL(v)
 		default:
 			cloned[k] = v
 		}
@@ -1152,7 +1294,10 @@ func cloneAndRedactMap(src map[string]string) map[string]string {
 }
 
 func printConfiguration(cfg config.Dcp) {
-	cfg.Password = "*****"
+	cfg.Password = redactedSecretMask
+	if cfg.API.AuthToken != "" {
+		cfg.API.AuthToken = redactedSecretMask
+	}
 	cfg.Hosts = cloneAndSanitizeHosts(cfg.Hosts)
 	cfg.Metadata.Config = cloneAndRedactMap(cfg.Metadata.Config)
 	cfg.Dcp.Group.Membership.Config = cloneAndRedactMap(cfg.Dcp.Group.Membership.Config)

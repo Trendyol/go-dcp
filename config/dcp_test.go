@@ -1384,4 +1384,21 @@ func TestValidate_RPCTLSClientAuthAndLeaderElectorOverflow(t *testing.T) {
 			t.Fatalf("%s: expected Validate error", tc.name)
 		}
 	}
+
+	// Buffer sizes exceeding 1 GiB must be rejected to avoid int overflow in gocbcore.
+	hugeBuf := Dcp{Dcp: ExternalDcp{BufferSize: "2gb"}}
+	hugeBuf.ApplyDefaultsWithoutLogging()
+	if err := hugeBuf.Validate(); err == nil {
+		t.Fatal("expected dcp.bufferSize > 1 GiB to fail Validate")
+	}
+	hugePrefetch := Dcp{Dcp: ExternalDcp{Prefetch: DCPPrefetch{Enabled: true, BufferSize: "2gb"}}}
+	hugePrefetch.ApplyDefaultsWithoutLogging()
+	if err := hugePrefetch.Validate(); err == nil {
+		t.Fatal("expected dcp.prefetch.bufferSize > 1 GiB to fail Validate")
+	}
+	badBind := Dcp{API: API{BindAddress: "127.0.0.1 bad"}}
+	badBind.ApplyDefaultsWithoutLogging()
+	if err := badBind.Validate(); err == nil {
+		t.Fatal("expected whitespace api.bindAddress to fail Validate")
+	}
 }

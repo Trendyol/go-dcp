@@ -215,3 +215,45 @@ func TestConcurrentSwissMap_DeleteIfAndPreallocation(t *testing.T) {
 		t.Fatalf("expected shard unlocked and k2=20 preserved after panic, got (%d, %v)", cur, ok)
 	}
 }
+
+func TestConcurrentSwissMap_HugeSizeClampAndAtomicUnmarshal(t *testing.T) {
+	// Huge uint64 size must not wrap to negative int and panic.
+	m := CreateConcurrentSwissMap[string, int](^uint64(0))
+	m.Store("a", 1)
+	if v, ok := m.Load("a"); !ok || v != 1 {
+		t.Fatalf("expected a=1, got (%d, %v)", v, ok)
+	}
+
+	// Concurrent readers during UnmarshalJSON must never observe a torn empty map.
+	m2 := CreateConcurrentSwissMap[string, int](4)
+	m2.Store("k", 1)
+	stop := make(chan struct{})
+	sawEmpty := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if m2.Count() == 0 {
+					select {
+					case sawEmpty <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	for range 200 {
+		if err := m2.UnmarshalJSON([]byte(`{"k":2,"k2":3}`)); err != nil {
+			close(stop)
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	select {
+	case <-sawEmpty:
+		t.Fatal("reader observed torn empty map during UnmarshalJSON")
+	default:
+	}
+}

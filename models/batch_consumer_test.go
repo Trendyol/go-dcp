@@ -305,3 +305,95 @@ func TestBatchConsumer_DeletionValueAndAfterStreamStopLifecycle(t *testing.T) {
 		t.Fatal("expected Close to prevent spawning a new ticker goroutine")
 	}
 }
+
+func TestBatchConsumer_Iteration4Hardening(t *testing.T) {
+	t.Run("re-entrant Close and Stop from ticker flush handler do not deadlock", func(t *testing.T) {
+		done := make(chan struct{})
+		var bc *BatchConsumer
+		bc = NewBatchConsumer(BatchConfig{FlushInterval: 10 * time.Millisecond}, func(_ *Batch) error {
+			_ = bc.Close()
+			bc.Stop()
+			select {
+			case <-done:
+			default:
+				close(done)
+			}
+			return nil
+		})
+		bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("k1")}, Offset: EventOffset{SeqNo: 1}})
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("re-entrant Close/Stop from ticker callback deadlocked")
+		}
+	})
+
+	t.Run("OnError runs serialized under flushMu before next batch", func(t *testing.T) {
+		var mu sync.Mutex
+		var trace []string
+		errStarted := make(chan struct{})
+		releaseErr := make(chan struct{})
+		var calls atomic.Int32
+		bc := NewBatchConsumer(BatchConfig{
+			MaxEvents: 1,
+			OnError: func(_ error, _ *Batch) {
+				close(errStarted)
+				<-releaseErr
+				mu.Lock()
+				trace = append(trace, "onerror-1")
+				mu.Unlock()
+			},
+		}, func(_ *Batch) error {
+			n := calls.Add(1)
+			mu.Lock()
+			trace = append(trace, "handler-"+string('0'+n))
+			mu.Unlock()
+			if n == 1 {
+				return errors.New("boom")
+			}
+			return nil
+		})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("a")}, Offset: EventOffset{SeqNo: 1}})
+		}()
+		<-errStarted
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("b")}, Offset: EventOffset{SeqNo: 2}})
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(releaseErr)
+		wg.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(trace) != 3 || trace[0] != "handler-1" || trace[1] != "onerror-1" || trace[2] != "handler-2" {
+			t.Fatalf("expected FIFO handler-1 -> onerror-1 -> handler-2, got %v", trace)
+		}
+	})
+
+	t.Run("DiscardVBuckets drops only removed vBuckets and compacts arena", func(t *testing.T) {
+		var got []*Batch
+		bc := NewBatchConsumer(BatchConfig{MaxEvents: 100}, func(b *Batch) error {
+			got = append(got, b)
+			return nil
+		})
+		bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 1, Key: []byte("k1"), Value: []byte("v1")}, Offset: EventOffset{SeqNo: 1}})
+		bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 2, Key: []byte("k2"), Value: []byte("v2")}, Offset: EventOffset{SeqNo: 2}})
+		bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{VbID: 3, Key: []byte("k3"), Value: []byte("v3")}, Offset: EventOffset{SeqNo: 3}})
+		bc.DiscardVBuckets([]uint16{2})
+		if err := bc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Len() != 2 || got[0].Items[0].VbID != 1 || got[0].Items[1].VbID != 3 || string(got[0].Items[1].Value) != "v3" {
+			t.Fatalf("unexpected remaining batch after DiscardVBuckets: %+v", got)
+		}
+		if got[0].Bytes != 8 {
+			t.Fatalf("expected compacted batch bytes=8, got %d", got[0].Bytes)
+		}
+	})
+}

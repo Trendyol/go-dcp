@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 type fakeAPIClient struct {
@@ -1381,4 +1383,159 @@ func TestAPI_StallWatchdogLagAndCheckpointReset(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "b/gA") || !strings.Contains(body, "b/gB") {
 		t.Fatalf("multi-instance /states/lag = %d %q, want both b/gA and b/gB", code, body)
 	}
+}
+
+type blockingResetStream struct {
+	stallAndResetMockStream
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (*stallAndResetMockStream) Rebalance() {}
+
+func (b *blockingResetStream) ResetCheckpoints(ctx context.Context, _ models.CheckpointResetRequest) (*models.CheckpointResetResult, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return &models.CheckpointResetResult{Mode: "clear"}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type panicGatherer struct{}
+
+func (panicGatherer) Gather() ([]*dto.MetricFamily, error) {
+	panic("boom-gather")
+}
+
+type panicPingClient struct {
+	fakeAPIClient
+}
+
+func (panicPingClient) Ping() (*models.PingResult, error) {
+	panic("boom-ping")
+}
+
+func TestAPI_Iteration4Hardening(t *testing.T) {
+	t.Run("strict JSON rejects unknown fields and trailing tokens on reset and membership", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Debug: true,
+			Dcp: config.ExternalDcp{Group: config.DCPGroup{
+				Name:       "g-strict",
+				Membership: config.DCPGroupMembership{Type: membership.DynamicMembershipType},
+			}},
+		}
+		st := &stallAndResetMockStream{open: true, resetRes: &models.CheckpointResetResult{Mode: "clear"}}
+		a := NewAPI(cfg, &fakeAPIClient{}, st, nil, nil, EventBus.New()).(*api)
+		defer a.Shutdown()
+
+		if code, _ := doRequest(t, a, http.MethodPost, "/checkpoints/reset", []byte(`{"mode":"clear","vbucket":[0]}`)); code != http.StatusBadRequest {
+			t.Fatalf("unknown field in /checkpoints/reset = %d, want 400", code)
+		}
+		if code, _ := doRequest(t, a, http.MethodPost, "/checkpoints/reset", []byte(`{"mode":"clear"}{"extra":1}`)); code != http.StatusBadRequest {
+			t.Fatalf("trailing JSON in /checkpoints/reset = %d, want 400", code)
+		}
+		if code, _ := doRequest(t, a, http.MethodPut, "/membership/info", []byte(`{"memberNumber":1,"totalMembers":1,"extra":true}`)); code != http.StatusBadRequest {
+			t.Fatalf("unknown field in /membership/info = %d, want 400", code)
+		}
+		if code, _ := doRequest(t, a, http.MethodPost, "/rebalance", nil); code != http.StatusOK {
+			t.Fatalf("POST /rebalance = %d, want 200", code)
+		}
+	})
+
+	t.Run("bearer authToken protects control and debug endpoints while keeping probes public", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Debug: true,
+			API:   config.API{AuthToken: "secret-tok-123"},
+			Dcp:   config.ExternalDcp{Group: config.DCPGroup{Name: "g-auth"}},
+		}
+		st := &stallAndResetMockStream{open: true, resetRes: &models.CheckpointResetResult{Mode: "clear"}}
+		a := NewAPI(cfg, &fakeAPIClient{}, st, nil, nil, EventBus.New()).(*api)
+		defer a.Shutdown()
+
+		if code, _ := doRequest(t, a, http.MethodGet, "/livez", nil); code != http.StatusOK {
+			t.Fatalf("GET /livez without token = %d, want 200", code)
+		}
+		if code, _ := doRequest(t, a, http.MethodPost, "/rebalance", nil); code != http.StatusUnauthorized {
+			t.Fatalf("POST /rebalance without token = %d, want 401", code)
+		}
+		if code, _ := doRequest(t, a, http.MethodPost, "/checkpoints/reset", []byte(`{"mode":"clear"}`)); code != http.StatusUnauthorized {
+			t.Fatalf("POST /checkpoints/reset without token = %d, want 401", code)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/rebalance", nil)
+		req.Header.Set("Authorization", "Bearer wrong")
+		resp, err := a.app.Test(req)
+		if err != nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong bearer token = %v %v, want 401", resp, err)
+		}
+		_ = resp.Body.Close()
+
+		reqOK := httptest.NewRequest(http.MethodPost, "/rebalance", nil)
+		reqOK.Header.Set("Authorization", "Bearer secret-tok-123")
+		respOK, err := a.app.Test(reqOK)
+		if err != nil || respOK.StatusCode != http.StatusOK {
+			t.Fatalf("valid bearer token = %v %v, want 200", respOK, err)
+		}
+		_ = respOK.Body.Close()
+	})
+
+	t.Run("concurrent checkpoint reset returns 409 and instance query filter disambiguates", func(t *testing.T) {
+		bst := &blockingResetStream{
+			stallAndResetMockStream: stallAndResetMockStream{open: true},
+			entered:                 make(chan struct{}, 1),
+			release:                 make(chan struct{}),
+		}
+		port := allocateFreePort(t)
+		cfg1 := &config.Dcp{Debug: true, BucketName: "b", API: config.API{Port: port}, Dcp: config.ExternalDcp{Group: config.DCPGroup{Name: "same"}}}
+		cfg2 := &config.Dcp{Debug: true, BucketName: "b", API: config.API{Port: port}, Dcp: config.ExternalDcp{Group: config.DCPGroup{Name: "same"}}}
+		a1 := NewAPI(cfg1, &fakeAPIClient{}, bst, nil, nil, EventBus.New()).(*api)
+		a2 := NewAPI(cfg2, &fakeAPIClient{}, &stallAndResetMockStream{open: true, resetRes: &models.CheckpointResetResult{Mode: "clear"}}, nil, nil, EventBus.New()).(*api)
+		defer a1.Shutdown()
+		defer a2.Shutdown()
+
+		// Disambiguate identical bucket+group via ?instance=
+		if code, _ := doRequest(t, a1, http.MethodPost, "/checkpoints/reset?instance="+url.QueryEscape(a2.instanceID), []byte(`{"mode":"clear"}`)); code != http.StatusOK {
+			t.Fatalf("?instance= reset = %d, want 200", code)
+		}
+
+		// Concurrent reset on a1 returns 409 Conflict.
+		firstDone := make(chan int, 1)
+		go func() {
+			code, _ := doRequest(t, a1, http.MethodPost, "/checkpoints/reset?instance="+url.QueryEscape(a1.instanceID), []byte(`{"mode":"clear"}`))
+			firstDone <- code
+		}()
+		<-bst.entered
+		if code, _ := doRequest(t, a1, http.MethodPost, "/checkpoints/reset?instance="+url.QueryEscape(a1.instanceID), []byte(`{"mode":"clear"}`)); code != http.StatusConflict {
+			t.Fatalf("concurrent /checkpoints/reset = %d, want 409", code)
+		}
+		close(bst.release)
+		if code := <-firstDone; code != http.StatusOK {
+			t.Fatalf("first /checkpoints/reset = %d, want 200", code)
+		}
+	})
+
+	t.Run("child goroutine panics in Gather and runProbe are recovered", func(t *testing.T) {
+		port := allocateFreePort(t)
+		cfg := &config.Dcp{BucketName: "b", API: config.API{Port: port}, Dcp: config.ExternalDcp{Group: config.DCPGroup{Name: "g"}}}
+		a1 := NewAPI(cfg, panicPingClient{}, &stallAndResetMockStream{open: true}, nil, nil, EventBus.New()).(*api)
+		a2 := NewAPI(cfg, &fakeAPIClient{}, &stallAndResetMockStream{open: true}, nil, nil, EventBus.New()).(*api)
+		defer a1.Shutdown()
+		defer a2.Shutdown()
+		a1.pingCacheTTL = 0
+		a2.pingCacheTTL = 0
+
+		if code, _ := doRequest(t, a1, http.MethodGet, "/status", nil); code != http.StatusServiceUnavailable {
+			t.Fatalf("recovered panic in /status = %d, want 503", code)
+		}
+		a1.gatherer = panicGatherer{}
+		comp := &compositeRegistry{Registerer: a1.server.baseRegistry, server: a1.server}
+		if _, err := comp.Gather(); err == nil {
+			t.Fatal("expected error from recovered panic in compositeRegistry.Gather")
+		}
+	})
 }

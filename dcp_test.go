@@ -108,8 +108,8 @@ func TestConstructorsInvalidInputsAndSimpleConsumer(t *testing.T) {
 	if _, err := NewDcpWithLogger(12345, func(*models.ListenerContext) {}, slog.New(slog.NewJSONHandler(&buf, nil))); err == nil {
 		t.Fatal("expected error from NewDcpWithLogger on invalid config")
 	}
-	if !logger.IsCustom() {
-		t.Fatal("expected custom logger to be installed by NewDcpWithLogger")
+	if logger.IsCustom() {
+		t.Fatal("NewDcpWithLogger must not mutate global logger when config validation fails")
 	}
 
 	var called bool
@@ -180,6 +180,7 @@ func TestPrintConfigurationMasksPassword(t *testing.T) {
 type fakeDcpClient struct {
 	couchbase.Client
 	numVBuckets   int
+	connectErr    error
 	collectionErr error
 	dcpClosed     atomic.Bool
 	closed        atomic.Bool
@@ -187,6 +188,7 @@ type fakeDcpClient struct {
 	pingCount     atomic.Int32
 }
 
+func (f *fakeDcpClient) Connect() error      { return f.connectErr }
 func (f *fakeDcpClient) GetNumVBuckets() int { return f.numVBuckets }
 
 func (f *fakeDcpClient) GetCollectionIDs(string, []string) (map[uint32]string, error) {
@@ -278,8 +280,9 @@ func TestDcp_StartCommitRebalanceAndClose(t *testing.T) {
 	d.SetEventHandler(&models.EmptyEventHandler{})
 	d.SetMetricCollectors(prometheus.NewCounter(prometheus.CounterOpts{Name: "custom_dcp_c", Help: "h"}))
 
-	if d.GetClient() != fc || d.GetConfig() != cfg || !d.GetVersion().Equal(couchbase.SrvVer720) {
-		t.Fatal("unexpected getters")
+	gotCfg := d.GetConfig()
+	if d.GetClient() != fc || gotCfg == nil || gotCfg == cfg || gotCfg.Dcp.Group.Name != cfg.Dcp.Group.Name || !d.GetVersion().Equal(couchbase.SrvVer720) {
+		t.Fatal("unexpected getters or uncloned GetConfig")
 	}
 
 	done := make(chan struct{})
@@ -877,17 +880,37 @@ func TestNewDcpWithLoggerAndTypedDcpWithLogger(t *testing.T) {
 	if _, err := NewDcpWithLogger(12345, func(*models.ListenerContext) {}, sl); err == nil {
 		t.Fatal("expected invalid config error")
 	}
+	if logger.IsCustom() {
+		t.Fatal("invalid config must not install global custom logger")
+	}
+
+	if _, err := NewTypedDcpWithLogger(&config.Dcp{}, nil, sl); err == nil {
+		t.Fatal("expected nil consumer error")
+	}
+	if logger.IsCustom() {
+		t.Fatal("nil consumer must not install global custom logger")
+	}
+
+	// Valid config installs logger before connect error occurs.
+	origNewClient := newCouchbaseClient
+	t.Cleanup(func() { newCouchbaseClient = origNewClient })
+	newCouchbaseClient = func(*config.Dcp) couchbase.Client {
+		return &fakeDcpClient{connectErr: errors.New("dial fail")}
+	}
+	validCfg := &config.Dcp{
+		Metadata: config.Metadata{Type: config.MetadataTypeNoop},
+		Dcp:      config.ExternalDcp{Group: config.DCPGroup{Name: "g", Membership: config.DCPGroupMembership{Type: membership.StaticMembershipType}}},
+	}
+	if _, err := NewDcpWithLogger(validCfg, func(*models.ListenerContext) {}, sl); err == nil {
+		t.Fatal("expected dial error")
+	}
 	if !logger.IsCustom() {
-		t.Fatal("expected slog logger to be installed as custom logger")
+		t.Fatal("expected slog logger to be installed once config validation succeeds")
 	}
 
 	logger.Log.Debug("slog-bridge-check", "source", "test")
 	if !strings.Contains(buf.String(), "slog-bridge-check") {
 		t.Fatalf("expected slog output, got %q", buf.String())
-	}
-
-	if _, err := NewTypedDcpWithLogger(&config.Dcp{}, nil, sl); err == nil {
-		t.Fatal("expected nil consumer error")
 	}
 }
 
@@ -1403,4 +1426,108 @@ func TestOfflineResetCheckpoints_ConnectsAndClosesDCPBeforeNumVBuckets(t *testin
 	if !cli.dcpConnected || !cli.dcpClosed || !cli.closed {
 		t.Fatalf("expected dcpConnected/dcpClosed/closed all true, got (%v, %v, %v)", cli.dcpConnected, cli.dcpClosed, cli.closed)
 	}
+}
+
+func TestDcp_Iteration4Hardening(t *testing.T) {
+	t.Run("WaitUntilReady unblocks on early Close before Start", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Metadata:           config.Metadata{Type: config.MetadataTypeNoop},
+			RollbackMitigation: config.RollbackMitigation{Disabled: true},
+			HealthCheck:        config.HealthCheck{Disabled: true},
+			API:                config.API{Disabled: true},
+		}
+		d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 2})
+		d.Close()
+		select {
+		case <-d.WaitUntilReady():
+		case <-time.After(time.Second):
+			t.Fatal("WaitUntilReady deadlocked after early Close")
+		}
+	})
+
+	t.Run("sanitizeHostURL and cloneAndRedactMap scrub slash/question passwords and query tokens", func(t *testing.T) {
+		got := sanitizeHostURL("couchbases://admin:p/a?s=1@db.example.com:11207/bucket?password=rawval&token=tokval999&ok=1")
+		if strings.Contains(got, "p/a") || strings.Contains(got, "rawval") || strings.Contains(got, "tokval999") {
+			t.Fatalf("credentials leaked in sanitizeHostURL: %q", got)
+		}
+		if !strings.Contains(got, "*****@db.example.com:11207/bucket") || !strings.Contains(got, "ok=1") {
+			t.Fatalf("unexpected sanitized URL: %q", got)
+		}
+		red := cloneAndRedactMap(map[string]string{
+			"passphrase": "p1",
+			"privateKey": "k1",
+			"pwd":        "p2",
+			"endpoint":   "https://u:sec@host.local:8091",
+			"plain":      "ok",
+		})
+		if red["passphrase"] != "*****" || red["privateKey"] != "*****" || red["pwd"] != "*****" || strings.Contains(red["endpoint"], "sec") || red["plain"] != "ok" {
+			t.Fatalf("unexpected redacted map: %+v", red)
+		}
+		cfg := config.Dcp{
+			BucketName: "b",
+			Username:   "u",
+			Password:   "supersecret",
+			Hosts:      []string{"couchbase://u:hpass@node1"},
+			API:        config.API{AuthToken: "apisekret"},
+		}
+		if strings.Contains(cfg.String(), "supersecret") || strings.Contains(cfg.String(), "hpass") || strings.Contains(cfg.String(), "apisekret") {
+			t.Fatalf("Dcp.String() leaked secret: %s", cfg.String())
+		}
+		if strings.Contains(cfg.LogValue().String(), "supersecret") || strings.Contains(cfg.LogValue().String(), "hpass") {
+			t.Fatalf("Dcp.LogValue() leaked secret: %s", cfg.LogValue().String())
+		}
+		cm := config.CouchbaseMetadata{Bucket: "m", Username: "u", Password: "msecret", Hosts: []string{"http://u:mp@n1"}}
+		if strings.Contains(cm.String(), "msecret") || strings.Contains(cm.String(), "mp@") {
+			t.Fatalf("CouchbaseMetadata.String() leaked secret: %s", cm.String())
+		}
+	})
+
+	t.Run("Setters ignored after Start and GetConfig deep clones", func(t *testing.T) {
+		cfg := &config.Dcp{
+			BucketName: "orig",
+			Hosts:      []string{"127.0.0.1"},
+			Scopes:     []config.ScopeFilter{{Name: "s1", Collections: []string{"c1"}}},
+		}
+		d := newUnitDcp(cfg.Clone(), &fakeDcpClient{numVBuckets: 2})
+		got := d.GetConfig()
+		got.Hosts[0] = "mutated"
+		got.Scopes[0].Collections[0] = "mutated"
+		if d.config.Hosts[0] != "127.0.0.1" || d.config.Scopes[0].Collections[0] != "c1" {
+			t.Fatal("GetConfig did not deep clone slices")
+		}
+		d.started = true
+		origEH := d.eventHandler
+		d.SetEventHandler(&models.EmptyEventHandler{})
+		if d.eventHandler != origEH {
+			t.Fatal("SetEventHandler should be ignored after Start")
+		}
+	})
+
+	t.Run("ResetCheckpoints honors canceled ctx and invalid env var returns error without panic", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := ResetCheckpoints(ctx, &config.Dcp{}, models.CheckpointResetRequest{Mode: models.CheckpointResetModeClear}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		t.Setenv("GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS", "not-a-number")
+		if _, err := NewDcp(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, func(*models.ListenerContext) {}); err == nil {
+			t.Fatal("expected error on non-integer env var without panic")
+		}
+		if _, err := ResetCheckpoints(context.Background(), &config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, models.CheckpointResetRequest{Mode: models.CheckpointResetModeClear, VBuckets: []uint16{0}}); err == nil {
+			t.Fatal("expected ResetCheckpoints error on non-integer env var without panic")
+		}
+	})
+
+	t.Run("initCollectionRegistry fails loudly on wildcard multi-scope when manifest nil", func(t *testing.T) {
+		cfg := &config.Dcp{
+			Scopes: []config.ScopeFilter{{Name: "orders", Collections: []string{"*"}}},
+		}
+		d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 2})
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic when manifest unavailable for wildcard multi-scope")
+			}
+		}()
+		d.initCollectionRegistry()
+	})
 }

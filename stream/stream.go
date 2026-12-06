@@ -3535,6 +3535,10 @@ func (s *stream) releaseRemovedVBucketsLocked(removed, kept []uint16) {
 		eventDisp.drainVBuckets(removedSet)
 	}
 
+	if bc, ok := s.consumer.(batchLifecycleConsumer); ok {
+		bc.DiscardVBuckets(removed)
+	}
+
 	if !s.pendingForceFullRebalance.Load() && s.config.Checkpoint.Type == CheckpointTypeAuto && cp != nil {
 		cp.Save()
 	}
@@ -4797,7 +4801,7 @@ func (s *stream) closeLockedWithOptionsAndTerminal(closeWithCancel bool, skipChe
 		lifecycle.wg.Wait()
 	}
 
-	s.eventHandler.BeforeStreamStop()
+	s.notifyBeforeStreamStop(skipCheckpointSave)
 
 	if !s.isRollbackMitigationDisabled() && rm != nil {
 		rm.Stop()
@@ -4821,6 +4825,8 @@ func (s *stream) closeLockedWithOptionsAndTerminal(closeWithCancel bool, skipChe
 	if eventDisp != nil {
 		eventDisp.wait()
 	}
+
+	s.finalizeBatchConsumerOnClose(skipCheckpointSave)
 
 	if !skipCheckpointSave && s.config.Checkpoint.Type == CheckpointTypeAuto && cp != nil {
 		cp.Save()
@@ -4846,6 +4852,43 @@ func (s *stream) closeLockedWithOptionsAndTerminal(closeWithCancel bool, skipChe
 	logger.Log.Info("stream stopped")
 	s.eventHandler.AfterStreamStop()
 	s.finalizeCloseActiveStreams(lifecycle, nonTerminal)
+}
+
+func (s *stream) notifyBeforeStreamStop(skipCheckpointSave bool) {
+	if !skipCheckpointSave {
+		s.eventHandler.BeforeStreamStop()
+		return
+	}
+	if dh, ok := s.eventHandler.(discardingStopEventHandler); ok {
+		dh.BeforeStreamStopDiscard()
+		return
+	}
+	if bc, ok := s.consumer.(batchLifecycleConsumer); ok {
+		bc.DiscardAllBuffered()
+	}
+	s.eventHandler.BeforeStreamStop()
+}
+
+func (s *stream) finalizeBatchConsumerOnClose(skipCheckpointSave bool) {
+	bc, ok := s.consumer.(batchLifecycleConsumer)
+	if !ok {
+		return
+	}
+	if skipCheckpointSave {
+		bc.DiscardAllBuffered()
+	} else {
+		bc.FlushBeforeCheckpoint()
+	}
+}
+
+type batchLifecycleConsumer interface {
+	FlushBeforeCheckpoint()
+	DiscardAllBuffered()
+	DiscardVBuckets(removed []uint16)
+}
+
+type discardingStopEventHandler interface {
+	BeforeStreamStopDiscard()
 }
 
 func (s *stream) GetOffsets() (*wrapper.ConcurrentSwissMap[uint16, *models.Offset], *wrapper.ConcurrentSwissMap[uint16, bool], bool) {

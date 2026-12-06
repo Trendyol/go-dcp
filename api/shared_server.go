@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +20,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/adaptor"
 	"github.com/gofiber/fiber/v2/middleware/pprof"
-	"github.com/gofiber/fiber/v2/middleware/recover"
+	fiberrecover "github.com/gofiber/fiber/v2/middleware/recover"
 	"github.com/prometheus/client_golang/prometheus"
 	promcollectors "github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -56,6 +57,12 @@ func (r *compositeRegistry) Gather() ([]*dto.MetricFamily, error) {
 		wg.Add(1)
 		go func(idx int, gatherer prometheus.Gatherer) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					logger.Log.Error("panic while gathering prometheus metrics", "panic", rec)
+					outcomes[idx] = gatherOutcome{err: fmt.Errorf("metric gather panic: %v", rec)}
+				}
+			}()
 			mfs, err := gatherer.Gather()
 			outcomes[idx] = gatherOutcome{mfs: mfs, err: err}
 		}(i, g)
@@ -73,18 +80,20 @@ func (r *compositeRegistry) Gather() ([]*dto.MetricFamily, error) {
 }
 
 type sharedServer struct {
-	app          *fiber.App
-	baseRegistry *prometheus.Registry
-	listener     net.Listener
-	serveDoneCh  chan struct{}
-	instances    []*api
-	metricPaths  map[string]int
-	mu           sync.RWMutex
-	port         int
-	nextInstance int
-	shared       bool
-	started      bool
-	stopped      bool
+	app           *fiber.App
+	baseRegistry  *prometheus.Registry
+	listener      net.Listener
+	serveDoneCh   chan struct{}
+	serveDoneOnce sync.Once
+	instances     []*api
+	metricPaths   map[string]int
+	bindAddress   string
+	mu            sync.RWMutex
+	port          int
+	nextInstance  int
+	shared        bool
+	started       bool
+	stopped       bool
 }
 
 func acquireServerForInstance(inst *api, cfg *dcp.Dcp) *sharedServer {
@@ -125,17 +134,22 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 		IdleTimeout:           defaultAPIIdleTimeout,
 		BodyLimit:             defaultAPIBodyLimit,
 	})
-	app.Use(recover.New())
+	app.Use(fiberrecover.New())
 
 	baseRegistry := prometheus.NewRegistry()
 	_ = baseRegistry.Register(promcollectors.NewGoCollector())
 	_ = baseRegistry.Register(promcollectors.NewProcessCollector(promcollectors.ProcessCollectorOpts{}))
 
+	bindAddr := ""
+	if initialCfg != nil {
+		bindAddr = strings.TrimSpace(initialCfg.API.BindAddress)
+	}
 	srv := &sharedServer{
 		app:          app,
 		baseRegistry: baseRegistry,
 		serveDoneCh:  make(chan struct{}),
 		metricPaths:  make(map[string]int),
+		bindAddress:  bindAddr,
 		port:         port,
 		nextInstance: 1,
 		shared:       shared,
@@ -173,6 +187,8 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 
 	app.Use(fiberPrometheus.Middleware)
 
+	app.Use(srv.authMiddleware)
+
 	pprofHandler := pprof.New()
 	app.Use(func(c *fiber.Ctx) error {
 		if strings.HasPrefix(c.Path(), "/debug/pprof") && srv.hasDebugInstance() {
@@ -185,6 +201,7 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 	app.Get("/livez", srv.handleLivez)
 	app.Get("/readyz", srv.handleReadyz)
 	app.Get("/rebalance", srv.handleRebalance)
+	app.Post("/rebalance", srv.handleRebalance)
 	app.Get("/states/offset", srv.handleOffset)
 	app.Get("/states/followers", srv.handleFollowers)
 	app.Get("/states/lag", srv.handleLag)
@@ -192,6 +209,55 @@ func newSharedServer(port int, initialCfg *dcp.Dcp, shared bool) *sharedServer {
 	app.Put("/membership/info", srv.handleMembershipInfo)
 
 	return srv
+}
+
+func isProtectedAPIPath(path string) bool {
+	if strings.HasPrefix(path, "/debug/pprof") {
+		return true
+	}
+	switch path {
+	case "/rebalance", "/membership/info", "/checkpoints/reset",
+		"/states/offset", "/states/followers", "/states/lag":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *sharedServer) requiredAuthTokens() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var tokens []string
+	for _, inst := range s.instances {
+		if inst.config != nil && inst.config.API.AuthToken != "" {
+			tokens = append(tokens, inst.config.API.AuthToken)
+		}
+	}
+	return tokens
+}
+
+func (s *sharedServer) authMiddleware(c *fiber.Ctx) error {
+	if !isProtectedAPIPath(c.Path()) {
+		return c.Next()
+	}
+	tokens := s.requiredAuthTokens()
+	if len(tokens) == 0 {
+		return c.Next()
+	}
+	authHeader := c.Get(fiber.HeaderAuthorization)
+	const prefix = "Bearer "
+	if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
+		c.Set(fiber.HeaderWWWAuthenticate, "Bearer")
+		return c.Status(fiber.StatusUnauthorized).SendString("unauthorized")
+	}
+	got := []byte(authHeader[len(prefix):])
+	for _, expected := range tokens {
+		if subtle.ConstantTimeCompare(got, []byte(expected)) == 1 {
+			return c.Next()
+		}
+	}
+	c.Set(fiber.HeaderWWWAuthenticate, "Bearer")
+	return c.Status(fiber.StatusUnauthorized).SendString("unauthorized")
 }
 
 type promErrorLogger struct{}
@@ -366,28 +432,61 @@ func (s *sharedServer) hasInstanceLocked(target *api) bool {
 	return slices.Contains(s.instances, target)
 }
 
+func (s *sharedServer) closeServeDone() {
+	s.serveDoneOnce.Do(func() {
+		close(s.serveDoneCh)
+	})
+}
+
+func (s *sharedServer) listenAddress() string {
+	if s.bindAddress == "" {
+		return fmt.Sprintf(":%d", s.port)
+	}
+	return net.JoinHostPort(s.bindAddress, strconv.Itoa(s.port))
+}
+
+func (s *sharedServer) evictFailedSharedServer() {
+	if !s.shared {
+		return
+	}
+	sharedServersMu.Lock()
+	s.mu.Lock()
+	if !s.started && sharedServers[s.port] == s {
+		delete(sharedServers, s.port)
+	}
+	s.mu.Unlock()
+	sharedServersMu.Unlock()
+}
+
 func (s *sharedServer) ensureListening(caller *api) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if s.stopped || !s.hasInstanceLocked(caller) {
+		s.mu.Unlock()
 		return false
 	}
 	if s.started {
+		s.mu.Unlock()
 		logger.Log.Info("api sharing existing listener", "port", s.port, "instance", caller.instanceID)
 		return true
 	}
 
-	logger.Log.Info("api starting", "port", s.port)
+	addr := s.listenAddress()
+	logger.Log.Info("api starting", "address", addr, "port", s.port)
 
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.port))
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
 	if err != nil {
-		logger.Log.Error("api cannot start", "port", s.port, "error", err)
+		s.stopped = true
+		s.mu.Unlock()
+		s.evictFailedSharedServer()
+		s.closeServeDone()
+		logger.Log.Error("api cannot start", "address", addr, "port", s.port, "error", err)
 		return false
 	}
 
 	s.listener = ln
 	s.started = true
+	s.mu.Unlock()
 
 	go func() {
 		defer func() {
@@ -407,7 +506,7 @@ func (s *sharedServer) ensureListening(caller *api) bool {
 			if s.shared {
 				sharedServersMu.Unlock()
 			}
-			close(s.serveDoneCh)
+			s.closeServeDone()
 		}()
 		if serveErr := s.app.Listener(ln); serveErr != nil {
 			logger.Log.Error("api cannot start", "port", s.port, "error", serveErr)
@@ -534,9 +633,13 @@ func (s *sharedServer) hasDebugInstance() bool {
 func (s *sharedServer) matchingInstances(c *fiber.Ctx, predicate func(*api) bool) ([]*api, func()) {
 	groupFilter := c.Query("group")
 	bucketFilter := c.Query("bucket")
+	instanceFilter := c.Query("instance")
 
 	return s.snapshotInstances(func(inst *api) bool {
 		if predicate != nil && !predicate(inst) {
+			return false
+		}
+		if instanceFilter != "" && inst.instanceID != instanceFilter {
 			return false
 		}
 		if groupFilter != "" && inst.groupName() != groupFilter {
@@ -566,6 +669,12 @@ func (s *sharedServer) runProbe(c *fiber.Ctx, parallel bool, check func(*api) er
 			wg.Add(1)
 			go func(idx int, target *api) {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil {
+						logger.Log.Error("panic during api probe", "instance", target.instanceID, "panic", rec)
+						errs[idx] = fmt.Errorf("probe panic: %v", rec)
+					}
+				}()
 				errs[idx] = check(target)
 			}(i, inst)
 		}
@@ -608,6 +717,9 @@ func (s *sharedServer) handleRebalance(c *fiber.Ctx) error {
 
 	rebalanced := false
 	for _, inst := range targets {
+		if inst.isShuttingDown() {
+			continue
+		}
 		if inst.stream != nil && inst.stream.IsOpen() {
 			inst.stream.Rebalance()
 			rebalanced = true
@@ -694,6 +806,12 @@ func (s *sharedServer) handleLag(c *fiber.Ctx) error {
 		wg.Add(1)
 		go func(idx int, target *api) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					logger.Log.Error("panic while building lag snapshot", "instance", target.instanceID, "panic", rec)
+					errs[idx] = fmt.Errorf("lag snapshot panic: %v", rec)
+				}
+			}()
 			snaps[idx], errs[idx] = target.buildLagSnapshot()
 		}(i, inst)
 	}
@@ -719,7 +837,9 @@ func (s *sharedServer) handleCheckpointReset(c *fiber.Ctx) error {
 		return fiber.ErrNotFound
 	}
 	if len(targets) > 1 {
-		return c.Status(fiber.StatusBadRequest).SendString("multiple instances matched; specify ?group= or ?bucket= to reset checkpoints")
+		return c.Status(fiber.StatusBadRequest).SendString(
+			"multiple instances matched; specify ?instance=, ?group=, or ?bucket= to reset checkpoints",
+		)
 	}
 	return targets[0].resetCheckpoints(c)
 }
@@ -737,8 +857,8 @@ func (s *sharedServer) handleMembershipInfo(c *fiber.Ctx) error {
 	}
 
 	var req models.SetInfoRequest
-	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
+	if err := decodeStrictJSON(c.Body(), &req); err != nil {
+		return c.Status(fiber.StatusBadRequest).SendString("invalid request body: " + err.Error())
 	}
 	if err := validateSetInfoRequest(req); err != nil {
 		return c.Status(fiber.StatusBadRequest).SendString(err.Error())

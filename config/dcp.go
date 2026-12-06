@@ -3,9 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,8 +119,10 @@ type ExternalDcp struct {
 }
 
 type API struct {
-	Disabled bool `yaml:"disabled"`
-	Port     int  `yaml:"port"`
+	BindAddress string `yaml:"bindAddress"`
+	AuthToken   string `yaml:"authToken"`
+	Disabled    bool   `yaml:"disabled"`
+	Port        int    `yaml:"port"`
 }
 
 type Metric struct {
@@ -221,6 +226,91 @@ type Dcp struct {
 	Debug                     bool               `yaml:"debug"`
 }
 
+// Clone returns a deep copy of Dcp so caller mutations cannot race with or corrupt
+// an active DCP instance's configuration.
+func (c *Dcp) Clone() *Dcp {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Hosts = slices.Clone(c.Hosts)
+	cp.CollectionNames = slices.Clone(c.CollectionNames)
+	if c.Scopes != nil {
+		cp.Scopes = make([]ScopeFilter, len(c.Scopes))
+		for i, sf := range c.Scopes {
+			cp.Scopes[i] = ScopeFilter{
+				Name:        sf.Name,
+				Collections: slices.Clone(sf.Collections),
+			}
+		}
+	}
+	cp.Metric.Labels = maps.Clone(c.Metric.Labels)
+	cp.Metadata.Config = maps.Clone(c.Metadata.Config)
+	cp.Dcp.Group.Membership.Config = maps.Clone(c.Dcp.Group.Membership.Config)
+	cp.LeaderElection.Config = maps.Clone(c.LeaderElection.Config)
+	cp.Checkpoint.InitialOffsets = maps.Clone(c.Checkpoint.InitialOffsets)
+	if c.Checkpoint.StartTime != nil {
+		t := *c.Checkpoint.StartTime
+		cp.Checkpoint.StartTime = &t
+	}
+	if c.Dcp.EndTime != nil {
+		t := *c.Dcp.EndTime
+		cp.Dcp.EndTime = &t
+	}
+	if c.Dcp.Listener.SkipUntil != nil {
+		t := *c.Dcp.Listener.SkipUntil
+		cp.Dcp.Listener.SkipUntil = &t
+	}
+	return &cp
+}
+
+func redactURLCredentials(raw string) string {
+	scheme := ""
+	rest := raw
+	if idx := strings.Index(raw, "://"); idx != -1 {
+		scheme = raw[:idx+3]
+		rest = raw[idx+3:]
+	}
+	if atIdx := strings.LastIndex(rest, "@"); atIdx != -1 {
+		return scheme + "*****@" + rest[atIdx+1:]
+	}
+	return raw
+}
+
+func redactHostList(hosts []string) []string {
+	if hosts == nil {
+		return nil
+	}
+	out := make([]string, len(hosts))
+	for i, h := range hosts {
+		out[i] = redactURLCredentials(h)
+	}
+	return out
+}
+
+// LogValue implements slog.LogValuer with credentials redacted.
+func (c Dcp) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("bucketName", c.BucketName),
+		slog.String("username", c.Username),
+		slog.String("password", "*****"),
+		slog.Any("hosts", redactHostList(c.Hosts)),
+		slog.String("group", c.Dcp.Group.Name),
+		slog.String("metadataType", c.Metadata.Type),
+		slog.String("membershipType", c.Dcp.Group.Membership.Type),
+		slog.Bool("secureConnection", c.SecureConnection),
+		slog.Bool("apiAuthEnabled", c.API.AuthToken != ""),
+	)
+}
+
+// String implements fmt.Stringer with credentials redacted.
+func (c Dcp) String() string {
+	return fmt.Sprintf(
+		"Dcp{bucket=%q, group=%q, username=%q, password=\"*****\", hosts=%q}",
+		c.BucketName, c.Dcp.Group.Name, c.Username, redactHostList(c.Hosts),
+	)
+}
+
 func (c *Dcp) IsCouchbaseMetadata() bool {
 	return strings.TrimSpace(c.Metadata.Type) == MetadataTypeCouchbase
 }
@@ -320,6 +410,9 @@ func (c *Dcp) Validate() error {
 	}
 	if err := c.validateMetadataMembershipAndLeader(); err != nil {
 		return err
+	}
+	if strings.IndexFunc(c.API.BindAddress, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
+		return fmt.Errorf("api.bindAddress %q contains whitespace or control characters", c.API.BindAddress)
 	}
 	return c.validateLoggingScopesAndLabels()
 }
@@ -568,6 +661,9 @@ func (c *Dcp) validatePrefetch() error {
 	if err != nil {
 		return fmt.Errorf("invalid dcp.prefetch.bufferSize: %w", err)
 	}
+	if size > maxBufferSizeBytes {
+		return fmt.Errorf("dcp.prefetch.bufferSize must not exceed %d bytes, got %d", maxBufferSizeBytes, size)
+	}
 	if size <= 0 {
 		return fmt.Errorf("dcp.prefetch.bufferSize must be greater than 0, got %d", size)
 	}
@@ -599,6 +695,8 @@ func isSupportedSizeValueType(val any) bool {
 	}
 }
 
+const maxBufferSizeBytes = 1 << 30 // 1 GiB upper bound to prevent int overflow in gocbcore
+
 func (c *Dcp) validateBufferSizes() error {
 	for _, field := range []struct {
 		val  any
@@ -620,6 +718,9 @@ func (c *Dcp) validateBufferSizes() error {
 		}
 		if size <= 0 {
 			return fmt.Errorf("%s must be greater than 0, got %d", field.name, size)
+		}
+		if size > maxBufferSizeBytes {
+			return fmt.Errorf("%s must not exceed %d bytes, got %d", field.name, maxBufferSizeBytes, size)
 		}
 	}
 	return nil
@@ -965,6 +1066,27 @@ func (c *Dcp) parseCouchbaseMetadata() (*CouchbaseMetadata, error) {
 	return &couchbaseMetadata, nil
 }
 
+// LogValue implements slog.LogValuer with password and host credentials redacted.
+func (m CouchbaseMetadata) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("bucket", m.Bucket),
+		slog.String("scope", m.Scope),
+		slog.String("collection", m.Collection),
+		slog.String("username", m.Username),
+		slog.String("password", "*****"),
+		slog.Any("hosts", redactHostList(m.Hosts)),
+		slog.Bool("secureConnection", m.SecureConnection),
+	)
+}
+
+// String implements fmt.Stringer with password and host credentials redacted.
+func (m CouchbaseMetadata) String() string {
+	return fmt.Sprintf(
+		"CouchbaseMetadata{bucket=%q, scope=%q, collection=%q, username=%q, password=\"*****\", hosts=%q}",
+		m.Bucket, m.Scope, m.Collection, m.Username, redactHostList(m.Hosts),
+	)
+}
+
 func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	m, err := c.parseCouchbaseMetadata()
 	if err != nil {
@@ -974,12 +1096,15 @@ func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	return m
 }
 
-// ApplyDefaultsWithoutLogging populates configuration defaults without mutating the process-wide logger.
-func (c *Dcp) ApplyDefaultsWithoutLogging() {
+// ApplyDefaultsWithoutLoggingErr populates configuration defaults without mutating
+// the process-wide logger and returns an error on invalid environment overrides.
+func (c *Dcp) ApplyDefaultsWithoutLoggingErr() error {
 	c.applyDefaultRollbackMitigation()
 	c.applyDefaultCheckpoint()
 	c.applyDefaultHealthCheck()
-	c.applyDefaultGroupMembership()
+	if err := c.applyDefaultGroupMembershipErr(); err != nil {
+		return err
+	}
 	c.applyDefaultConnectionTimeout()
 	c.applyDefaultCollections()
 	c.applyDefaultScopeName()
@@ -990,6 +1115,15 @@ func (c *Dcp) ApplyDefaultsWithoutLogging() {
 	c.applyDefaultLeaderElection()
 	c.applyDefaultDcp()
 	c.applyDefaultMetadata()
+	return nil
+}
+
+// ApplyDefaultsWithoutLogging populates configuration defaults without mutating the process-wide logger.
+func (c *Dcp) ApplyDefaultsWithoutLogging() {
+	if err := c.ApplyDefaultsWithoutLoggingErr(); err != nil {
+		logger.Log.Error("error while membership configuration", "error", err)
+		panic(err)
+	}
 }
 
 // ApplyLogging initializes the default logger according to c.Logging.Level when no custom logger is set.
@@ -1043,6 +1177,13 @@ func (c *Dcp) applyDefaultHealthCheck() {
 }
 
 func (c *Dcp) applyDefaultGroupMembership() {
+	if err := c.applyDefaultGroupMembershipErr(); err != nil {
+		logger.Log.Error("error while membership configuration", "error", err)
+		panic(err)
+	}
+}
+
+func (c *Dcp) applyDefaultGroupMembershipErr() error {
 	if c.Dcp.Group.Membership.RebalanceDelay <= 0 {
 		c.Dcp.Group.Membership.RebalanceDelay = 5 * time.Second
 	}
@@ -1067,9 +1208,7 @@ func (c *Dcp) applyDefaultGroupMembership() {
 	if totalMembersFromEnvVariable := os.Getenv("GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS"); totalMembersFromEnvVariable != "" {
 		t, err := strconv.Atoi(totalMembersFromEnvVariable)
 		if err != nil {
-			err := errors.New("a non-integer environment variable was entered for 'totalMembers'")
-			logger.Log.Error("error while membership configuration", "error", err)
-			panic(err)
+			return errors.New("a non-integer environment variable was entered for 'totalMembers'")
 		}
 		c.Dcp.Group.Membership.TotalMembers = t
 	}
@@ -1077,12 +1216,11 @@ func (c *Dcp) applyDefaultGroupMembership() {
 	if memberNumberFromEnvVariable := os.Getenv("GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER"); memberNumberFromEnvVariable != "" {
 		t, err := strconv.Atoi(memberNumberFromEnvVariable)
 		if err != nil {
-			err := errors.New("a non-integer environment variable was entered for 'memberNumber'")
-			logger.Log.Error("error while membership configuration", "error", err)
-			panic(err)
+			return errors.New("a non-integer environment variable was entered for 'memberNumber'")
 		}
 		c.Dcp.Group.Membership.MemberNumber = t
 	}
+	return nil
 }
 
 func (c *Dcp) applyDefaultConnectionTimeout() {

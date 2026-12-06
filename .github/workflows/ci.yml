@@ -46,6 +46,12 @@ jobs:
           golangci-lint run --config=.golangci.yml --build-tags=k8s_integration --timeout=5m ./test/k8s
           (cd test/integration && golangci-lint run --config=../../.golangci.yml --timeout=5m .)
 
+      - name: Check GoReleaser config
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.8.2
+          args: check
+
       - name: Check formatting
         run: |
           diff_output="$(golangci-lint fmt --config=.golangci.yml --diff)"

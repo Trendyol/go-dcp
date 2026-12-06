@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -131,6 +132,11 @@ func ensureAvailableMemoryQuota(t *testing.T, env *clusterEnv, needMB int) {
 	upBody, _ := io.ReadAll(upResp.Body)
 	_ = upResp.Body.Close()
 	if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
+		req := strings.ToLower(strings.TrimSpace(os.Getenv("CB_REQUIRE_CLUSTER")))
+		if req == "1" || req == "true" {
+			t.Fatalf("cannot raise cluster KV memoryQuota from %d MB to %d MB for Magma bucket (status=%d body=%s)",
+				origQuota, targetQuota, upResp.StatusCode, string(upBody))
+		}
 		t.Skipf("cannot raise cluster KV memoryQuota from %d MB to %d MB for Magma bucket (status=%d body=%s)",
 			origQuota, targetQuota, upResp.StatusCode, string(upBody))
 	}

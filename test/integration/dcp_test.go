@@ -121,7 +121,7 @@ func setupContainer(ctx context.Context, c *config.Dcp, version string) (testcon
 			{
 				HostFilePath:      entrypoint,
 				ContainerFilePath: "/config-entrypoint.sh",
-				FileMode:          600,
+				FileMode:          0o755,
 			},
 		},
 	}
@@ -132,7 +132,7 @@ func setupContainer(ctx context.Context, c *config.Dcp, version string) (testcon
 	})
 }
 
-func insertDataToContainer(t *testing.T, c *config.Dcp, iteration int, chunkSize int, bulkSize int) {
+func insertDataToContainer(t *testing.T, c *config.Dcp, iteration int, chunkSize int, bulkSize int) error {
 	t.Helper()
 	logger.Log.Info("mock data stream started", "iteration", iteration)
 
@@ -140,18 +140,18 @@ func insertDataToContainer(t *testing.T, c *config.Dcp, iteration int, chunkSize
 
 	err := client.Connect()
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
+	defer client.Close()
 
-	var iter int
-
-	for iteration > iter {
+	for iter := range iteration {
 		for chunk := range chunkSize {
 			wg := &sync.WaitGroup{}
 			wg.Add(bulkSize)
 
 			for id := range bulkSize {
 				go func(id int, chunk int) {
+					defer wg.Done()
 					ch := make(chan error, 1)
 
 					opm := couchbase.NewAsyncOp(context.Background())
@@ -161,35 +161,29 @@ func insertDataToContainer(t *testing.T, c *config.Dcp, iteration int, chunkSize
 						Value:         []byte(fmt.Sprintf("%v_%v_%v", iter, chunk, id)),
 						Deadline:      time.Now().Add(time.Second * 5),
 						RetryStrategy: gocbcore.NewBestEffortRetryStrategy(nil),
-					}, func(result *gocbcore.StoreResult, err error) {
+					}, func(_ *gocbcore.StoreResult, err error) {
 						opm.Resolve()
 
 						ch <- err
 					})
 
-					err = opm.Wait(op, err)
-					if err != nil {
+					if err = opm.Wait(op, err); err != nil {
 						t.Error(err)
+						return
 					}
 
-					err = <-ch
-					if err != nil {
+					if err = <-ch; err != nil {
 						t.Error(err)
 					}
-
-					wg.Done()
 				}(id, chunk)
 			}
 
 			wg.Wait()
 		}
-
-		iter++
 	}
 
-	client.Close()
-
 	logger.Log.Info("mock data stream finished", "totalSize", iteration)
+	return nil
 }
 
 func test(t *testing.T, version string) {
@@ -210,6 +204,9 @@ func test(t *testing.T, version string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = container.Terminate(context.Background())
+	})
 
 	var counter atomic.Int32
 	finish := make(chan struct{}, 1)
@@ -235,7 +232,10 @@ func test(t *testing.T, version string) {
 
 	go func() {
 		<-dcp.WaitUntilReady()
-		insertDataToContainer(t, c, iteration, chunkSize, bulkSize)
+		if insertErr := insertDataToContainer(t, c, iteration, chunkSize, bulkSize); insertErr != nil {
+			t.Errorf("insertDataToContainer failed: %v", insertErr)
+			dcp.Close()
+		}
 	}()
 
 	go func() {
@@ -285,6 +285,9 @@ func testWithTraces(t *testing.T, version string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = container.Terminate(context.Background())
+	})
 
 	var counter atomic.Int32
 	finish := make(chan struct{}, 1)
@@ -311,7 +314,10 @@ func testWithTraces(t *testing.T, version string) {
 
 	go func() {
 		<-dcp.WaitUntilReady()
-		insertDataToContainer(t, c, iteration, chunkSize, bulkSize)
+		if insertErr := insertDataToContainer(t, c, iteration, chunkSize, bulkSize); insertErr != nil {
+			t.Errorf("insertDataToContainer failed: %v", insertErr)
+			dcp.Close()
+		}
 	}()
 
 	go func() {

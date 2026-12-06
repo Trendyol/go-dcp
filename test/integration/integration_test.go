@@ -8,17 +8,42 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-dcp"
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/membership"
 	"github.com/Trendyol/go-dcp/models"
 )
 
 func TestCouchbase(t *testing.T) {
-	_ = getClusterEnv(t)
+	env := getClusterEnv(t)
+
+	cfg := &config.Dcp{
+		Hosts:                     env.hosts,
+		Username:                  env.username,
+		Password:                  env.password,
+		BucketName:                "travel-sample",
+		MaxIdemponentCallAttempts: 1,
+		Dcp: config.ExternalDcp{
+			Group: config.DCPGroup{
+				Name: "groupName",
+				Membership: config.DCPGroupMembership{
+					Type: membership.StaticMembershipType,
+				},
+			},
+		},
+		Metadata: config.Metadata{
+			Type:     config.MetadataTypeCouchbase,
+			ReadOnly: true,
+			Config: map[string]string{
+				config.CouchbaseMetadataBucketConfig: "travel-sample",
+			},
+		},
+	}
 
 	var mutationCount atomic.Uint64
 	var mu sync.Mutex
 	seenKeys := make(map[string]struct{}, 31591)
 
-	newDcp, err := dcp.NewDcp("config.yml", func(ctx *models.ListenerContext) {
+	newDcp, err := dcp.NewDcp(cfg, func(ctx *models.ListenerContext) {
 		if ev, ok := ctx.Event.(models.DcpMutation); ok {
 			mu.Lock()
 			if _, exists := seenKeys[string(ev.Key)]; !exists {

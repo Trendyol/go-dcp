@@ -18,44 +18,51 @@ PASSWORD=123456
 HOSTS_PATH=""
 SKIP_TRAVEL_SAMPLE=false
 
+require_arg() {
+  if [ "$#" -lt 2 ] || [ -z "${2+x}" ]; then
+    >&2 echo "ERROR: option $1 requires an argument"
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case $1 in
     -v|--version)
+      require_arg "$@"
       VERSION="$2"
-      shift
-      shift;;
+      shift 2;;
     -np|--name-prefix)
+      require_arg "$@"
       NAME_PREFIX="$2"
-      shift
-      shift;;
+      shift 2;;
     -s|--subnet)
+      require_arg "$@"
       SUBNET="$2"
-      shift
-      shift;;
+      shift 2;;
     -tn|--total-node)
+      require_arg "$@"
       TOTAL_NODE="$2"
-      shift
-      shift;;
+      shift 2;;
     -rp|--rest-port)
+      require_arg "$@"
       REST_PORT="$2"
-      shift
-      shift;;
+      shift 2;;
     -mam|--memory-as-mb)
+      require_arg "$@"
       MEMORY_AS_MB="$2"
-      shift
-      shift;;
+      shift 2;;
     -u|--username)
+      require_arg "$@"
       USERNAME="$2"
-      shift
-      shift;;
+      shift 2;;
     -p|--password)
+      require_arg "$@"
       PASSWORD="$2"
-      shift
-      shift;;
+      shift 2;;
     -hp|--hosts-path)
+      require_arg "$@"
       HOSTS_PATH="$2"
-      shift
-      shift;;
+      shift 2;;
     --skip-travel-sample)
       SKIP_TRAVEL_SAMPLE=true
       shift;;
@@ -77,7 +84,7 @@ echo "TOTAL_NODE = $TOTAL_NODE"
 echo "REST_PORT = $REST_PORT"
 echo "MEMORY_AS_MB = $MEMORY_AS_MB"
 echo "USERNAME = $USERNAME"
-echo "PASSWORD = $PASSWORD"
+echo "PASSWORD = *****"
 echo "HOSTS_PATH = $HOSTS_PATH"
 echo "---------------------------"
 
@@ -112,18 +119,18 @@ get_pools_default() {
   curl --silent --max-time 5 "$URL" -X 'GET' -u "$USERNAME:$PASSWORD" || true
 }
 
-# auth_mode (auth|unauth), url, data
-do_post_impl() {
+# auth_mode (auth|unauth), url, curl data args...
+do_post_args() {
   local mode="$1"
   local url="$2"
-  local data="$3"
+  shift 2
   local attempt response
 
   for attempt in 1 2 3 4 5; do
     if [ "$mode" = "auth" ]; then
-      response=$(curl -s --max-time 30 -w ",status_code_%{http_code}" "$url" -X 'POST' -u "$USERNAME:$PASSWORD" --data "$data" || true)
+      response=$(curl -s --max-time 30 -w ",status_code_%{http_code}" "$url" -X 'POST' -u "$USERNAME:$PASSWORD" "$@" || true)
     else
-      response=$(curl -s --max-time 30 -w ",status_code_%{http_code}" "$url" -X 'POST' --data "$data" || true)
+      response=$(curl -s --max-time 30 -w ",status_code_%{http_code}" "$url" -X 'POST' "$@" || true)
     fi
 
     if [[ "$response" == *"status_code_200" ]] || [[ "$response" == *"status_code_202" ]]; then
@@ -140,11 +147,7 @@ do_post_impl() {
 }
 
 do_post() {
-  do_post_impl "auth" "$1" "$2"
-}
-
-do_post_unauth() {
-  do_post_impl "unauth" "$1" "$2"
+  do_post_args "auth" "$1" --data "$2"
 }
 
 install_travel_sample() {
@@ -155,28 +158,35 @@ install_travel_sample() {
 
 node_init() {
   local response
-  response=$(do_post_unauth "http://$1:$REST_PORT/node/controller/rename" "hostname=$1")
+  response=$(do_post_args "unauth" "http://$1:$REST_PORT/node/controller/rename" --data-urlencode "hostname=$1")
   echo "node_init rename > $response"
 }
 
 create_cluster() {
   local response
-  response=$(do_post_unauth "http://$1:$REST_PORT/node/controller/rename" "hostname=$1")
+  response=$(do_post_args "unauth" "http://$1:$REST_PORT/node/controller/rename" --data-urlencode "hostname=$1")
   echo "create_cluster rename > $response"
 
-  response=$(do_post_unauth "http://$1:$REST_PORT/pools/default" "memoryQuota=$MEMORY_AS_MB")
+  response=$(do_post_args "unauth" "http://$1:$REST_PORT/pools/default" --data-urlencode "memoryQuota=$MEMORY_AS_MB")
   echo "create_cluster memoryQuota > $response"
 
-  response=$(do_post_unauth "http://$1:$REST_PORT/node/controller/setupServices" "services=kv")
+  response=$(do_post_args "unauth" "http://$1:$REST_PORT/node/controller/setupServices" --data-urlencode "services=kv")
   echo "create_cluster setupServices > $response"
 
-  response=$(do_post_unauth "http://$1:$REST_PORT/settings/web" "port=SAME&username=$USERNAME&password=$PASSWORD")
+  response=$(do_post_args "unauth" "http://$1:$REST_PORT/settings/web" \
+    --data-urlencode "port=SAME" \
+    --data-urlencode "username=$USERNAME" \
+    --data-urlencode "password=$PASSWORD")
   echo "create_cluster settings/web > $response"
 }
 
 join_cluster() {
   local response
-  response=$(do_post_unauth "http://$2:$REST_PORT/node/controller/doJoinCluster" "hostname=$1&user=$USERNAME&password=$PASSWORD&services=kv")
+  response=$(do_post_args "unauth" "http://$2:$REST_PORT/node/controller/doJoinCluster" \
+    --data-urlencode "hostname=$1" \
+    --data-urlencode "user=$USERNAME" \
+    --data-urlencode "password=$PASSWORD" \
+    --data-urlencode "services=kv")
   echo "join_cluster > $response"
 }
 
@@ -260,7 +270,7 @@ echo "installing travel-sample"
 install_travel_sample "$MASTER"
 
 MAJOR_VERSION="${VERSION%%.*}"
-if [ "$MAJOR_VERSION" -ge 7 ]; then
+if [[ "$MAJOR_VERSION" =~ ^[0-9]+$ ]] && [ "$MAJOR_VERSION" -ge 7 ]; then
   EXPECTED_TRAVEL_SAMPLE_ITEMS=63288
 else
   EXPECTED_TRAVEL_SAMPLE_ITEMS=31591
@@ -309,7 +319,7 @@ URL="http://$MASTER:$REST_PORT"
 
 echo "---------------------------"
 echo "username $USERNAME"
-echo "password $PASSWORD"
+echo "password *****"
 echo "---------------------------"
 echo "ui       $URL"
 echo "---------------------------"
@@ -336,5 +346,5 @@ echo "---------------------------"
 
 if [ "$HOSTS_PATH" != "" ]; then
   echo "writing hosts to $HOSTS_PATH"
-  echo -e "$RAW" >> "$HOSTS_PATH"
+  printf '%b\n' "$RAW" > "$HOSTS_PATH"
 fi

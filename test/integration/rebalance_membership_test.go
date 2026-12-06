@@ -149,7 +149,8 @@ func TestIntegration_CouchbaseMembershipAutoRebalance_NoDataLoss(t *testing.T) {
 	writeDocsWithOptions(t, writer, "_default", "_default", "cbm", 250, 250, `{"w":2}`, 0)
 
 	waitForCondition(t, 60*time.Second, "wave 2 consumed across A and B", func() bool {
-		return len(unionMissing([]*eventTracker{trA, trB}, "cbm", 0, 500)) == 0
+		return len(unionMissing([]*eventTracker{trA, trB}, "cbm", 0, 500)) == 0 &&
+			len(trB.snapshotMutationKeys()) > 0
 	})
 
 	// Member B departs; Member A automatically detects expiry and re-acquires all vBuckets.
@@ -265,8 +266,11 @@ func TestIntegration_ManualAPIRebalanceUnderActiveWrites_NoDataLoss(t *testing.T
 	triggerRebalanceHTTP(t, port)
 	writeWg.Wait()
 
-	waitForCondition(t, 45*time.Second, "all 500 docs delivered across manual rebalance", func() bool {
-		return tr.hasAllMutationsWithPrefix("rebal", 0, 500)
+	waitForCondition(t, 45*time.Second, "all 500 docs delivered and manual rebalance finished", func() bool {
+		mu.Lock()
+		doneRebal := rebalanceStarts > 0 && rebalanceEnds > 0
+		mu.Unlock()
+		return doneRebal && tr.hasAllMutationsWithPrefix("rebal", 0, 500)
 	})
 
 	connector.Close()
@@ -274,6 +278,12 @@ func TestIntegration_ManualAPIRebalanceUnderActiveWrites_NoDataLoss(t *testing.T
 
 	if missing := tr.missingMutations("rebal", 0, 500); len(missing) > 0 {
 		t.Fatalf("manual rebalance lost %d docs (first: %s)", len(missing), missing[0])
+	}
+	mu.Lock()
+	starts, ends := rebalanceStarts, rebalanceEnds
+	mu.Unlock()
+	if starts == 0 || ends == 0 {
+		t.Fatalf("expected manual rebalance callbacks invoked, got starts=%d ends=%d", starts, ends)
 	}
 }
 

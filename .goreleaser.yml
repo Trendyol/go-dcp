@@ -1,13 +1,11 @@
+version: 2
+
 project_name: go-dcp
 
 release:
   github:
     name: go-dcp
     owner: Trendyol
-
-before:
-  hooks:
-    - go mod tidy
 
 builds:
   - skip: true

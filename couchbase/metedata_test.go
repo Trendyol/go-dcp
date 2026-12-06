@@ -24,6 +24,8 @@ func restoreDocOps(t *testing.T) {
 	origReplace := replaceDocumentWithCasFn
 	origUpdate := updateDocumentFn
 	origDelete := deleteDocumentFn
+	origDeleteCas := deleteDocumentWithCasFn
+	origAddX := addXattrsWithCasFn
 	origUpsertX := upsertXattrsWithCasFn
 	origGetX := getXattrsWithCasFn
 	origGet := getDocumentFn
@@ -36,6 +38,8 @@ func restoreDocOps(t *testing.T) {
 		replaceDocumentWithCasFn = origReplace
 		updateDocumentFn = origUpdate
 		deleteDocumentFn = origDelete
+		deleteDocumentWithCasFn = origDeleteCas
+		addXattrsWithCasFn = origAddX
 		upsertXattrsWithCasFn = origUpsertX
 		getXattrsWithCasFn = origGetX
 		getDocumentFn = origGet
@@ -151,10 +155,36 @@ func setupCBMetadataStore(t *testing.T) map[string][]byte {
 			Cas:   curCas,
 		}, nil
 	}
+	addXattrsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, _ string, value []byte, _ uint32) (gocbcore.Cas, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		key := string(id)
+		if _, exists := docCas[key]; exists {
+			return 0, &gocbcore.KeyValueError{StatusCode: memd.StatusKeyExists}
+		}
+		store[key] = append([]byte(nil), value...)
+		return bumpCas(key), nil
+	}
 	deleteDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte) error {
 		mu.Lock()
 		defer mu.Unlock()
 		key := string(id)
+		delete(store, key)
+		delete(bodyStore, key)
+		delete(docCas, key)
+		return nil
+	}
+	deleteDocumentWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, id []byte, cas gocbcore.Cas) error {
+		mu.Lock()
+		defer mu.Unlock()
+		key := string(id)
+		curCas, exists := docCas[key]
+		if !exists {
+			return &gocbcore.KeyValueError{StatusCode: memd.StatusKeyNotFound}
+		}
+		if cas != 0 && curCas != cas {
+			return gocbcore.ErrCasMismatch
+		}
 		delete(store, key)
 		delete(bodyStore, key)
 		delete(docCas, key)
@@ -566,9 +596,16 @@ func TestCBMetadata_CasFencingBackwardCompatAndSaveReset(t *testing.T) {
 		t.Fatalf("expected shell doc save with loaded CAS to succeed, got %v", err)
 	}
 
-	// Transient XATTR failure after CmdAdd records addCas so the next Save retries cleanly.
+	// Transient XATTR failure on legacy CmdAdd fallback records addCas so the next Save retries cleanly.
 	if _, _, err := podB.Load([]uint16{3}, "b1"); err != nil {
 		t.Fatal(err)
+	}
+	origAddX := addXattrsWithCasFn
+	addXattrsWithCasFn = func(ctx context.Context, agent *gocbcore.Agent, scope, col string, id []byte, path string, val []byte, exp uint32) (gocbcore.Cas, error) {
+		if bytes.HasSuffix(id, []byte(":3")) {
+			return 0, &gocbcore.KeyValueError{StatusCode: memd.StatusSubDocBadCombo}
+		}
+		return origAddX(ctx, agent, scope, col, id, path, val, exp)
 	}
 	origUpsert := upsertXattrsWithCasFn
 	var injected atomic.Bool
@@ -584,6 +621,8 @@ func TestCBMetadata_CasFencingBackwardCompatAndSaveReset(t *testing.T) {
 	if err := podB.Save(map[uint16]*models.CheckpointDocument{3: models.NewEmptyCheckpointDocument("b1")}, map[uint16]bool{3: true}, "b1"); err != nil {
 		t.Fatalf("expected retry after CmdAdd transient upsert failure to succeed, got %v", err)
 	}
+	addXattrsWithCasFn = origAddX
+	upsertXattrsWithCasFn = origUpsert
 }
 
 func TestCBMetadata_ResetControlDocEpochsAndKeyPrefix(t *testing.T) {
@@ -697,5 +736,132 @@ func TestCBMetadata_ResetControlDocEpochsAndKeyPrefix(t *testing.T) {
 	tracked, ok := meta.getTrackedCas(2)
 	if !ok || !tracked.absent {
 		t.Fatalf("expected vb 2 tracked as absent after Clear, got (%+v, %v)", tracked, ok)
+	}
+}
+
+func TestCBMetadata_EpochFencedResetOutcomesAndCorruptedControlDoc(t *testing.T) {
+	restoreDocOps(t)
+	_ = setupCBMetadataStore(t)
+
+	cfg := &config.Dcp{
+		Metadata:   config.Metadata{Type: config.MetadataTypeCouchbase},
+		Checkpoint: config.Checkpoint{Timeout: time.Second},
+		Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "grp"}},
+	}
+	mc := &mockClient{GetNumVBucketsFunc: func() int { return 4 }}
+	m := NewCBMetadata(mc, cfg).(*cbMetadata)
+	ctx := context.Background()
+
+	// 1. Concurrent non-clear resets on overlapping vBucket: epoch 2 wins, delayed epoch 1 is fenced.
+	ep1, err := m.ReserveResetEpoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep2, err := m.ReserveResetEpoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc2 := models.NewEmptyCheckpointDocument("b1")
+	doc2.Checkpoint.VbUUID = 10
+	doc2.Checkpoint.SeqNo = 50
+	doc2.Checkpoint.Snapshot.StartSeqNo = 50
+	doc2.Checkpoint.Snapshot.EndSeqNo = 50
+	doc2.ResetEpoch = ep2
+	if out, sErr := m.SaveResetWithOutcome(ctx, map[uint16]*models.CheckpointDocument{0: doc2}, map[uint16]bool{0: true}, "b1", ep2); sErr != nil || len(out.Succeeded) != 1 {
+		t.Fatalf("epoch 2 save failed: out=%+v err=%v", out, sErr)
+	}
+	if _, pErr := m.PublishResetOutcome(ctx, ep2, models.CheckpointResetModeOffsets, []uint16{0}, []uint16{0}, false); pErr != nil {
+		t.Fatalf("epoch 2 publish failed: %v", pErr)
+	}
+
+	doc1 := models.NewEmptyCheckpointDocument("b1")
+	doc1.Checkpoint.VbUUID = 10
+	doc1.Checkpoint.SeqNo = 10
+	doc1.ResetEpoch = ep1
+	out1, sErr1 := m.SaveResetWithOutcome(ctx, map[uint16]*models.CheckpointDocument{0: doc1}, map[uint16]bool{0: true}, "b1", ep1)
+	if !errors.Is(sErr1, metadata.ErrCheckpointFenced) || len(out1.Attempted) != 0 || len(out1.Succeeded) != 0 {
+		t.Fatalf("expected epoch 1 fenced without attempting write, got out=%+v err=%v", out1, sErr1)
+	}
+	if _, cErr := m.ClearWithOutcome(ctx, []uint16{0}, ep1); !errors.Is(cErr, metadata.ErrCheckpointFenced) {
+		t.Fatalf("expected stale epoch 1 ClearWithOutcome fenced, got %v", cErr)
+	}
+	if _, pErr := m.PublishResetOutcome(ctx, ep1, models.CheckpointResetModeClear, []uint16{0}, []uint16{0}, false); !errors.Is(pErr, metadata.ErrCheckpointFenced) {
+		t.Fatalf("expected stale epoch 1 PublishResetOutcome fenced, got %v", pErr)
+	}
+	loaded, _, err := m.LoadContext(ctx, []uint16{0}, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := loaded.Load(0); got.Checkpoint.SeqNo != 50 || got.ResetEpoch != ep2 {
+		t.Fatalf("expected vb 0 preserved at seqNo=50 epoch=%d, got %+v", ep2, got)
+	}
+
+	// 2. Partial non-clear PublishResetOutcome preserves ClearVBuckets on failed vb.
+	ep3, _ := m.ReserveResetEpoch(ctx)
+	if _, err := m.PublishResetOutcome(ctx, ep3, models.CheckpointResetModeClear, []uint16{1, 2}, []uint16{1, 2}, false); err != nil {
+		t.Fatal(err)
+	}
+	ep4, _ := m.ReserveResetEpoch(ctx)
+	if _, err := m.PublishResetOutcome(ctx, ep4, models.CheckpointResetModeOffsets, []uint16{1, 2}, []uint16{1}, false); err != nil {
+		t.Fatal(err)
+	}
+	st, err := m.LoadResetState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Generation == "" {
+		t.Fatal("expected non-empty Generation UUID on created reset control doc")
+	}
+	if st.ClearEpochForVB(1) != 0 || st.ClearEpochForVB(2) != ep3 {
+		t.Fatalf("expected vb 1 clear pruned and vb 2 clear kept at %d, got vb1=%d vb2=%d", ep3, st.ClearEpochForVB(1), st.ClearEpochForVB(2))
+	}
+
+	// 3. Corrupted reset control doc wraps ErrCorruptedCheckpoint on LoadResetState and rotates Generation on replace.
+	oldGen := st.Generation
+	resetKey := getCheckpointResetID("grp")
+	if err := createDocumentFn(ctx, nil, "", "", resetKey, []byte("{corrupt"), helpers.JSONFlags, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.LoadResetState(ctx); !errors.Is(err, metadata.ErrCorruptedCheckpoint) {
+		t.Fatalf("expected ErrCorruptedCheckpoint for corrupt reset doc, got %v", err)
+	}
+	if _, err := m.ReserveResetEpoch(ctx); err != nil {
+		t.Fatalf("ReserveResetEpoch failed replacing corrupt doc: %v", err)
+	}
+	stNew, err := m.LoadResetState(ctx)
+	if err != nil || stNew.Generation == "" || stNew.Generation == oldGen {
+		t.Fatalf("expected new Generation after replacing corrupt doc, old=%q new=%+v err=%v", oldGen, stNew, err)
+	}
+
+	// 4. Atomic AddXattrsWithCas timeout after commit leaves real checkpoint (no empty shell doc).
+	if _, _, err := m.Load([]uint16{3}, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	origAddX := addXattrsWithCasFn
+	var timedOut atomic.Bool
+	addXattrsWithCasFn = func(c context.Context, a *gocbcore.Agent, sc, col string, id []byte, p string, val []byte, exp uint32) (gocbcore.Cas, error) {
+		cas, aErr := origAddX(c, a, sc, col, id, p, val, exp)
+		if bytes.HasSuffix(id, []byte(":3")) && timedOut.CompareAndSwap(false, true) {
+			return 0, context.DeadlineExceeded
+		}
+		return cas, aErr
+	}
+	d3 := models.NewEmptyCheckpointDocument("b1")
+	d3.Checkpoint.VbUUID = 77
+	d3.Checkpoint.SeqNo = 500
+	d3.Checkpoint.Snapshot.StartSeqNo = 500
+	d3.Checkpoint.Snapshot.EndSeqNo = 500
+	if err := m.Save(map[uint16]*models.CheckpointDocument{3: d3}, map[uint16]bool{3: true}, "b1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if err := m.Save(map[uint16]*models.CheckpointDocument{3: d3}, map[uint16]bool{3: true}, "b1"); !errors.Is(err, metadata.ErrCheckpointFenced) {
+		t.Fatalf("expected ErrCheckpointFenced on retry after ambiguous atomic create, got %v", err)
+	}
+	reloaded, _, err := m.Load([]uint16{3}, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reloaded.Load(3); got.Checkpoint.SeqNo != 500 || got.Checkpoint.VbUUID != 77 {
+		t.Fatalf("expected real checkpoint seqNo=500 persisted on atomic add timeout, got %+v", got)
 	}
 }

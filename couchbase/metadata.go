@@ -18,12 +18,15 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/memd"
+	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
 const (
 	defaultMetadataMaxConcurrency = 64
 	maxResetControlCasRetries     = 16
+	resetCasRetryBaseDelay        = 5 * time.Millisecond
+	maxResetCasRetryShift         = 5
 )
 
 type trackedCas struct {
@@ -92,6 +95,15 @@ func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffs
 	return s.saveInternal(context.Background(), state, dirtyOffsets, false)
 }
 
+func (s *cbMetadata) SaveContext(
+	ctx context.Context,
+	state map[uint16]*models.CheckpointDocument,
+	dirtyOffsets map[uint16]bool,
+	_ string,
+) error {
+	return s.saveInternal(ctx, state, dirtyOffsets, false)
+}
+
 func (s *cbMetadata) SaveReset(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, _ string) error {
 	return s.saveInternal(context.Background(), state, dirtyOffsets, true)
 }
@@ -103,6 +115,58 @@ func (s *cbMetadata) SaveResetContext(
 	_ string,
 ) error {
 	return s.saveInternal(ctx, state, dirtyOffsets, true)
+}
+
+func (s *cbMetadata) SaveResetWithOutcome(
+	parent context.Context,
+	state map[uint16]*models.CheckpointDocument,
+	dirtyOffsets map[uint16]bool,
+	_ string,
+	reservedEpoch uint64,
+) (metadata.ResetMutationResult, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, s.checkpointTimeout())
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		outcome metadata.ResetMutationResult
+		errs    []error
+	)
+	eg := &errgroup.Group{}
+	eg.SetLimit(s.maxConcurrency())
+
+	for vbID, doc := range state {
+		if !dirtyOffsets[vbID] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+			break
+		}
+		vb := vbID
+		d := doc
+		eg.Go(func() error {
+			attempted, err := s.saveVBucketResetOutcome(ctx, vb, d, reservedEpoch)
+			mu.Lock()
+			if attempted {
+				outcome.Attempted = append(outcome.Attempted, vb)
+			}
+			if err == nil {
+				outcome.Succeeded = append(outcome.Succeeded, vb)
+			} else {
+				errs = append(errs, err)
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	_ = eg.Wait()
+	return outcome, errors.Join(errs...)
 }
 
 func (s *cbMetadata) saveInternal(
@@ -200,6 +264,157 @@ func (s *cbMetadata) saveVBucketCheckpointWithMode(
 	return s.saveVBucketUnconditional(ctx, agent, id, vbID, payload)
 }
 
+func isSubdocAddUnsupportedErr(err error) bool {
+	var kvErr *gocbcore.KeyValueError
+	if !errors.As(err, &kvErr) {
+		return false
+	}
+	return kvErr.StatusCode == memd.StatusInvalidArgs ||
+		kvErr.StatusCode == memd.StatusNotSupported ||
+		kvErr.StatusCode == memd.StatusSubDocBadCombo ||
+		kvErr.StatusCode == memd.StatusSubDocXattrInvalidFlagCombo
+}
+
+func waitCasRetryBackoff(ctx context.Context, attempt int) bool {
+	delay := resetCasRetryBaseDelay << min(attempt, maxResetCasRetryShift)
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func existingDocResetEpoch(data []byte) uint64 {
+	var existing models.CheckpointDocument
+	if err := sonic.Unmarshal(data, &existing); err != nil {
+		return 0
+	}
+	return existing.ResetEpoch
+}
+
+func (s *cbMetadata) createXattrsFenced(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	id []byte,
+	vbID uint16,
+	payload []byte,
+) error {
+	newCas, err := addXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0)
+	if err == nil {
+		s.setTrackedCas(vbID, newCas)
+		return nil
+	}
+	if isDocumentExistsErr(err) {
+		return fmt.Errorf("%w: vbID %d created concurrently", metadata.ErrCheckpointFenced, vbID)
+	}
+	if !isSubdocAddUnsupportedErr(err) {
+		return err
+	}
+	// Defensive fallback for legacy KV servers rejecting XATTR-only SubdocDocFlagAddDoc.
+	addCas, addErr := addDocumentWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
+	if addErr != nil {
+		if isDocumentExistsErr(addErr) {
+			return fmt.Errorf("%w: vbID %d created concurrently", metadata.ErrCheckpointFenced, vbID)
+		}
+		return addErr
+	}
+	s.setTrackedCas(vbID, addCas)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	newCas, upErr := upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, addCas)
+	if upErr != nil {
+		if isCasMismatchErr(upErr) || isDocumentNotFoundErr(upErr) {
+			return fmt.Errorf("%w: vbID %d modified concurrently", metadata.ErrCheckpointFenced, vbID)
+		}
+		return upErr
+	}
+	s.setTrackedCas(vbID, newCas)
+	return nil
+}
+
+func (s *cbMetadata) saveVBucketResetOutcome(
+	ctx context.Context,
+	vbID uint16,
+	checkpointDocument *models.CheckpointDocument,
+	reservedEpoch uint64,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	agent := s.client.GetMetaAgent()
+	id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
+	payload, err := sonic.Marshal(checkpointDocument)
+	if err != nil {
+		return false, err
+	}
+	if reservedEpoch == 0 {
+		opErr := s.saveVBucketUnconditional(ctx, agent, id, vbID, payload)
+		return !errors.Is(opErr, errNilAgent), opErr
+	}
+
+	attempted := false
+	for attempt := range maxResetControlCasRetries {
+		if err := ctx.Err(); err != nil {
+			return attempted, err
+		}
+		didAttempt, done, opErr := s.trySaveVBucketAtEpoch(ctx, agent, id, vbID, payload, reservedEpoch)
+		if didAttempt {
+			attempted = true
+		}
+		if done {
+			return attempted, opErr
+		}
+		if !waitCasRetryBackoff(ctx, attempt) {
+			return attempted, ctx.Err()
+		}
+	}
+	return attempted, fmt.Errorf("%w: exceeded CAS retries resetting vbID %d", metadata.ErrCheckpointFenced, vbID)
+}
+
+func (s *cbMetadata) trySaveVBucketAtEpoch(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	id []byte,
+	vbID uint16,
+	payload []byte,
+	reservedEpoch uint64,
+) (bool, bool, error) {
+	data, cas, getErr := getXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name)
+	if getErr != nil {
+		if isDocumentNotFoundErr(getErr) {
+			addErr := s.createXattrsFenced(ctx, agent, id, vbID, payload)
+			if addErr == nil {
+				return true, true, nil
+			}
+			if errors.Is(addErr, metadata.ErrCheckpointFenced) || isDocumentExistsErr(addErr) {
+				return true, false, nil
+			}
+			return true, true, addErr
+		}
+		if !isCheckpointNotFoundErr(getErr) {
+			return false, true, getErr
+		}
+	} else if curEpoch := existingDocResetEpoch(data); curEpoch > reservedEpoch {
+		return false, true, fmt.Errorf(
+			"%w: vbID %d reset epoch %d supersedes %d",
+			metadata.ErrCheckpointFenced, vbID, curEpoch, reservedEpoch,
+		)
+	}
+	newCas, upErr := upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, cas)
+	if upErr == nil {
+		s.setTrackedCas(vbID, newCas)
+		return true, true, nil
+	}
+	if isCasMismatchErr(upErr) || isDocumentNotFoundErr(upErr) {
+		return true, false, nil
+	}
+	return true, true, upErr
+}
+
 func (s *cbMetadata) saveVBucketFenced(
 	ctx context.Context,
 	agent *gocbcore.Agent,
@@ -208,25 +423,11 @@ func (s *cbMetadata) saveVBucketFenced(
 	payload []byte,
 	tracked trackedCas,
 ) error {
-	cas := tracked.cas
 	if tracked.absent {
-		addCas, err := addDocumentWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, []byte{}, helpers.JSONFlags, 0)
-		if err != nil {
-			if isDocumentExistsErr(err) {
-				return fmt.Errorf("%w: vbID %d created concurrently", metadata.ErrCheckpointFenced, vbID)
-			}
-			return err
-		}
-		// Record addCas immediately so a transient XATTR upsert failure retries against
-		// the shell document we created instead of failing CmdAdd with StatusKeyExists.
-		s.setTrackedCas(vbID, addCas)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		cas = addCas
+		return s.createXattrsFenced(ctx, agent, id, vbID, payload)
 	}
 
-	newCas, err := upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, cas)
+	newCas, err := upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, tracked.cas)
 	if err != nil {
 		if isCasMismatchErr(err) || isDocumentNotFoundErr(err) {
 			return fmt.Errorf("%w: vbID %d modified concurrently", metadata.ErrCheckpointFenced, vbID)
@@ -245,7 +446,7 @@ func (s *cbMetadata) saveVBucketUnconditional(
 	payload []byte,
 ) error {
 	newCas, err := upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, 0)
-	if err != nil && isDocumentNotFoundErr(err) {
+	for retry := 0; retry < 3 && err != nil && isDocumentNotFoundErr(err); retry++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -254,12 +455,13 @@ func (s *cbMetadata) saveVBucketUnconditional(
 		if err == nil {
 			s.setTrackedCas(vbID, addCas)
 		}
-		if err == nil || isDocumentExistsErr(err) {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			newCas, err = upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, 0)
+		if err != nil && !isDocumentExistsErr(err) {
+			return err
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		newCas, err = upsertXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name, payload, 0, 0)
 	}
 	if err == nil {
 		s.setTrackedCas(vbID, newCas)
@@ -268,7 +470,7 @@ func (s *cbMetadata) saveVBucketUnconditional(
 }
 
 func isCheckpointNotFoundErr(err error) bool {
-	if errors.Is(err, gocbcore.ErrPathNotFound) {
+	if errors.Is(err, gocbcore.ErrPathNotFound) || errors.Is(err, gocbcore.ErrDocumentNotFound) {
 		return true
 	}
 	var kvErr *gocbcore.KeyValueError
@@ -280,11 +482,22 @@ func (s *cbMetadata) Load(
 	vbIds []uint16,
 	bucketUUID string,
 ) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	return s.LoadContext(context.Background(), vbIds, bucketUUID)
+}
+
+func (s *cbMetadata) LoadContext(
+	parent context.Context,
+	vbIds []uint16,
+	bucketUUID string,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	vBuckets := s.client.GetNumVBuckets()
 
-	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(vBuckets))
+	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(max(vBuckets, 0)))
 
-	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
+	ctx, cancel := context.WithTimeout(parent, s.checkpointTimeout())
 	defer cancel()
 
 	var exist atomic.Bool
@@ -400,6 +613,108 @@ func (s *cbMetadata) ClearContext(parent context.Context, vbIds []uint16) error 
 	return errors.Join(errs...)
 }
 
+func (s *cbMetadata) ClearWithOutcome(
+	parent context.Context,
+	vbIds []uint16,
+	reservedEpoch uint64,
+) (metadata.ResetMutationResult, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, s.checkpointTimeout())
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		outcome metadata.ResetMutationResult
+		errs    []error
+	)
+	eg := &errgroup.Group{}
+	eg.SetLimit(s.maxConcurrency())
+
+	for _, vbID := range vbIds {
+		if err := ctx.Err(); err != nil {
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+			break
+		}
+		vb := vbID
+		eg.Go(func() error {
+			attempted, succeeded, err := s.clearVBucketResetOutcome(ctx, vb, reservedEpoch)
+			mu.Lock()
+			if attempted {
+				outcome.Attempted = append(outcome.Attempted, vb)
+			}
+			if succeeded {
+				outcome.Succeeded = append(outcome.Succeeded, vb)
+			}
+			if err != nil {
+				errs = append(errs, err)
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	_ = eg.Wait()
+	return outcome, errors.Join(errs...)
+}
+
+func (s *cbMetadata) clearVBucketResetOutcome(
+	ctx context.Context,
+	vbID uint16,
+	reservedEpoch uint64,
+) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	agent := s.client.GetMetaAgent()
+	id := getCheckpointID(vbID, s.config.Dcp.Group.Name)
+	if reservedEpoch == 0 {
+		err := deleteDocumentFn(ctx, agent, s.scopeName, s.collectionName, id)
+		if err == nil || isCheckpointNotFoundErr(err) {
+			s.setTrackedAbsent(vbID)
+			return true, true, nil
+		}
+		return !errors.Is(err, errNilAgent), false, err
+	}
+
+	attempted := false
+	for attempt := range maxResetControlCasRetries {
+		if err := ctx.Err(); err != nil {
+			return attempted, false, err
+		}
+		data, cas, getErr := getXattrsWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, helpers.Name)
+		if getErr != nil {
+			if isDocumentNotFoundErr(getErr) {
+				s.setTrackedAbsent(vbID)
+				return true, true, nil
+			}
+			if !isCheckpointNotFoundErr(getErr) {
+				return attempted, false, getErr
+			}
+		} else if curEpoch := existingDocResetEpoch(data); curEpoch > reservedEpoch {
+			return attempted, false, fmt.Errorf(
+				"%w: vbID %d reset epoch %d supersedes %d",
+				metadata.ErrCheckpointFenced, vbID, curEpoch, reservedEpoch,
+			)
+		}
+		attempted = true
+		delErr := deleteDocumentWithCasFn(ctx, agent, s.scopeName, s.collectionName, id, cas)
+		if delErr == nil || isCheckpointNotFoundErr(delErr) {
+			s.setTrackedAbsent(vbID)
+			return true, true, nil
+		}
+		if !isCasMismatchErr(delErr) {
+			return true, false, delErr
+		}
+		if !waitCasRetryBackoff(ctx, attempt) {
+			return true, false, ctx.Err()
+		}
+	}
+	return attempted, false, fmt.Errorf("%w: exceeded CAS retries clearing vbID %d", metadata.ErrCheckpointFenced, vbID)
+}
+
 func (s *cbMetadata) LoadResetState(ctx context.Context) (*models.CheckpointResetState, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -417,7 +732,7 @@ func (s *cbMetadata) LoadResetState(ctx context.Context) (*models.CheckpointRese
 	}
 	var state models.CheckpointResetState
 	if err := sonic.Unmarshal(res.Value, &state); err != nil {
-		return nil, fmt.Errorf("unmarshal checkpoint reset state: %w", err)
+		return nil, fmt.Errorf("%w: unmarshal checkpoint reset state: %w", metadata.ErrCorruptedCheckpoint, err)
 	}
 	return &state, nil
 }
@@ -430,20 +745,28 @@ func (s *cbMetadata) ReserveResetEpoch(ctx context.Context) (uint64, error) {
 	})
 }
 
-func isResetSupersededByClear(
+func isVBSuperseded(state *models.CheckpointResetState, reservedEpoch uint64, vb uint16) bool {
+	return state.TargetEpochForVB(vb) > reservedEpoch || state.ClearEpochForVB(vb) > reservedEpoch
+}
+
+func isResetSuperseded(
 	state *models.CheckpointResetState,
 	reservedEpoch uint64,
-	mode string,
 	vbIDs []uint16,
 	allVBuckets bool,
 ) bool {
-	if state == nil || mode == models.CheckpointResetModeClear {
+	if state == nil || reservedEpoch == 0 {
 		return false
 	}
-	if state.ClearAllEpoch > reservedEpoch {
+	if state.AllEpoch > reservedEpoch || state.ClearAllEpoch > reservedEpoch {
 		return true
 	}
 	if allVBuckets {
+		for _, ep := range state.VBuckets {
+			if ep > reservedEpoch {
+				return true
+			}
+		}
 		for _, ep := range state.ClearVBuckets {
 			if ep > reservedEpoch {
 				return true
@@ -452,7 +775,7 @@ func isResetSupersededByClear(
 		return false
 	}
 	for _, vb := range vbIDs {
-		if state.ClearEpochForVB(vb) > reservedEpoch {
+		if isVBSuperseded(state, reservedEpoch, vb) {
 			return true
 		}
 	}
@@ -466,17 +789,29 @@ func (s *cbMetadata) PublishResetEpoch(
 	vbIDs []uint16,
 	allVBuckets bool,
 ) (uint64, error) {
+	return s.PublishResetOutcome(ctx, reservedEpoch, mode, vbIDs, vbIDs, allVBuckets)
+}
+
+func (s *cbMetadata) PublishResetOutcome(
+	ctx context.Context,
+	reservedEpoch uint64,
+	mode string,
+	attempted []uint16,
+	succeeded []uint16,
+	allSucceeded bool,
+) (uint64, error) {
 	superseded := false
 	published, err := s.mutateResetState(ctx, func(state *models.CheckpointResetState) uint64 {
-		superseded = isResetSupersededByClear(state, reservedEpoch, mode, vbIDs, allVBuckets)
-		return applyPublishedResetState(state, reservedEpoch, mode, vbIDs, allVBuckets)
+		superseded = isResetSuperseded(state, reservedEpoch, attempted, allSucceeded) ||
+			isResetSuperseded(state, reservedEpoch, succeeded, allSucceeded)
+		return applyPublishedResetOutcome(state, reservedEpoch, mode, attempted, succeeded, allSucceeded)
 	})
 	if err != nil {
 		return 0, err
 	}
 	if superseded {
 		return published, fmt.Errorf(
-			"%w: checkpoint reset epoch %d superseded by newer clear reset",
+			"%w: checkpoint reset epoch %d superseded by newer reset",
 			metadata.ErrCheckpointFenced, reservedEpoch,
 		)
 	}
@@ -493,7 +828,7 @@ func (s *cbMetadata) mutateResetState(
 	id := getCheckpointResetID(s.config.Dcp.Group.Name)
 	agent := s.client.GetMetaAgent()
 
-	for range maxResetControlCasRetries {
+	for attempt := range maxResetControlCasRetries {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
@@ -502,53 +837,87 @@ func (s *cbMetadata) mutateResetState(
 			if !isDocumentNotFoundErr(err) {
 				return 0, err
 			}
-			state := &models.CheckpointResetState{}
-			val := mutateFn(state)
-			payload, mErr := sonic.Marshal(state)
-			if mErr != nil {
-				return 0, mErr
+			val, done, addErr := s.addNewResetState(ctx, agent, id, mutateFn)
+			if done {
+				return val, addErr
 			}
-			_, addErr := addDocumentWithCasFn(
-				ctx, agent, s.scopeName, s.collectionName, id, payload, helpers.JSONFlags, 0,
-			)
-			if addErr != nil {
-				if isDocumentExistsErr(addErr) {
-					continue
-				}
-				return 0, addErr
+			if !waitCasRetryBackoff(ctx, attempt) {
+				return 0, ctx.Err()
 			}
-			return val, nil
+			continue
 		}
 
-		state := &models.CheckpointResetState{}
-		if res != nil && len(res.Value) > 0 {
-			if uErr := sonic.Unmarshal(res.Value, state); uErr != nil {
-				logger.Log.Warn("corrupted checkpoint reset state document, replacing", "key", string(id), "error", uErr)
-				state = &models.CheckpointResetState{}
-			}
+		val, done, repErr := s.replaceResetState(ctx, agent, id, res, mutateFn)
+		if done {
+			return val, repErr
 		}
-		val := mutateFn(state)
-		payload, mErr := sonic.Marshal(state)
-		if mErr != nil {
-			return 0, mErr
+		if !waitCasRetryBackoff(ctx, attempt) {
+			return 0, ctx.Err()
 		}
-		var docCas gocbcore.Cas
-		if res != nil {
-			docCas = res.Cas
-		}
-		_, repErr := replaceDocumentWithCasFn(
-			ctx, agent, s.scopeName, s.collectionName, id, payload, helpers.JSONFlags, 0, docCas,
-		)
-		if repErr != nil {
-			if isCasMismatchErr(repErr) || isDocumentNotFoundErr(repErr) {
-				continue
-			}
-			return 0, repErr
-		}
-		return val, nil
 	}
 
 	return 0, errors.New("exceeded CAS retries updating checkpoint reset state")
+}
+
+func (s *cbMetadata) addNewResetState(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	id []byte,
+	mutateFn func(state *models.CheckpointResetState) uint64,
+) (uint64, bool, error) {
+	state := &models.CheckpointResetState{Generation: uuid.NewString()}
+	val := mutateFn(state)
+	payload, mErr := sonic.Marshal(state)
+	if mErr != nil {
+		return 0, true, mErr
+	}
+	_, addErr := addDocumentWithCasFn(
+		ctx, agent, s.scopeName, s.collectionName, id, payload, helpers.JSONFlags, 0,
+	)
+	if addErr != nil {
+		if isDocumentExistsErr(addErr) {
+			return 0, false, nil
+		}
+		return 0, true, addErr
+	}
+	return val, true, nil
+}
+
+func (s *cbMetadata) replaceResetState(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	id []byte,
+	res *gocbcore.GetResult,
+	mutateFn func(state *models.CheckpointResetState) uint64,
+) (uint64, bool, error) {
+	state := &models.CheckpointResetState{}
+	if res != nil && len(res.Value) > 0 {
+		if uErr := sonic.Unmarshal(res.Value, state); uErr != nil {
+			logger.Log.Warn("corrupted checkpoint reset state document, replacing", "key", string(id), "error", uErr)
+			state = &models.CheckpointResetState{Generation: uuid.NewString()}
+		}
+	} else {
+		state.Generation = uuid.NewString()
+	}
+	val := mutateFn(state)
+	payload, mErr := sonic.Marshal(state)
+	if mErr != nil {
+		return 0, true, mErr
+	}
+	var docCas gocbcore.Cas
+	if res != nil {
+		docCas = res.Cas
+	}
+	_, repErr := replaceDocumentWithCasFn(
+		ctx, agent, s.scopeName, s.collectionName, id, payload, helpers.JSONFlags, 0, docCas,
+	)
+	if repErr != nil {
+		if isCasMismatchErr(repErr) || isDocumentNotFoundErr(repErr) {
+			return 0, false, nil
+		}
+		return 0, true, repErr
+	}
+	return val, true, nil
 }
 
 func pruneClearVBuckets(state *models.CheckpointResetState, threshold uint64) {
@@ -562,23 +931,17 @@ func pruneClearVBuckets(state *models.CheckpointResetState, threshold uint64) {
 	}
 }
 
-func applyPublishedResetState(
+func applyPublishedResetOutcome(
 	state *models.CheckpointResetState,
 	reservedEpoch uint64,
 	mode string,
-	vbIDs []uint16,
-	allVBuckets bool,
+	attempted []uint16,
+	succeeded []uint16,
+	allSucceeded bool,
 ) uint64 {
-	publishEpoch := reservedEpoch
-	if publishEpoch <= state.Epoch {
-		publishEpoch = state.Epoch + 1
-	}
-	state.Epoch = publishEpoch
-	if state.NextEpoch < publishEpoch {
-		state.NextEpoch = publishEpoch
-	}
 	isClear := mode == models.CheckpointResetModeClear
-	if allVBuckets {
+	if allSucceeded && !isResetSuperseded(state, reservedEpoch, succeeded, true) {
+		publishEpoch := nextPublishEpoch(state, reservedEpoch)
 		state.AllEpoch = publishEpoch
 		state.VBuckets = nil
 		if isClear {
@@ -592,30 +955,71 @@ func applyPublishedResetState(
 		return publishEpoch
 	}
 
-	if state.VBuckets == nil {
-		state.VBuckets = make(map[uint16]uint64, len(vbIDs))
+	activeAttempted := filterUnsupersededVBs(state, reservedEpoch, attempted)
+	activeSucceeded := filterUnsupersededVBs(state, reservedEpoch, succeeded)
+	if len(activeAttempted) == 0 && len(activeSucceeded) == 0 {
+		return state.Epoch
 	}
-	for _, vb := range vbIDs {
+
+	publishEpoch := nextPublishEpoch(state, reservedEpoch)
+	if state.VBuckets == nil {
+		state.VBuckets = make(map[uint16]uint64, len(activeAttempted)+len(activeSucceeded))
+	}
+	for _, vb := range activeAttempted {
 		if publishEpoch > state.VBuckets[vb] {
 			state.VBuckets[vb] = publishEpoch
 		}
-		if isClear {
-			if reservedEpoch > state.ClearAllEpoch {
-				if state.ClearVBuckets == nil {
-					state.ClearVBuckets = make(map[uint16]uint64, len(vbIDs))
-				}
-				if reservedEpoch > state.ClearVBuckets[vb] {
-					state.ClearVBuckets[vb] = reservedEpoch
-				}
-			}
-		} else if ep, ok := state.ClearVBuckets[vb]; ok && ep <= reservedEpoch {
-			delete(state.ClearVBuckets, vb)
+	}
+	for _, vb := range activeSucceeded {
+		if publishEpoch > state.VBuckets[vb] {
+			state.VBuckets[vb] = publishEpoch
 		}
+		applySucceededClearState(state, vb, reservedEpoch, isClear)
 	}
 	if len(state.ClearVBuckets) == 0 {
 		state.ClearVBuckets = nil
 	}
 	return publishEpoch
+}
+
+func nextPublishEpoch(state *models.CheckpointResetState, reservedEpoch uint64) uint64 {
+	publishEpoch := reservedEpoch
+	if publishEpoch <= state.Epoch {
+		publishEpoch = state.Epoch + 1
+	}
+	state.Epoch = publishEpoch
+	if state.NextEpoch < publishEpoch {
+		state.NextEpoch = publishEpoch
+	}
+	return publishEpoch
+}
+
+func filterUnsupersededVBs(state *models.CheckpointResetState, reservedEpoch uint64, vbIDs []uint16) []uint16 {
+	if len(vbIDs) == 0 {
+		return nil
+	}
+	out := make([]uint16, 0, len(vbIDs))
+	for _, vb := range vbIDs {
+		if reservedEpoch == 0 || !isVBSuperseded(state, reservedEpoch, vb) {
+			out = append(out, vb)
+		}
+	}
+	return out
+}
+
+func applySucceededClearState(state *models.CheckpointResetState, vb uint16, reservedEpoch uint64, isClear bool) {
+	if isClear {
+		if reservedEpoch > state.ClearAllEpoch {
+			if state.ClearVBuckets == nil {
+				state.ClearVBuckets = make(map[uint16]uint64)
+			}
+			if reservedEpoch > state.ClearVBuckets[vb] {
+				state.ClearVBuckets[vb] = reservedEpoch
+			}
+		}
+	} else if ep, ok := state.ClearVBuckets[vb]; ok && ep <= reservedEpoch {
+		delete(state.ClearVBuckets, vb)
+	}
 }
 
 func NewCBMetadata(client Client, config *config.Dcp) metadata.Metadata {

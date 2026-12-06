@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -116,15 +117,27 @@ func TestFileMetadata_RebalanceCorruptAndWriteError(t *testing.T) {
 		t.Fatal("expected error loading corrupted JSON checkpoint file")
 	}
 
-	// Write error in non-existent directory is returned (not swallowed).
+	// Missing parent directories are created automatically on Save.
+	nestedPath := filepath.Join(dir, "no-such-dir", "cp.json")
+	nestedMeta := NewFSMetadata(&config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: nestedPath},
+		},
+	}, 2)
+	if err := nestedMeta.Save(map[uint16]*models.CheckpointDocument{}, map[uint16]bool{}, "u"); err != nil {
+		t.Fatalf("expected Save to create missing parent dir, got %v", err)
+	}
+
+	// Write error when parent path is a regular file is returned (not swallowed).
 	badMeta := NewFSMetadata(&config.Dcp{
 		Metadata: config.Metadata{
 			Type:   config.MetadataTypeFile,
-			Config: map[string]string{config.FileMetadataFileNameConfig: filepath.Join(dir, "no-such-dir", "cp.json")},
+			Config: map[string]string{config.FileMetadataFileNameConfig: filepath.Join(nestedPath, "cp.json")},
 		},
 	}, 2)
 	if err := badMeta.Save(map[uint16]*models.CheckpointDocument{}, map[uint16]bool{}, "u"); err == nil {
-		t.Fatal("expected error saving to non-existent directory")
+		t.Fatal("expected error saving under a non-directory parent path")
 	}
 }
 
@@ -357,5 +370,122 @@ func TestFileMetadata_SyncDirAndSaveClearErrorBranches(t *testing.T) {
 	}
 	if _, exist, err := mNull.Load([]uint16{0, 1}, "u"); err != nil || !exist {
 		t.Fatalf("expected Save(nil) to write reloadable empty object, exist=%v err=%v", exist, err)
+	}
+}
+
+type fakeResetStateMeta struct {
+	Metadata
+}
+
+func (f *fakeResetStateMeta) LoadResetState(_ context.Context) (*models.CheckpointResetState, error) {
+	return &models.CheckpointResetState{Epoch: 7}, nil
+}
+
+func TestFileMetadata_SymlinkAtomicUpdateAndReadWrapper(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "pvc")
+	targetPath := filepath.Join(realDir, "cp.json")
+	linkPath := filepath.Join(dir, "cp-link.json")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	m := NewFSMetadata(&config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: linkPath},
+		},
+	}, 4)
+	if err := m.Save(map[uint16]*models.CheckpointDocument{
+		0: models.NewEmptyCheckpointDocument("b1"),
+	}, map[uint16]bool{0: true}, "b1"); err != nil {
+		t.Fatalf("Save via dangling symlink failed: %v", err)
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink preserved after Save, info=%v err=%v", info, err)
+	}
+	if _, err := os.Stat(targetPath); err != nil {
+		t.Fatalf("expected target file created through symlink, err=%v", err)
+	}
+
+	// Concurrent atomic Update calls preserve both updates without clobbering.
+	updater := m.(*fileMetadata)
+	errCh := make(chan error, 2)
+	for _, vb := range []uint16{1, 2} {
+		vbID := vb
+		go func() {
+			errCh <- updater.Update(func(
+				existing map[uint16]*models.CheckpointDocument,
+				_ bool,
+			) (map[uint16]*models.CheckpointDocument, bool, error) {
+				if existing == nil {
+					existing = map[uint16]*models.CheckpointDocument{}
+				}
+				doc := models.NewEmptyCheckpointDocument("b1")
+				doc.Checkpoint.SeqNo = uint64(vbID) * 10
+				existing[vbID] = doc
+				return existing, false, nil
+			})
+		}()
+	}
+	for range 2 {
+		if uErr := <-errCh; uErr != nil {
+			t.Fatalf("Update failed: %v", uErr)
+		}
+	}
+	all, exists, err := updater.LoadAll()
+	if err != nil || !exists || len(all) != 3 {
+		t.Fatalf("expected all 3 vBuckets persisted, exists=%v len=%d err=%v", exists, len(all), err)
+	}
+
+	// LoadAll filters nil entries.
+	if err := os.WriteFile(targetPath, []byte(`{"0":null,"1":{"bucketUUID":"b1","checkpoint":{"seqNo":5,"vbUUID":1,"snapshot":{"startSeqNo":5,"endSeqNo":5}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	filtered, exists, err := updater.LoadAll()
+	if err != nil || !exists || len(filtered) != 1 || filtered[1] == nil {
+		t.Fatalf("expected LoadAll to filter nil entries, got %+v (exists=%v err=%v)", filtered, exists, err)
+	}
+
+	// Clear removes target file while keeping symlink intact.
+	if err := m.Clear([]uint16{1}); err != nil {
+		t.Fatalf("Clear via symlink failed: %v", err)
+	}
+	if info, err := os.Lstat(linkPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink preserved after Clear, info=%v err=%v", info, err)
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected symlink target removed by Clear, err=%v", err)
+	}
+
+	// Negative vBuckets does not panic on file or noop metadata.
+	negFS := NewFSMetadata(&config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: filepath.Join(dir, "neg.json")},
+		},
+	}, -5)
+	if _, _, err := negFS.Load([]uint16{0}, "u"); err != nil {
+		t.Fatalf("negative vBuckets file Load failed: %v", err)
+	}
+	negNoop := NewNoopMetadata(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, -5)
+	if _, _, err := negNoop.Load([]uint16{0}, "u"); err != nil {
+		t.Fatalf("negative vBuckets noop Load failed: %v", err)
+	}
+
+	// NewReadMetadata exposes ResetStateReader only when wrapped backend implements it.
+	roFile := NewReadMetadata(m)
+	if _, ok := roFile.(ResetStateReader); ok {
+		t.Fatal("readMetadata wrapping fileMetadata must not implement ResetStateReader")
+	}
+	if dom, ok := roFile.(DirtyOnlyMetadata); !ok || !dom.SupportsDirtyOnlySave() {
+		t.Fatal("readMetadata must report SupportsDirtyOnlySave()=true")
+	}
+	roReset := NewReadMetadata(&fakeResetStateMeta{Metadata: m})
+	if r, ok := roReset.(ResetStateReader); !ok {
+		t.Fatal("readMetadata wrapping ResetStateReader must implement ResetStateReader")
+	} else if st, err := r.LoadResetState(context.Background()); err != nil || st == nil || st.Epoch != 7 {
+		t.Fatalf("unexpected LoadResetState: st=%+v err=%v", st, err)
 	}
 }

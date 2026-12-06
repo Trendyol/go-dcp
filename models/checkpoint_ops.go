@@ -41,6 +41,7 @@ type CheckpointResetResult struct {
 type CheckpointResetState struct {
 	VBuckets      map[uint16]uint64 `json:"vBuckets,omitempty"`
 	ClearVBuckets map[uint16]uint64 `json:"clearVBuckets,omitempty"`
+	Generation    string            `json:"generation,omitempty"`
 	Epoch         uint64            `json:"epoch"`
 	NextEpoch     uint64            `json:"nextEpoch,omitempty"`
 	AllEpoch      uint64            `json:"allEpoch,omitempty"`

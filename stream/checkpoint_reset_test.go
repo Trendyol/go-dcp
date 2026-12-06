@@ -3,9 +3,11 @@ package stream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -698,11 +700,11 @@ func TestResetCheckpoints_ValidationCorruptionContextAndWatchGuards(t *testing.T
 	// 3. Partial fileMetadata reset returns LoadAll errors instead of wiping untouched vBuckets.
 	wantErr := errors.New("disk read failed")
 	wrappedMeta := &errLoadAllMetadata{Metadata: fsMeta, loadErr: wantErr}
-	if err := clearResetDocs(context.Background(), wrappedMeta, []uint16{0}, true, ""); !errors.Is(err, wantErr) {
+	if _, err := clearResetDocs(context.Background(), wrappedMeta, []uint16{0}, true, "", 0); !errors.Is(err, wantErr) {
 		t.Fatalf("clearResetDocs expected %v, got %v", wantErr, err)
 	}
 	docs := map[uint16]*models.CheckpointDocument{0: models.NewEmptyCheckpointDocument("")}
-	if err := saveResetDocs(context.Background(), wrappedMeta, docs, []uint16{0}, 2, ""); !errors.Is(err, wantErr) {
+	if _, err := saveResetDocs(context.Background(), wrappedMeta, docs, []uint16{0}, 2, "", 0); !errors.Is(err, wantErr) {
 		t.Fatalf("saveResetDocs expected %v, got %v", wantErr, err)
 	}
 
@@ -748,4 +750,148 @@ func TestResetCheckpoints_ValidationCorruptionContextAndWatchGuards(t *testing.T
 	if !st.rebalancePending {
 		t.Fatal("expected rebalancePending=true when no timer/barrier cancel is active")
 	}
+}
+
+type failingOutcomeCoordinator struct {
+	metadata.Metadata
+	reserveEpoch uint64
+	clearErr     error
+	saveErr      error
+	publishCalls atomic.Int32
+	loadStateErr error
+	state        *models.CheckpointResetState
+}
+
+func (f *failingOutcomeCoordinator) SupportsDirtyOnlySave() bool { return true }
+func (f *failingOutcomeCoordinator) LoadResetState(_ context.Context) (*models.CheckpointResetState, error) {
+	return f.state, f.loadStateErr
+}
+
+func (f *failingOutcomeCoordinator) ReserveResetEpoch(_ context.Context) (uint64, error) {
+	f.reserveEpoch++
+	return f.reserveEpoch, nil
+}
+
+func (f *failingOutcomeCoordinator) PublishResetEpoch(_ context.Context, reserved uint64, _ string, _ []uint16, _ bool) (uint64, error) {
+	f.publishCalls.Add(1)
+	return reserved, nil
+}
+
+func (f *failingOutcomeCoordinator) PublishResetOutcome(_ context.Context, reserved uint64, _ string, _, _ []uint16, _ bool) (uint64, error) {
+	f.publishCalls.Add(1)
+	return reserved, nil
+}
+
+func (f *failingOutcomeCoordinator) SaveReset(_ map[uint16]*models.CheckpointDocument, _ map[uint16]bool, _ string) error {
+	return f.saveErr
+}
+
+func (f *failingOutcomeCoordinator) SaveResetWithOutcome(
+	_ context.Context,
+	_ map[uint16]*models.CheckpointDocument,
+	_ map[uint16]bool,
+	_ string,
+	_ uint64,
+) (metadata.ResetMutationResult, error) {
+	return metadata.ResetMutationResult{}, f.saveErr
+}
+
+func (f *failingOutcomeCoordinator) ClearWithOutcome(_ context.Context, _ []uint16, _ uint64) (metadata.ResetMutationResult, error) {
+	return metadata.ResetMutationResult{}, f.clearErr
+}
+
+func TestResetCheckpoints_NoPublishOnZeroAttemptValidationGenerationAndSafeReopen(t *testing.T) {
+	// 1. Failed clear / non-clear with zero attempted vBuckets must NOT publish reset epoch.
+	fc := &failingOutcomeCoordinator{clearErr: errors.New("kv down"), saveErr: errors.New("kv down")}
+	if _, err := ResetCheckpoints(context.Background(), &fakeCheckpointClient{numVBuckets: 2}, fc, &config.Dcp{}, models.CheckpointResetRequest{
+		Mode:        models.CheckpointResetModeClear,
+		AllVBuckets: true,
+	}); err == nil {
+		t.Fatal("expected clear error")
+	}
+	if fc.publishCalls.Load() != 0 {
+		t.Fatalf("expected 0 PublishReset calls on zero-attempt failed clear, got %d", fc.publishCalls.Load())
+	}
+
+	// 2. Read-only wrapper is rejected even if cfg.Metadata.ReadOnly is false.
+	ro := metadata.NewReadMetadata(metadata.NewNoopMetadata(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, 2))
+	if _, err := ResetCheckpoints(context.Background(), nil, ro, &config.Dcp{}, models.CheckpointResetRequest{
+		Mode:     models.CheckpointResetModeClear,
+		VBuckets: []uint16{0},
+	}); !errors.Is(err, ErrReadOnlyMetadata) {
+		t.Fatalf("expected ErrReadOnlyMetadata for NewReadMetadata wrapper, got %v", err)
+	}
+
+	// 3. resetPublishContext caps deadline to 5s when parent is already canceled.
+	cxlCtx, cxl := context.WithCancel(context.Background())
+	cxl()
+	pubCtx, pubCancel := resetPublishContext(cxlCtx, &config.Dcp{Checkpoint: config.Checkpoint{Timeout: time.Minute}})
+	defer pubCancel()
+	if dl, ok := pubCtx.Deadline(); !ok || time.Until(dl) > 6*time.Second {
+		t.Fatalf("expected canceled resetPublishContext capped to ~5s, got ok=%v remaining=%v", ok, time.Until(dl))
+	}
+
+	// 4. validateResetOffset rejects SeqNo > EndSeqNo and StartSeqNo > 0 with EndSeqNo == 0.
+	if err := validateResetOffset(0, models.CheckpointResetOffset{SeqNo: 50, StartSeqNo: 10, EndSeqNo: 20}); !errors.Is(err, ErrInvalidCheckpointReset) {
+		t.Fatalf("expected ErrInvalidCheckpointReset for SeqNo > EndSeqNo, got %v", err)
+	}
+	if err := validateResetOffset(0, models.CheckpointResetOffset{SeqNo: 15, StartSeqNo: 10, EndSeqNo: 0}); !errors.Is(err, ErrInvalidCheckpointReset) {
+		t.Fatalf("expected ErrInvalidCheckpointReset for StartSeqNo > 0 && EndSeqNo == 0, got %v", err)
+	}
+
+	// 5. buildResetDocsLatest / buildResetDocsOffsets reject zero vbUUID from failover logs.
+	seqMap := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqMap.Store(0, 10)
+	zeroUUIDClient := &fakeCheckpointClient{
+		numVBuckets:  2,
+		seqNos:       seqMap,
+		failoverLogs: map[uint16][]gocbcore.FailoverEntry{0: {{VbUUID: 0}}},
+	}
+	if _, err := buildResetDocsLatest(context.Background(), &checkpoint{client: zeroUUIDClient, config: &config.Dcp{}}, []uint16{0}, ""); err == nil {
+		t.Fatal("expected buildResetDocsLatest to reject zero vbUUID when seqNo > 0")
+	}
+	if _, err := buildResetDocsOffsets(context.Background(), &checkpoint{client: zeroUUIDClient, config: &config.Dcp{}}, []uint16{0}, map[uint16]models.CheckpointResetOffset{
+		0: {SeqNo: 10},
+	}, ""); err == nil {
+		t.Fatal("expected buildResetDocsOffsets to reject zero vbUUID when seqNo > 0")
+	}
+
+	// 6. Corrupted reset control doc honors RollbackToZeroWhenCorrupted instead of panicking.
+	corruptReader := &failingOutcomeCoordinator{loadStateErr: fmt.Errorf("%w: bad json", metadata.ErrCorruptedCheckpoint)}
+	cpCorrupt := &checkpoint{
+		metadata: corruptReader,
+		config:   &config.Dcp{Checkpoint: config.Checkpoint{RollbackToZeroWhenCorrupted: true}},
+	}
+	if rs, canceled := cpCorrupt.loadResetStateBeforeLoad(context.Background()); rs != nil || canceled {
+		t.Fatalf("expected nil reset state under RollbackToZeroWhenCorrupted, got rs=%+v canceled=%v", rs, canceled)
+	}
+
+	// 7. isResetGenerationChanged detects recreated control doc even when Epoch regresses.
+	if !isResetGenerationChanged(&models.CheckpointResetState{Generation: "gen-2", Epoch: 1}, "gen-1", 10) {
+		t.Fatal("expected generation change detected on regressed epoch")
+	}
+	if isResetGenerationChanged(&models.CheckpointResetState{Generation: "gen-1", Epoch: 1}, "", 0) {
+		t.Fatal("initial generation adoption at epoch 0 should not be treated as recreation")
+	}
+
+	// 8. finishLiveResetLocked recovers reopen panic and sets resetReopenPending without crashing.
+	st := &stream{
+		config:       &config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}},
+		metadata:     metadata.NewNoopMetadata(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, 2),
+		closedCh:     make(chan struct{}),
+		eventHandler: models.DefaultEventHandler,
+	}
+	st.resetWatchInterval = time.Hour
+	res := &models.CheckpointResetResult{Mode: models.CheckpointResetModeClear}
+	// vBucketDiscovery is nil so openLockedForEpoch panics; finishLiveResetLocked must recover it cleanly.
+	rErr := st.finishLiveResetLocked(true, res, nil)
+	if rErr == nil {
+		t.Fatal("expected reopen error when openLockedForEpoch panicked")
+	}
+	if !st.resetReopenPending.Load() || res.Reopened {
+		t.Fatalf("expected resetReopenPending=true and Reopened=false, got pending=%v reopened=%v", st.resetReopenPending.Load(), res.Reopened)
+	}
+	st.closed.Store(true)
+	close(st.closedCh)
+	st.stopResetWatcher()
 }

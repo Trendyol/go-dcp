@@ -57,9 +57,11 @@ func EventOffsetFromOffset(off *Offset) EventOffset {
 // and pass &token to EventAcknowledger.Ack once processing completes.
 type AckToken struct {
 	offset        EventOffset
+	epoch         uint64
 	valid         uint32
 	vbID          uint16
 	inOSOSnapshot bool
+	hasEpoch      bool
 }
 
 // NewAckToken constructs an active AckToken for internal/testing use.
@@ -72,6 +74,20 @@ func NewAckToken(vbID uint16, offset EventOffset, inOSOSnapshot bool) AckToken {
 	}
 }
 
+// NewAckTokenWithEpoch constructs an active AckToken bound to a specific
+// pending-ack slot epoch so stale pre-reset/pre-reopen acks cannot match
+// replayed events sharing the same (VbUUID, SeqNo).
+func NewAckTokenWithEpoch(vbID uint16, offset EventOffset, inOSOSnapshot bool, epoch uint64) AckToken {
+	return AckToken{
+		offset:        offset,
+		epoch:         epoch,
+		valid:         1,
+		vbID:          vbID,
+		inOSOSnapshot: inOSOSnapshot,
+		hasEpoch:      true,
+	}
+}
+
 // Valid reports whether this token has not yet been acknowledged.
 func (t *AckToken) Valid() bool {
 	return t != nil && atomic.LoadUint32(&t.valid) == 1
@@ -80,10 +96,24 @@ func (t *AckToken) Valid() bool {
 // Consume atomically marks the token as consumed and returns its coordinates.
 // Calling Consume more than once on the same token returns ok=false.
 func (t *AckToken) Consume() (vbID uint16, offset EventOffset, inOSOSnapshot bool, ok bool) {
+	vbID, offset, inOSOSnapshot, _, _, ok = t.ConsumeWithEpoch()
+	return vbID, offset, inOSOSnapshot, ok
+}
+
+// ConsumeWithEpoch atomically marks the token as consumed and returns its
+// coordinates along with its optional pending-ack epoch.
+func (t *AckToken) ConsumeWithEpoch() (
+	vbID uint16,
+	offset EventOffset,
+	inOSOSnapshot bool,
+	epoch uint64,
+	hasEpoch bool,
+	ok bool,
+) {
 	if t == nil || !atomic.CompareAndSwapUint32(&t.valid, 1, 0) {
-		return 0, EventOffset{}, false, false
+		return 0, EventOffset{}, false, 0, false, false
 	}
-	return t.vbID, t.offset, t.inOSOSnapshot, true
+	return t.vbID, t.offset, t.inOSOSnapshot, t.epoch, t.hasEpoch, true
 }
 
 // EventAcknowledger delivers deferred acknowledgments and manual checkpoint
@@ -106,7 +136,9 @@ type MutationEvent struct {
 	ScopeName      string
 	CollectionName string
 	xattrRaw       []byte
+	ackEpoch       uint64
 	inOSOSnapshot  bool
+	hasAckEpoch    bool
 }
 
 func (e *MutationEvent) IsCreated() bool {
@@ -149,8 +181,17 @@ func (e *MutationEvent) SetInOSOSnapshot(inOSO bool) {
 	e.inOSOSnapshot = inOSO
 }
 
+// SetAckEpoch binds the pending-ack epoch active at event delivery time (internal use).
+func (e *MutationEvent) SetAckEpoch(epoch uint64) {
+	e.ackEpoch = epoch
+	e.hasAckEpoch = true
+}
+
 // AckToken returns a value token for deferred acknowledgment when OnMutation returns false.
 func (e *MutationEvent) AckToken() AckToken {
+	if e.hasAckEpoch {
+		return NewAckTokenWithEpoch(e.VbID, e.Offset, e.inOSOSnapshot, e.ackEpoch)
+	}
 	return NewAckToken(e.VbID, e.Offset, e.inOSOSnapshot)
 }
 
@@ -163,7 +204,9 @@ type DeletionEvent struct {
 	ScopeName      string
 	CollectionName string
 	xattrRaw       []byte
+	ackEpoch       uint64
 	inOSOSnapshot  bool
+	hasAckEpoch    bool
 }
 
 func (e *DeletionEvent) HasXattrs() bool {
@@ -200,8 +243,17 @@ func (e *DeletionEvent) SetInOSOSnapshot(inOSO bool) {
 	e.inOSOSnapshot = inOSO
 }
 
+// SetAckEpoch binds the pending-ack epoch active at event delivery time (internal use).
+func (e *DeletionEvent) SetAckEpoch(epoch uint64) {
+	e.ackEpoch = epoch
+	e.hasAckEpoch = true
+}
+
 // AckToken returns a value token for deferred acknowledgment when OnDeletion returns false.
 func (e *DeletionEvent) AckToken() AckToken {
+	if e.hasAckEpoch {
+		return NewAckTokenWithEpoch(e.VbID, e.Offset, e.inOSOSnapshot, e.ackEpoch)
+	}
 	return NewAckToken(e.VbID, e.Offset, e.inOSOSnapshot)
 }
 
@@ -213,7 +265,9 @@ type ExpirationEvent struct {
 	Offset         EventOffset
 	ScopeName      string
 	CollectionName string
+	ackEpoch       uint64
 	inOSOSnapshot  bool
+	hasAckEpoch    bool
 }
 
 // SetInOSOSnapshot records whether the event belongs to an OSO snapshot (internal use).
@@ -221,8 +275,17 @@ func (e *ExpirationEvent) SetInOSOSnapshot(inOSO bool) {
 	e.inOSOSnapshot = inOSO
 }
 
+// SetAckEpoch binds the pending-ack epoch active at event delivery time (internal use).
+func (e *ExpirationEvent) SetAckEpoch(epoch uint64) {
+	e.ackEpoch = epoch
+	e.hasAckEpoch = true
+}
+
 // AckToken returns a value token for deferred acknowledgment when OnExpiration returns false.
 func (e *ExpirationEvent) AckToken() AckToken {
+	if e.hasAckEpoch {
+		return NewAckTokenWithEpoch(e.VbID, e.Offset, e.inOSOSnapshot, e.ackEpoch)
+	}
 	return NewAckToken(e.VbID, e.Offset, e.inOSOSnapshot)
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/Trendyol/go-dcp/membership"
 	"github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/stream/offset"
 	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
@@ -3018,7 +3019,7 @@ func TestStream_StalePostResetAckRollbackResetAndDirtyMetaRace(t *testing.T) {
 	st.handleTypedMutation(ev100, false)
 	// Simulate rebalance/reset clearing pendingAcks while savedTok is still held by an async worker.
 	st.pendingAcks.reset()
-	st.completeEventAckValue(0, ev100.Offset, false)
+	st.completeEventAckValueWithEpoch(0, ev100.Offset, false, 0, false)
 
 	syncedOffsets, _, _ := st.GetOffsets()
 	if off, _ := syncedOffsets.Load(0); off.SeqNo != 50 {
@@ -3041,7 +3042,7 @@ func TestStream_StalePostResetAckRollbackResetAndDirtyMetaRace(t *testing.T) {
 		VbID: 0, VbUUID: 100, SeqNo: 80, LatestSeqNo: 85, RolledBack: true,
 	})
 	// Late pre-rollback ack on same VbUUID must NOT apply 101 or deferred 105 over rolled-back 80!
-	st.completeEventAckValue(0, ev101.Offset, false)
+	st.completeEventAckValueWithEpoch(0, ev101.Offset, false, 0, false)
 
 	syncedOffsets, _, _ = st.GetOffsets()
 	off0, _ := syncedOffsets.Load(0)
@@ -3348,8 +3349,8 @@ func TestStream_TypedPrefetchAbortWaitDelayAndPendingAckGrowth(t *testing.T) {
 		assignedVBs:  []bool{true, false},
 		dirtyOffsets: wrapper.CreateConcurrentSwissMap[uint16, bool](2),
 	}
-	stNilPA.completeEventAckValue(0, models.EventOffset{VbUUID: 5, SeqNo: 12}, true)
-	stNilPA.completeEventAckValue(0, models.EventOffset{VbUUID: 5, SeqNo: 13}, false)
+	stNilPA.completeEventAckValueWithEpoch(0, models.EventOffset{VbUUID: 5, SeqNo: 12}, true, 0, false)
+	stNilPA.completeEventAckValueWithEpoch(0, models.EventOffset{VbUUID: 5, SeqNo: 13}, false, 0, false)
 	if !stNilPA.offsetTable[0].set || stNilPA.offsetTable[0].offset.SeqNo != 13 {
 		t.Fatalf("expected offsetTable[0] seqno=13, got set=%v seqno=%d",
 			stNilPA.offsetTable[0].set, stNilPA.offsetTable[0].offset.SeqNo)
@@ -4578,5 +4579,140 @@ func TestStream_LegacyEndTimeCloseNoDeadlockAndSameUUIDReset(t *testing.T) {
 	st3.cancelPendingRebalance()
 	if st3.rebalancing.Load() {
 		t.Fatal("expected rebalancing=false after cancelPendingRebalance stopped armed timer")
+	}
+}
+
+func TestStream_Iteration1HardeningRegressions(t *testing.T) {
+	// 1. Stale pre-reset AckToken and listenerAckCtx are rejected on replayed (VbUUID, SeqNo).
+	pa := newPendingAckState()
+	off10 := models.EventOffset{VbUUID: 100, SeqNo: 10, StartSeqNo: 1, EndSeqNo: 10}
+	ep1 := pa.addUnackedValue(0, off10, false)
+	tok1 := models.NewAckTokenWithEpoch(0, off10, false, ep1)
+	pa.reset()
+	ep2 := pa.addUnackedValue(0, off10, false)
+	if ep2 == ep1 {
+		t.Fatalf("expected epoch bump on reset, both=%d", ep1)
+	}
+	vbID, off, inOSO, tokEp, hasEp, ok := tok1.ConsumeWithEpoch()
+	if !ok || !hasEp {
+		t.Fatalf("expected valid epoch token, ok=%v hasEp=%v", ok, hasEp)
+	}
+	res := pa.ackEventWithEpoch(vbID, off.VbUUID, off.SeqNo, inOSO, tokEp, hasEp)
+	if res.hasData || pa.count() != 1 {
+		t.Fatalf("stale pre-reset AckToken must not ack replayed event: res=%+v count=%d", res, pa.count())
+	}
+	res2 := pa.ackEventWithEpoch(0, off10.VbUUID, off10.SeqNo, false, ep2, true)
+	if !res2.hasData || pa.count() != 0 {
+		t.Fatalf("current-epoch ack must drain event: res=%+v count=%d", res2, pa.count())
+	}
+
+	// 2. updateOffsetSlotLocked stale branch must NOT bump syncedDirtyGen before slot.offset syncs.
+	st := newAssignedUnitTestStream(1)
+	st.offsets.Store(0, &models.Offset{VbUUID: 10, SeqNo: 10, SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 10}})
+	st.dirtyOffsets.Store(0, true)
+	st.offsetTable = initOffsetTable(1, st.offsets, st.dirtyOffsets)
+	st.offsetTable[0].dirtyGen = 1
+	st.offsetTable[0].syncedDirtyGen = 1
+	// Lazy higher non-dirty update (s.offsets[0] still holds seqNo 10).
+	st.setOffsetValue(0, models.EventOffset{VbUUID: 10, SeqNo: 20, StartSeqNo: 1, EndSeqNo: 20}, false)
+	// Lower dirty update enters stale branch.
+	st.setOffset(0, &models.Offset{VbUUID: 10, SeqNo: 15, SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 1, EndSeqNo: 15}}, true)
+	if st.offsetTable[0].syncedDirtyGen == st.offsetTable[0].dirtyGen {
+		t.Fatalf("syncedDirtyGen (%d) must lag dirtyGen (%d) while s.offsets holds stale seqNo 10",
+			st.offsetTable[0].syncedDirtyGen, st.offsetTable[0].dirtyGen)
+	}
+
+	// 3. rebalanceForEpoch clears rebalanceTimer before rebalanceLoop runs so reopenAfterResetLocked sets rebalancePending.
+	stTimer := &stream{closedCh: make(chan struct{})}
+	stTimer.closed.Store(true)
+	stTimer.rebalanceWg.Add(1)
+	stTimer.balancing = true
+	stTimer.rebalanceTimerGen = 1
+	tm := time.AfterFunc(time.Hour, func() {})
+	defer tm.Stop()
+	stTimer.rebalanceTimer = tm
+	stTimer.rebalanceForEpoch(0, 1)
+	if stTimer.rebalanceTimer != nil {
+		t.Fatal("expected rebalanceForEpoch to clear rebalanceTimer")
+	}
+
+	// 4. Finite-mode finishLifecycleIfNotBalancing defers while balancing and finishEndedOpenLifecycle completes after.
+	lc := newStreamLifecycle()
+	lc.activeStreams.Store(0)
+	stFin := newAssignedUnitTestStream(1)
+	stFin.closedCh = make(chan struct{})
+	stFin.open = true
+	stFin.lifecycle = lc
+	stFin.balancing = true
+	stFin.finishLifecycleIfNotBalancing(lc)
+	select {
+	case <-lc.done:
+		t.Fatal("lifecycle must not finish while balancing is active")
+	default:
+	}
+	stFin.balancing = false
+	stFin.finishEndedOpenLifecycle()
+	select {
+	case <-lc.done:
+	default:
+		t.Fatal("expected finishEndedOpenLifecycle to finish ended open lifecycle once balancing ended")
+	}
+
+	// 5. pendingForceFullRebalance makes isRebalanceEpochSuperseded return true.
+	stFin.pendingForceFullRebalance.Store(true)
+	if !stFin.isRebalanceEpochSuperseded(1) {
+		t.Fatal("expected pendingForceFullRebalance to supersede rebalance epoch")
+	}
+
+	// 6. stepEndTimeCatchupTargets tracks unacked delivered progress and clears seenVBs on removal.
+	stCatch := newAssignedUnitTestStream(2)
+	stCatch.pendingAcks = newPendingAckState()
+	lcCatch := newStreamLifecycle()
+	stCatch.pendingAcks.addUnackedValue(0, models.EventOffset{VbUUID: 1, SeqNo: 5}, false)
+	seen := map[uint16]bool{0: true, 1: true}
+	targets := map[uint16]uint64{0: 10, 1: 10}
+	lastSeen := map[uint16]uint64{0: 0, 1: 0}
+	lcCatch.mu.Lock()
+	lcCatch.removedVBs = map[uint16]bool{1: true}
+	lcCatch.mu.Unlock()
+	if !stCatch.stepEndTimeCatchupTargets(lcCatch, seen, targets, lastSeen) {
+		t.Fatal("expected delivered unacked event and removal to report progress")
+	}
+	if lastSeen[0] != 5 {
+		t.Fatalf("expected lastSeen[0]=5 from pendingAcks, got %d", lastSeen[0])
+	}
+	if seen[1] {
+		t.Fatal("expected removed vb 1 cleared from seenVBs")
+	}
+
+	// 7. listenEndAtDispatched does not double-drain streamEndNotSupportedData.queue.
+	legacyQ := make(chan struct{}, 2)
+	legacyQ <- struct{}{}
+	stLeg := &stream{
+		closedCh: make(chan struct{}),
+		streamEndNotSupportedData: &streamEndNotSupportedData{
+			queue: legacyQ,
+		},
+	}
+	stLeg.streamEndNotSupportedData.ending.Store(true)
+	lcLeg := newStreamLifecycle()
+	lcLeg.markClosing()
+	stLeg.listenEndAtDispatched(models.DcpStreamEndContext{Event: models.DcpStreamEnd{VbID: 0}}, lcLeg, 0)
+	if len(legacyQ) != 1 {
+		t.Fatalf("expected listenEndAtDispatched not to drain legacy queue token, remaining=%d", len(legacyQ))
+	}
+
+	// 8. Graceful shutdown during checkpoint.Load returns (nil, nil, false) instead of panicking.
+	closedCh := make(chan struct{})
+	close(closedCh)
+	cpShut := NewCheckpoint(nil, []uint16{0}, &fakeCheckpointClient{
+		numVBuckets: 1,
+		seqNosErr:   context.Canceled,
+	}, metadata.NewNoopMetadata(&config.Dcp{Metadata: config.Metadata{Type: config.MetadataTypeNoop}}, 1),
+		&config.Dcp{}, offset.NewOffsetLatestSeqNoInit(&config.Dcp{})).(*checkpoint)
+	cpShut.bindCloseChannel(closedCh)
+	offs, _, _ := cpShut.Load()
+	if offs != nil {
+		t.Fatalf("expected nil offsets on closed checkpoint.Load, got %v", offs)
 	}
 }

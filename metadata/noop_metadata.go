@@ -27,7 +27,7 @@ func (s *noopMetadata) Load(
 	vbIds []uint16,
 	bucketUUID string,
 ) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
-	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(s.vBuckets))
+	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](uint64(max(s.vBuckets, 0)))
 
 	for _, vbID := range vbIds {
 		state.Store(vbID, models.NewEmptyCheckpointDocument(bucketUUID))

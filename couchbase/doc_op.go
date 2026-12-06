@@ -18,6 +18,8 @@ var (
 	replaceDocumentWithCasFn = ReplaceDocumentWithCas
 	updateDocumentFn         = UpdateDocument
 	deleteDocumentFn         = DeleteDocument
+	deleteDocumentWithCasFn  = DeleteDocumentWithCas
+	addXattrsWithCasFn       = AddXattrsWithCas
 	upsertXattrsWithCasFn    = UpsertXattrsWithCas
 	getXattrsWithCasFn       = GetXattrsWithCas
 	getDocumentFn            = Get
@@ -263,6 +265,18 @@ func UpdateDocument(ctx context.Context,
 }
 
 func DeleteDocument(ctx context.Context, agent *gocbcore.Agent, scopeName string, collectionName string, id []byte) error {
+	return DeleteDocumentWithCas(ctx, agent, scopeName, collectionName, id, 0)
+}
+
+// DeleteDocumentWithCas deletes id guarded by cas (when non-zero).
+func DeleteDocumentWithCas(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	cas gocbcore.Cas,
+) error {
 	if err := checkDocOpPreconditions(ctx, agent); err != nil {
 		return err
 	}
@@ -273,12 +287,16 @@ func DeleteDocument(ctx context.Context, agent *gocbcore.Agent, scopeName string
 
 	op, err := agent.Delete(gocbcore.DeleteOptions{
 		Key:            id,
+		Cas:            cas,
 		Deadline:       deadline,
 		ScopeName:      scopeName,
 		CollectionName: collectionName,
 		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
 	}, func(_ *gocbcore.DeleteResult, err error) {
-		ch <- err
+		select {
+		case ch <- err:
+		default:
+		}
 		opm.Resolve()
 	})
 
@@ -288,6 +306,62 @@ func DeleteDocument(ctx context.Context, agent *gocbcore.Agent, scopeName string
 	}
 
 	return <-ch
+}
+
+// AddXattrsWithCas atomically creates a new document containing the given XATTR
+// path using SubdocDocFlagAddDoc, returning ErrDocumentExists if id already exists.
+func AddXattrsWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	path string,
+	value []byte,
+	expiry uint32,
+) (gocbcore.Cas, error) {
+	if err := checkDocOpPreconditions(ctx, agent); err != nil {
+		return 0, err
+	}
+
+	opm := NewAsyncOp(ctx)
+	deadline := resolveDocOpDeadline(ctx)
+	ch := make(chan casOpOutcome, 1)
+
+	op, err := agent.MutateIn(gocbcore.MutateInOptions{
+		Key:   id,
+		Flags: memd.SubdocDocFlagAddDoc,
+		Ops: []gocbcore.SubDocOp{
+			{
+				Op:    memd.SubDocOpDictSet,
+				Flags: memd.SubdocFlagXattrPath,
+				Path:  path,
+				Value: value,
+			},
+		},
+		Expiry:         expiry,
+		Deadline:       deadline,
+		ScopeName:      scopeName,
+		CollectionName: collectionName,
+		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+	}, func(result *gocbcore.MutateInResult, err error) {
+		var nextCas gocbcore.Cas
+		if result != nil {
+			nextCas = result.Cas
+		}
+		select {
+		case ch <- casOpOutcome{cas: nextCas, err: extractMutateInErr(result, err)}:
+		default:
+		}
+		opm.Resolve()
+	})
+
+	err = opm.Wait(op, err)
+	if err != nil {
+		return 0, err
+	}
+
+	out := <-ch
+	return out.cas, out.err
 }
 
 func UpsertXattrs(ctx context.Context,

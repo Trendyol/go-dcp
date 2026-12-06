@@ -18,6 +18,22 @@ var ErrCorruptedCheckpoint = errors.New("corrupted checkpoint")
 // creation, or deletion), such as during a cluster-wide reset or split-brain handoff.
 var ErrCheckpointFenced = errors.New("checkpoint save fenced by concurrent update")
 
+// ContextMetadata may be implemented by Metadata backends to honor caller
+// context cancellation during checkpoint Load and Save operations.
+type ContextMetadata interface {
+	LoadContext(
+		ctx context.Context,
+		vbIds []uint16,
+		bucketUUID string,
+	) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error)
+	SaveContext(
+		ctx context.Context,
+		state map[uint16]*models.CheckpointDocument,
+		dirtyOffsets map[uint16]bool,
+		bucketUUID string,
+	) error
+}
+
 // ContextResetMetadata may be implemented by shared Metadata backends to honor
 // caller context cancellation during reset SaveReset and Clear operations.
 type ContextResetMetadata interface {
@@ -28,6 +44,39 @@ type ContextResetMetadata interface {
 		bucketUUID string,
 	) error
 	ClearContext(ctx context.Context, vbIds []uint16) error
+}
+
+// ResetMutationResult reports per-vBucket outcomes from a checkpoint reset
+// mutation so coordinators only publish/prune epochs for affected vBuckets.
+type ResetMutationResult struct {
+	Attempted []uint16
+	Succeeded []uint16
+}
+
+// OutcomeResetMetadata may be implemented by shared Metadata backends to
+// perform epoch-fenced reset mutations and report per-vBucket outcomes.
+type OutcomeResetMetadata interface {
+	SaveResetWithOutcome(
+		ctx context.Context,
+		state map[uint16]*models.CheckpointDocument,
+		dirtyOffsets map[uint16]bool,
+		bucketUUID string,
+		reservedEpoch uint64,
+	) (ResetMutationResult, error)
+	ClearWithOutcome(ctx context.Context, vbIds []uint16, reservedEpoch uint64) (ResetMutationResult, error)
+}
+
+// ResetOutcomePublisher may be implemented by ResetCoordinator backends to
+// publish distinct attempted vs succeeded vBucket sets on partial resets.
+type ResetOutcomePublisher interface {
+	PublishResetOutcome(
+		ctx context.Context,
+		reservedEpoch uint64,
+		mode string,
+		attempted []uint16,
+		succeeded []uint16,
+		allSucceeded bool,
+	) (uint64, error)
 }
 
 type Metadata interface {

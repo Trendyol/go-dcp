@@ -5,14 +5,14 @@ In the [previous chapter](07_rollback_mitigation_.md), we saw how **Rollback Mit
 Think of the `Observer` as a dedicated quality-control and prep station on each vBucket's processing line:
 
 1.  Receives raw `gocbcore` DCP callbacks (`SnapshotMarker`, `Mutation`, `Deletion`, `Expiration`, `SeqNoAdvanced`, collection/scope events, `OSOSnapshot`, and `End`).
-2.  Applies per-vBucket gating: checks shutdown state, waits for rollback mitigation persistence (`waitRollbackMitigation`), applies optional catchup filtering (`needCatchup`), enforces `dcp.listener.skipUntil` and `checkpoint.startTime` seek filtering (advancing checkpoints silently past skipped history when `checkpoint.autoReset: timestamp`), and enforces finite-mode `dcp.endTime` bounds (dropping post-`endTime` events and invoking `EndTimeReachedHandler` to close the vBucket early).
-3.  Verifies snapshot boundaries (`IsInSnapshotMarker`), tracks **Out-of-Sequence-Order (OSO) snapshots** (`OSOSnapshotStart` / `OSOSnapshotEnd`) — allowing out-of-order backfill items without a preceding `SnapshotMarker`, recording the maximum seen sequence number (`X`) across items and trailing `SeqNoAdvanced` events, and emitting the finalized resumable offset `[X, X]` only on `OSOSnapshotEnd` — decodes Snappy/XATTR framing via `decodeDcpPayload` (`couchbase/xattr.go`) — decompressing first if `DatatypeFlagCompressed` is set and splitting `Xattrs` from clean document body `Value` if `DatatypeFlagXattrs` is set (zero-alloc fast path when neither flag is set, and body omitted on the wire when `dcp.config.noValue: true`) — and delivers either boxed `models.ListenerArgs` or zero-allocation stack-allocated `TypedEventHandlers` (`MutationEvent` / `DeletionEvent` / `ExpirationEvent` with pooled Snappy buffers when prefetch is enabled) to the [Stream](05_stream_.md).
-4.  Optionally opens a tracing span and forwards `models.ListenerArgs` to the [Stream](05_stream_.md).
+2.  Applies per-vBucket gating: checks shutdown state, waits for rollback mitigation persistence (`waitRollbackMitigation(seqNo, expectedGen)`), applies optional catchup filtering (`needCatchup` — filtering `seqNo <= catchupSeqNo` per item inside OSO), enforces `dcp.listener.skipUntil` (drops without synthesizing `DcpSeqNoAdvanced` outside OSO) and `checkpoint.startTime` seek filtering (synthesizes `DcpSeqNoAdvanced` outside OSO when `currentSnapshot != nil`), and enforces finite-mode `dcp.endTime` bounds (dropping post-`endTime` events and invoking `EndTimeReachedHandlerSetter` callback — deferred until `OSOSnapshotEnd` inside OSO so earlier out-of-order items are still delivered).
+3.  Verifies snapshot boundaries (`IsInSnapshotMarker` — mismatch invalidates the branch, zeroes `persistSeqNoAtomic`, and invokes `branchInvalidatedHandler` to force reopen instead of panicking), tracks **Out-of-Sequence-Order (OSO) snapshots** (`OSOSnapshotStart` / `OSOSnapshotEnd`, clamping `maxSeq` to `osoMinSkippedSeqNo - 1` if `endTime` skipped items, emitting `nil` offset when `maxSeq == 0`, waiting for persistence on `maxSeq`, and resetting on normal `SnapshotMarker`), handles `SeqNoAdvanced` (preserving `[StartSeqNo, EndSeqNo]` when inside an open snapshot), immediately registers `CreateCollection`/`CreateScope` metadata in `collectionRegistry`, decodes Snappy/XATTR framing (`couchbase/xattr.go`, `32 MiB` decoded cap, MB-74199 uncompressed XATTR-only fallback, empty compressed payload handling; decode errors log and forward raw `value`/`datatype` with `nil` XATTRs), and delivers either legacy `models.ListenerArgs` (using a `64`-entry `*models.Offset` slab) or zero-allocation `TypedEventHandlers` (`reusableMutation` / `reusableDeletion` / `reusableExpiration` fields reused inside the `observer` struct, cleared after callback, with `decodeDcpPayloadZeroCopy`, per-observer `snappyBuf` ≤ `256 KiB` or 5-class pooled Snappy buffers `512 B`–`256 KiB` when prefetch is enabled). `Expiration` has no value/datatype and skips Snappy/XATTR decode.
+4.  Optionally opens a `go-dcp-observer` tracing span (on both legacy and typed paths; `TraceContext` is forwarded on the legacy path) and delivers events to the [Stream](05_stream_.md).
 5.  Maintains lock-free atomic event counters (`TotalMutations`, `TotalDeletions`, `TotalExpirations`) exposed via Prometheus metrics.
 
 ## Using the Observer (Indirectly)
 
-You do not construct or implement `Observer` directly — the [Stream](05_stream_.md) creates one `Observer` per assigned vBucket during `Open()` and passes it to `client.OpenStream(...)`.
+You do not construct or implement `Observer` directly — the [Stream](05_stream_.md) creates one `Observer` per assigned vBucket during `Open()` and for newly acquired vBuckets during incremental rebalance, then passes it to `client.OpenStream*`.
 
 ## Inside `couchbase/observer.go`
 
@@ -30,30 +30,31 @@ type Observer interface {
 	CreateScope(creation gocbcore.DcpScopeCreation)
 	DeleteScope(deletion gocbcore.DcpScopeDeletion)
 	ModifyCollection(modification gocbcore.DcpCollectionModification)
-	OSOSnapshot(snapshot gocbcore.DcpOSOSnapshot)
+	OSOSnapshot(snapshot models.DcpOSOSnapshot)
 	SeqNoAdvanced(advanced gocbcore.DcpSeqNoAdvanced)
 
+	Close()
+	CloseEnd()
 	GetMetrics() *ObserverMetric
 	GetPersistSeqNo() gocbcore.SeqNo
 	SetPersistSeqNo(gocbcore.SeqNo)
 	SetCatchup(seqNo gocbcore.SeqNo)
 	SetVbUUID(vbUUID gocbcore.VbUUID)
-	Close()
-	CloseEnd()
 }
 ```
 
-In addition, the concrete `observer` implements `SetPersistSeqNoWithUUID(vbUUID, persistSeqNo)` and `retireFailoverAncestors(ancestors)` for failover branch tracking with [Rollback Mitigation](07_rollback_mitigation_.md).
+In addition, the concrete `observer` implements `SetPersistSeqNoWithUUID`, `retireFailoverAncestors`, `SetCollectionRegistry`, `OnStreamOpen`, `SetFailoverLog`, optional exported extension interfaces (`ObserverMetricBaseSetter`, `StreamOpenHandlerSetter`, `BranchInvalidationHandlerSetter`, `EndTimeReachedHandlerSetter`, `BranchInvalidationChecker`, `OffsetOrderChecker`, `InFlightWaiter`, `TypedEventHandlersSetter`), and internal `streamAttemptBinder` / `attemptStreamObserver` generation fencing to drop late callbacks and stale `End` events from superseded open attempts.
 
 ### Key State and Synchronization
 
 To stay race-free while `gocbcore` stream goroutines, rollback mitigation pollers, Prometheus scrapes, and shutdown/rebalance routines access the observer concurrently:
 
 *   `totalMutations`, `totalDeletions`, `totalExpirations`: `atomic.Uint64` counters read by `GetMetrics()`.
-*   `vbUUID`: `atomic.Uint64` updated when `OpenStream` returns the active failover entry.
-*   `closed`, `endClosed`: `atomic.Bool` flags plus `closeCh` (closed via `sync.Once`) to immediately wake any blocked `waitRollbackMitigation` call during close or rebalance.
-*   `persistMu` + `persistNotifyCh`: Protects `persistSeqNo`, `persistVbUUID`, `branchInvalidated`, and `retiredVbUUIDs`.
-*   `catchupMu`: Protects `catchupSeqNo` and `isCatchupNeed`.
+*   `vbUUID`, `latestSeqNo`: `atomic.Uint64` updated on stream open; `failoverLog` (`atomic.Pointer[[]gocbcore.FailoverEntry]`) for lock-free branch/offset checks.
+*   `closed`, `endClosed`, `endTimeReached`: `atomic.Bool` flags plus `closeCh` (closed via `sync.Once`) to immediately wake any blocked `waitRollbackMitigation` call during close or rebalance.
+*   `persistMu` (`sync.RWMutex`) + `persistNotifyCh`: Protects `persistSeqNo`, `persistVbUUID`, `branchInvalidated`, `retiredVbUUIDs`, `streamGen`, and handler callbacks, paired with lock-free atomics `persistSeqNoAtomic`, `branchInvalidatedAtomic`, and `streamGenAtomic`.
+*   `catchupMu` + `isCatchupNeed` (`atomic.Bool`): `isCatchupNeed` is checked lock-free on the fast path; `catchupMu` guards `catchupSeqNo` transitions.
+*   `eventMu` (`sync.Mutex`): Serializes event callbacks, `currentSnapshot`, OSO state, and reusable typed event structs, and backs `WaitInFlight()`.
 
 ### Event Processing Pipeline
 
@@ -67,25 +68,26 @@ sequenceDiagram
     Participant AppCon as Your Consumer / Listener
 
     CBSrv-->>CBCli: Raw DCP Event
-    CBCli-->>Obs: Mutation / Deletion / Expiration
+    CBCli-->>Obs: Mutation / Deletion / Expiration (via attemptStreamObserver)
 
-    Obs->>Obs: canForward(seqNo, isControl)
+    Obs->>Obs: enterEventAt(seqNo, isControl, expectedGen)
     opt Rollback mitigation enabled
-        Obs->>Obs: waitRollbackMitigation(seqNo)
-        Note over Obs: Waits on persistNotifyCh until seqNo <= persistSeqNo (or branch invalidated / closed)
+        Obs->>Obs: waitRollbackMitigation(seqNo, expectedGen)
+        Note over Obs: Waits before eventMu until seqNo <= persistSeqNo (or branch invalidated / endTime / closed)
     end
-    Obs->>Obs: Check SkipUntil & IsInSnapshotMarker(seqNo)
-    Obs->>Obs: Wrap with Offset, CollectionName & EventTime
-    Obs->>Stream: listener(ListenerArgs)
+    Obs->>Obs: syncEventGenLocked, needCatchup, skipUntil/startTime/endTime, IsInSnapshotMarker
+    Obs->>Obs: Decode Snappy/XATTR, attach Offset, ScopeName, CollectionName & CAS EventTime
+    Obs->>Stream: ListenerArgs or TypedEventHandlers (direct or via eventDispatcher)
     Obs->>Obs: Increment atomic counter (Mutations / Deletions / Expirations)
 
-    Stream->>AppCon: ConsumeEvent(ctx)
-    AppCon->>Stream: ctx.Ack()
+    Stream->>AppCon: ConsumeEvent(ctx) / OnMutation..OnExpiration
+    AppCon->>Stream: ctx.Ack() / return true / Ack(&tok)
 
     opt Rollback Mitigation polling
-        RM->>CBCli: ObserveVb()
+        RM->>CBCli: agent.ObserveVb()
         CBCli-->>RM: (VbUUID, PersistSeqNo)
-        RM->>Obs: SetPersistSeqNoWithUUID(vbUUID, minPersistSeqNo)
+        RM->>Stream: PersistSeqNoValueDispatcher(vbID, vbUUID, minPersistSeqNo)
+        Stream->>Obs: SetPersistSeqNoWithUUID(vbUUID, minPersistSeqNo)
     end
 ```
 

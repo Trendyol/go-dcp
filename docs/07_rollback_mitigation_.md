@@ -35,49 +35,51 @@ sequenceDiagram
     Participant Obs as Observer (per vBucket)
     Participant Stream as Stream / Consumer
 
-    Note over RM: Started by Stream.Open() when enabled and bucket is not ephemeral
-    RM->>CBCli: WaitForConfigSnapshot()
+    Note over RM: Started by Stream.Open() (guarded by startOnce) when enabled & bucket is not ephemeral
+    RM->>CBCli: agent.WaitForConfigSnapshot(connectionTimeout)
     CBCli->>CBSrv: Fetch initial cluster config
     CBSrv-->>CBCli: Config snapshot (vBucket map & replica count)
-    RM->>RM: reconfigure() — allocates per-vBucket replica tracking
+    RM->>RM: reconfigureWithSnapshot(snapshot)
 
-    loop Every configWatchInterval (default 10s)
-        RM->>CBCli: GetDcpAgentConfigSnapshot()
-        opt Newer RevEpoch / RevID detected
-            RM->>RM: reconfigure()
+    loop Every configWatchInterval (default 10s) or event-driven trigger (250ms cooldown)
+        RM->>CBCli: GetAgentConfigSnapshot() (fallback: GetDcpAgentConfigSnapshot)
+        opt BucketUUID change or newer (revEpoch, revID)
+            RM->>RM: reconfigureWithSnapshot(snapshot)
         end
     end
 
-    loop Every interval (default 1s)
-        RM->>CBCli: ObserveVb(vbID, replicaIndex, vbUUID) for active & replicas
+    loop Every interval (default 1s) via startObserveWithRefresh
+        RM->>CBCli: agent.ObserveVb(vbID, replicaIndex, vbUUID) (async per-server sweeps, 5s deadline)
         CBCli->>CBSrv: ObserveVb
         CBSrv-->>CBCli: Result (VbUUID, PersistSeqNo)
         RM->>RM: Compute minimum PersistSeqNo across active + replicas
-        RM->>Obs: SetPersistSeqNoWithUUID(vbUUID, minPersistSeqNo)
+        RM->>Stream: PersistSeqNoValueDispatcher(vbID, vbUUID, minPersistSeqNo)
+        Stream->>Obs: SetPersistSeqNoWithUUID(vbUUID, minPersistSeqNo)
     end
 
     CBSrv-->>Obs: Incoming DCP event (seqNo = N)
-    Note over Obs: waitRollbackMitigation(N) blocks until N <= persistSeqNo
+    Note over Obs: waitRollbackMitigation(seqNo, expectedGen) blocks until N <= persistSeqNo
     Obs-->>Stream: Forward event once persisted across cluster
 ```
 
 ### Step-by-Step Internals
 
-1.  **Cluster Topology Watching (`configWatch`):** Periodically compares the DCP agent config snapshot's `(RevEpoch, RevID)`. Whenever a failover or cluster rebalance changes the vBucket map or replica count, `reconfigure()` stops the current observe loop, rebuilds the per-vBucket replica table, and starts a new observe generation.
-2.  **Multi-Replica Persistence Polling (`observe`):** On every `interval`, queries `ObserveVb` on the active node (`replica = 0`) and each replica (`1..numReplicas`). When any replica's `VbUUID` or `PersistSeqNo` updates, computes `minSeqNo` — the lowest `PersistSeqNo` across all non-absent replicas (with matching `VbUUID`s) — and dispatches `&models.PersistSeqNo{VbID, VbUUID, SeqNo}` to the stream.
-3.  **Observer Gatekeeping (`waitRollbackMitigation`):** Before forwarding a DCP event with sequence number `seqNo`, the vBucket's `Observer` checks `seqNo <= persistSeqNo`. If not yet persisted, it waits on `persistNotifyCh` / a short retry timer (`interval / 5`) or exits immediately if the observer closes.
-4.  **Failover Branch Protection (`SetPersistSeqNoWithUUID` & `retireFailoverAncestors`):**
-    *   If a failover promotes a new branch (`vbUUID != streamVbUUID`), `Observer` marks the old branch invalidated and wakes `waitRollbackMitigation` so buffered events from the superseded branch are dropped cleanly instead of deadlocking `gocbcore`'s DCP queue.
-    *   When a stream opens or reopens, `OpenStream` retires ancestor `VbUUID`s from the returned failover log so delayed `ObserveVb` callbacks from older epochs can never invalidate the newly opened stream.
+1.  **Cluster Topology Watching (`configWatch` & `reconfigureWithSnapshot`):** Calls `client.GetAgentConfigSnapshot()` first (falling back to `GetDcpAgentConfigSnapshot()` only if unavailable and no snapshot is cached yet) and compares `BucketUUID` first, then `(revEpoch, revID)`. Also triggers immediately via `triggerConfigWatch()` (coalesced with a `250ms` cooldown) on `ErrUnambiguousTimeout`, `ErrInvalidReplica`, `ErrInvalidServer`, sweep `context.DeadlineExceeded`, active `VbUUID` change, or `result.DidFailover`. When pipeline server addresses can be extracted and `isTopologyUnchanged` holds, the observe loop keeps running uninterrupted; on actual changes, `applyTopology` preserves cached `(vbUUID, seqNo)` for unchanged `(vbID, replicaIdx)` server addresses and preserves `vbUUIDMap`, refreshing failover logs only for vBuckets whose active node changed.
+2.  **Async Multi-Replica Persistence Polling (`startObserveWithRefresh`):** Runs non-blocking per-server sweeps (`launchObserveSweepAsync`, skipping `serverBusy` nodes so a blackholed KV node does not stall healthy servers) with rotating cursors, `observeOp` pooling, `activeGroupID` stale-callback filtering, concurrency caps (`128` total / `32` per server for observe; `64` total / `16` per server for failover logs), and `5s` observe / `5.25s` sweep / `5s` failover-log timeouts (retrying missing failover logs every `5s`). Dispatches via zero-alloc `PersistSeqNoValueDispatcher` (registered via `PersistSeqNoValueDispatcherSetter`, falling back to `models.PersistSeqNoDispatcher`) whenever `updated || dispatchUUID != 0` so reopened observers heal on the next tick. On `VbUUID` mismatch across replicas, `getMinSeqNoAndVbUUID` returns `(0, 0)`, and when the active (`replica == 0`) fails over (`vbUUID != result.VbUUID || result.DidFailover`) with `minVbUUID == 0`, it immediately dispatches `(result.VbUUID, 0)` so stale observer branches invalidate without waiting for lagging replicas. Only `replica == 0` updates `vbUUIDMap`.
+3.  **Observer Gatekeeping (`waitRollbackMitigation(seqNo, expectedGen)`):** Before forwarding a DCP event, the vBucket's `Observer` checks `seqNo <= persistSeqNo`. If not yet persisted, it waits on `persistNotifyCh` / a retry timer (`max(interval / 5, 1ms)`) and exits immediately on close, `endTimeReached`, `branchInvalidated`, or `streamGen` change.
+4.  **Failover Branch Protection (`SetPersistSeqNoWithUUID` & `streamAttemptBinder`):**
+    *   If a failover promotes a new branch (`vbUUID != streamVbUUID`), `Observer` marks the old branch invalidated, wakes `waitRollbackMitigation`, and invokes `branchInvalidatedHandler(vbID, streamGen)` so `Stream` proactively closes and reopens the vBucket instead of stalling `gocbcore`.
+    *   When `OpenStream` binds an attempt on the concrete `*observer`, `applyStreamOpenForAttempt` atomically sets the failover log and retires ancestor `VbUUID`s (`entries[1:]`; custom observers fall back to `retireFailoverAncestors`) so delayed `ObserveVb` callbacks from older epochs cannot invalidate the new stream.
 
 ## How Reactive DCP Rollback Recovery Works
 
 Even with rollback mitigation disabled or during offline hard failovers, `couchbase/client.go` recovers automatically when Couchbase rejects `OpenStream` with `gocbcore.DCPRollbackError`:
 
-1.  Couchbase returns the highest valid `rollbackSeqNo` on the new active branch.
-2.  `openStreamWithRollback` calls `GetFailOverLogs(vbID)` and uses `selectRollbackVbUUID` to pick the matching `VbUUID` entry for `rollbackSeqNo` (falling back to `VbUUID = 0, SeqNo = 0` if the failover log is truncated).
-3.  Reopens the stream at `(targetUUID, effectiveSeqNo)` with `snapStart = effectiveSeqNo, snapEnd = effectiveSeqNo`, retrying nested rollbacks if needed.
-4.  Updates the observer's active `VbUUID` and resumes delivering all documents on the active branch with zero data loss.
+1.  Couchbase returns the highest valid `rollbackSeqNo` on the new active branch (`cbgo_stream_rollback_total` increments).
+2.  `openStreamWithRollback` calls `GetFailOverLogsWithContext(vbID)` (`1m` timeout) and uses `selectRollbackVbUUID` to pick the matching `VbUUID` entry for `rollbackSeqNo` (falling back to `VbUUID = 0, SeqNo = 0` if the failover log is truncated).
+3.  In finite mode (`latestSeqNo != helpers.MaxIntValue`), fetches server high seqNos via `singleflight`-coalesced `getRollbackSeqNosCoalesced` (`5s` timeout) and clamps `attemptLatestSeqNo = max(effectiveSeqNo, min(latestSeqNo, serverSeq))`.
+4.  Reopens the stream at `(targetUUID, effectiveSeqNo)` with `snapStart = effectiveSeqNo, snapEnd = effectiveSeqNo`, retrying nested rollbacks up to `maxRollbackAttempts = 5`.
+5.  `stream.onStreamOpenAt` resets `pendingAcks` for that vBucket, resets the in-memory offset to `(VbUUID, SeqNo, [SeqNo, SeqNo], latestSeqNo)`, marks it **dirty**, calls `TrackOffset`, and resumes delivering documents on the active branch.
 
 ## Conclusion
 

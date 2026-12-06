@@ -18,6 +18,8 @@ In the [previous chapter](08_observer_.md), we explored how each vBucket stream 
 2.  **`range`:**
     Divides `[0, 1, ..., vBucketNumber-1]` into `TotalMembers` contiguous chunks via `helpers.ChunkSlice` and assigns chunk `MemberNumber - 1` (e.g. for 4 members: `0..255`, `256..511`, `512..767`, `768..1023`).
 
+*(When `TotalMembers > vBucketNumber`, non-HRW modes assign `[memberNumber-1]` to members `1..vBucketNumber` and `[]` to excess members.)*
+
 ### Rolling-Upgrade Negotiation (`range` ↔ `consistent`)
 
 On coordinated memberships (`couchbase` and `kubernetesHa`), pods automatically negotiate a single cluster-wide assignment strategy so rolling upgrades and rollbacks never overlap or drop vBuckets:
@@ -30,17 +32,21 @@ On coordinated memberships (`couchbase` and `kubernetesHa`), pods automatically 
 
 On `couchbase` and `kubernetesHa`, incremental rebalancing uses an internal release-before-acquire barrier bounded by `rebalanceDelay`:
 
-*   **`couchbase`:** Each instance updates its `<uuid>.releasedEpoch` sub-document field after Phase 1 closes removed vBuckets and flushes checkpoints; `WaitAllReleased` wakes on document CAS changes (with a `200ms` poll ceiling).
-*   **`kubernetesHa`:** Followers send one-way `MESSAGE_KIND_RELEASED_REPORT(epoch)` notifications to the leader over the existing gRPC bidi stream, and the leader broadcasts `MESSAGE_KIND_BARRIER_READY(epoch)` once the leader and all live followers confirm release.
-*   **Safety rules:** On scale-up and strategy flips (where all previous members remain active), the barrier clears in milliseconds instead of waiting the full `rebalanceDelay`. Whenever any legacy peer (`""`) is present or a member departed (`HasDepartedMember`), peers hold the full `rebalanceDelay` ceiling before acquiring the departed member's vBuckets.
+*   **`couchbase`:** Each instance updates its `<uuid>.releasedEpoch` sub-document field after Phase 1 closes removed vBuckets and flushes checkpoints (suppressed during an active departure safety window or for a superseded epoch); `WaitAllReleased` wakes on document CAS changes (polling at `min(200ms, watchInterval)`).
+*   **`kubernetesHa`:** Followers send one-way `MESSAGE_KIND_RELEASED_REPORT(epoch)` notifications to the leader over `/servicediscovery.ServiceDiscovery/Session` (`SessionMessage`, custom `protowire` codec), and the leader broadcasts `MESSAGE_KIND_BARRIER_READY(epoch)` once the leader and all live followers confirm release.
+*   **Safety rules & epochs:** `Epoch` is a non-zero `xxhash64` digest over sorted `id@ClusterJoinTime` (`couchbase`) or leader `name@instanceID:term:<term>` + follower `name@ClusterJoinTime#RegistrationSeq` (`kubernetesHa`). On scale-up and strategy flips (where all previous members remain active), the barrier clears in milliseconds. Whenever any legacy peer (`""`) is present or a member departed (including same-name pod restarts via `memberKeys` on `kubernetesHa`, and persisted across rapid replacement joins on `couchbase`), peers hold the full `rebalanceDelay` ceiling before acquiring departing vBuckets.
+
+### Checkpoint Fencing (`membershipFence` & `ForceFullRebalance`)
+
+To prevent partitioned or evicted instances from overwriting newer checkpoints with stale in-memory offsets, `membership.Model` carries `ForceFullRebalance bool`, and providers synchronously emit `helpers.MembershipFenceBusEventName` (`"membershipFence"`), calling `stream.MarkForceFullRebalance()` to immediately invalidate in-memory checkpoints and force a full teardown/reload rebalance without saving stale offsets.
 
 ## Membership Types
 
-Configure membership under `dcp.group.membership` (defaults to `type: couchbase` if omitted). All instances sharing workload **must** use the same `dcp.group.name`.
+Configure membership under `dcp.group.membership` (defaults to `type: couchbase` if omitted). All instances sharing workload **must** use the same `dcp.group.name`. Cross-field rules: `kubernetesHa` requires `leaderElection.enabled: true`; `leaderElection.enabled: true` forbids `couchbase` membership; `dynamic` requires `api.disabled: false`; and `api.port` (when `> 0`) must differ from `leaderElection.rpc.port` when both are enabled.
 
 ### 1. `couchbase` (Default)
 
-Instances coordinate dynamically using a **single** Couchbase metadata document (`_connector:cbgo:<group>:instance:members`) updated with atomic sub-document operations (`couchbase/membership.go`). Each instance writes its entry (including `assignmentStrategy` and `releasedEpoch`) via sub-document `DictSet`, watches the document CAS at `watchInterval` (auto-defaulting to `min(monitorInterval, 1s)`) with a CAS-skip fast path, negotiates `consistent` vs `range` across all live entries, coordinates two-phase release barriers via `<uuid>.releasedEpoch`, prunes expired peers via lock-free sub-document deletes (avoiding CAS storms across concurrent heartbeats and peers), and deregisters itself cleanly on `Close()` after stream checkpoints are flushed. Requires Couchbase metadata connectivity (note: checkpoints themselves can still use `couchbase`, `file`, or `noop` metadata).
+Instances coordinate dynamically using a **single** Couchbase metadata document (`_connector:cbgo:<group>:instance:members`) updated with atomic sub-document operations (`couchbase/membership.go`). `GetInfo()` blocks until first assignment or `Close()`. Each instance writes strictly monotonic local heartbeat timestamps (`nextMonotonicNano`), evaluates peer liveness using local monotonic observation times (`peerSeen`, tolerating NTP skew and never pruning itself), watches document CAS at `watchInterval` (`min(monitorInterval, 1s)`), negotiates `consistent` vs `range`, coordinates release barriers via `<uuid>.releasedEpoch`, prunes expired peers via **CAS-guarded** batched sub-document deletes (`DeletePathsWithCas`, up to `16` paths per op with jittered exponential backoff `25ms << min(retries, 6)` on CAS mismatch), and deregisters on `Close()` (`min(timeout, 5s)`). Self-eviction, missing doc, `ClusterJoinTime` change, or heartbeat failure lasting `>= heartbeatInterval + heartbeatToleranceDuration` immediately emits `membershipFence` (and `heartbeatFenced` pauses `monitor()` until a heartbeat succeeds, capping RPC timeouts to remaining budget). Initial startup delay is `min(watchInterval, rebalanceDelay)` solo or `min(2*watchInterval, rebalanceDelay)` with peers. Checkpoints themselves can still use `couchbase`, `file`, or `noop` metadata.
 
 ```yaml
 dcp:
@@ -82,7 +88,7 @@ dcp:
 
 ### 3. `dynamic`
 
-External controller mode (`membership/dynamic_membership.go`). The client receives its `(memberNumber, totalMembers)` assignment via the HTTP API endpoint `PUT /membership/info` (see [Chapter 10: API](10_api_.md)). `rebalanceDelay` is automatically set to `0s` for immediate rebalancing when an update arrives.
+External controller mode (`membership/dynamic_membership.go`). `GetInfo()` blocks until first assignment or `Close()`. The client receives its `(memberNumber, totalMembers)` assignment via the HTTP API endpoint `PUT /membership/info` (see [Chapter 10: API](10_api_.md)). `rebalanceDelay` is automatically set to `0s` for immediate rebalancing when an update arrives.
 
 ```yaml
 dcp:
@@ -97,7 +103,7 @@ api:
 
 ### 4. `kubernetesStatefulSet`
 
-Designed for Kubernetes StatefulSets (`kubernetes/stateful_set_membership.go`). Reads `POD_NAME` (falling back to `os.Hostname()`), parses the trailing pod ordinal (`<name>-<ordinal>`), computes `memberNumber = ordinal + 1`, and uses the configured `totalMembers` (or `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS`).
+Designed for Kubernetes StatefulSets (`kubernetes/stateful_set_membership.go`). Reads `POD_NAME` (falling back to `os.Hostname()`), parses the trailing pod ordinal (`<name>-<ordinal>`, panicking if non-numeric or `ordinal >= totalMembers`), computes `memberNumber = ordinal + 1`, and uses the configured `totalMembers` (or `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS`).
 
 ```yaml
 dcp:
@@ -110,7 +116,11 @@ dcp:
 
 ### 5. `kubernetesHa`
 
-High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). Uses Kubernetes `Lease` leader election together with an internal gRPC bi-directional streaming service discovery server (`leaderElection.rpc.port`, default `8081`, with optional TLS/mTLS via `leaderElection.rpc.tls`) so followers register over a persistent bi-directional stream (advertising their `assignment_strategy`), the elected leader negotiates strategy, computes the topology `epoch`, and pushes `(member_number, total_members, member_ids, epoch, assignment_strategy)` plus `BARRIER_READY` notifications back over the same stream while followers report `RELEASED_REPORT(epoch)`. Reads `POD_NAME` and `POD_NAMESPACE` (falling back to hostname and in-cluster namespace).
+High-availability Kubernetes coordination (`kubernetes/ha_membership.go`, `kubernetes/leader_elector.go`, `servicediscovery/`). `GetInfo()` blocks until first assignment or `Close()`. Uses Kubernetes `Lease` leader election (`ReleaseOnCancel: false` in a re-election loop, explicitly clearing `HolderIdentity` on `Close()`, serializing `models.Identity{IP, Name, ClusterJoinTime}`, and patching Pod labels `role=leader|follower` and `member=<memberNumber>_<totalMembers>` via a conflating worker — requiring `pods` `patch` RBAC) together with an internal gRPC bi-directional streaming service discovery server (`leaderElection.rpc.port`, default `8081`). Reads `POD_NAME` (fallback `os.Hostname()`), `POD_NAMESPACE` (fallback `/var/run/secrets/kubernetes.io/serviceaccount/namespace`, then `"default"`), and `POD_IP` (fallback Kubernetes Pod `GET` with `10s` timeout / `10` retries).
+
+*   **TLS & hot-reload (`leaderElection.rpc.tls`):** Enforces `MinVersion: TLS 1.2` and dynamically hot-reloads rotated PEM key pairs and server `ClientCAs` from disk. `certPath` and `keyPath` are required when `enabled: true`; `caPath` is **required** when `clientAuth: true`.
+*   **gRPC hardening & limits (`servicediscovery/`):** Inbound `RebalanceRequest` is **disabled by default** (`WithAllowInboundRebalance(false)`; when enabled, verifies `from.Name` and peer IP against the assigned leader). Server enforces `1024` max connections & followers, `64` conns per non-loopback IP, `8` concurrent streams/conn, `1 MiB` max message size, `10s` connection timeout, `15s` registration deadline (`MaxConnectionIdle`), `253`-byte identity limit with non-loopback peer-IP verification, keepalive (`30s`/`10s`), `32` concurrent session requests, and `64` max broadcast concurrency. Client dials asynchronously with `500ms`→`5s` generation-fenced exponential backoff (`5s` dial/call timeouts, keepalive `15s`/`5s`).
+*   **Leader/follower fencing:** `DontBeLeader()` rotates `leaderTerm`/`termCtx` and emits `membershipFence`; newly promoted leaders hold a grace period of `min(rebalanceDelay, monitorInterval)`; followers emit `membershipFence` after `monitorInterval (5s) + rebalanceDelay` without a successful `Ping`/`Register` (clearing `leaderFenced` only after `Register()` succeeds).
 
 ```yaml
 dcp:
@@ -128,15 +138,16 @@ leaderElection:
       enabled: false
       certPath: /etc/dcp/tls/tls.crt
       keyPath: /etc/dcp/tls/tls.key
-      caPath: /etc/dcp/tls/ca.crt
+      caPath: /etc/dcp/tls/ca.crt     # Required when clientAuth is true
       serverName: go-dcp.default.svc.cluster.local
       clientAuth: false
+      insecureSkipVerify: false
   config:
-    leaseLockName: group-name-lock   # Required
-    leaseLockNamespace: default      # Required
-    leaseDuration: "8s"              # Default: 8s (must be > renewDeadline)
-    renewDeadline: "5s"              # Default: 5s (must be > retryPeriod)
-    retryPeriod: "1s"                # Default: 1s
+    leaseLockName: group-name-lock    # Required
+    leaseLockNamespace: default       # Required
+    leaseDuration: "8s"               # Default: 8s (must be > renewDeadline + retryPeriod and < MaxInt32 s)
+    renewDeadline: "5s"               # Default: 5s (must be > 1.2 * retryPeriod)
+    retryPeriod: "1s"                 # Default: 1s
 ```
 
 ## How VBucket Discovery & Rebalancing Work Internally
@@ -155,16 +166,22 @@ sequenceDiagram
     DcpClient->>Stream: Open()
     Stream->>VbDiscovery: Get()
     VbDiscovery->>Membership: GetInfo()
-    Membership-->>VbDiscovery: Model{MemberNumber, TotalMembers, MemberID, MemberIDs, Epoch, AssignmentStrategy}
+    Membership-->>VbDiscovery: Model{MemberNumber, TotalMembers, MemberID, MemberIDs, Epoch, AssignmentStrategy, ForceFullRebalance}
     Note over VbDiscovery: Computes HRW / Jump Consistent Hash / Range partition & updates metrics
     VbDiscovery-->>Stream: Assigned vbIDs
     Stream->>Stream: Coordinate initial release barrier (when joining multi-member cluster), load checkpoints & open streams
 
+    opt Eviction / heartbeat / leader loss
+        Membership->>Bus: Publish(membershipFence) (sync)
+        Bus-->>DcpClient: membershipFenceListener
+        DcpClient->>Stream: MarkForceFullRebalance() (invalidates checkpoints)
+    end
+
     opt Membership changes (scale out/in, strategy flip, or PUT /membership/info)
         Membership->>Bus: Publish(MembershipChanged, newModel)
-        Bus-->>DcpClient: membershipChangedListener(newModel)
+        Bus-->>DcpClient: membershipChangedListener(newModel) (async, reconciled post-Open)
         DcpClient->>Stream: Rebalance()
-        Note over Stream: Phase 1: close removed vBs, flush checkpoints, MarkReleased(epoch)
+        Note over Stream: Phase 1: close removed vBs, flush auto-checkpoints (unless fenced), MarkReleased(epoch)
         Note over Stream: Phase 2: WaitAllReleased(epoch) bounded by rebalanceDelay, then open added vBs (unchanged vBs stay open)
     end
 ```

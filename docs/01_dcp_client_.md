@@ -60,13 +60,18 @@ func main() {
 
 ### Constructors and Client Methods
 
-`go-dcp` provides five constructors:
+`go-dcp` provides seven client constructors plus two exported helpers:
 
 *   `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` and a `models.Listener` function.
-*   `dcp.NewDcpWithLogger(cfg, listener, slogLogger)` — installs a custom standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
-*   `dcp.NewExtendedDcp(cfg, consumer)` — accepts a full `models.Consumer` implementation (`ConsumeEvent` + `TrackOffset`).
-*   `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with value-embedded events, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker`).
-*   `dcp.NewTypedDcpWithLogger(cfg, typedConsumer, slogLogger)` — combines `NewTypedDcp` with a custom standard library `*slog.Logger`.
+*   `dcp.NewDcpWithLogger(cfg, listener, slogLogger)` — validates the callback and configuration first (`ApplyDefaultsWithoutLoggingErr` + `Validate`), then installs a custom standard library `*slog.Logger` (also bridging `gocbcore` logs; `nil` falls back to `slog.Default()`) before creating the client.
+*   `dcp.NewExtendedDcp(cfg, consumer)` — accepts a full `models.Consumer` implementation (`ConsumeEvent` + `TrackOffset`). Wrap a plain `models.Listener` with `dcp.NewSimpleConsumer(listener)`.
+*   `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with reusable value-embedded event structs, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker` for deferred epoch-fenced `AckToken` acks).
+*   `dcp.NewTypedDcpWithLogger(cfg, typedConsumer, slogLogger)` — validates inputs, installs a custom `*slog.Logger`, and creates a typed client.
+*   `dcp.NewBatchDcp(cfg, batchCfg, handler)` — micro-batch wrapper backed by `models.BatchConsumer` (arena-copied owned payloads, FIFO flush by `MaxEvents`, `MaxBytes`, `FlushInterval`, rebalance, checkpoint, and stream stop).
+*   `dcp.NewBatchDcpWithLogger(cfg, batchCfg, handler, slogLogger)` — validates inputs, installs a custom `*slog.Logger`, and creates a micro-batch client.
+*   `dcp.ResetCheckpoints(ctx, cfg, req)` — offline checkpoint reset helper (`clear`, `earliest`, `latest`, `offsets`). Skips dialing Couchbase on `file`/`noop` metadata when no cluster metadata lookup is required; returns `stream.ErrReadOnlyMetadata` when `metadata.readOnly` is `true`.
+
+Struct config inputs are deep-copied via `Clone()` on construction, and `GetConfig()` also returns a cloned `*config.Dcp`.
 
 The returned `dcp.Dcp` interface provides lifecycle and extension hooks:
 
@@ -86,11 +91,12 @@ type Dcp interface {
 }
 ```
 
-*   `WaitUntilReady()` returns a channel that is closed once metadata, membership, API, health checks, and initial stream opening have started.
+*   `WaitUntilReady()` returns a channel that is closed after `st.Open()` finishes, async membership subscription and pending-membership reconciliation complete, and background `HealthCheck` starts — or early when `Close()` is called.
 *   `Commit()` flushes dirty acknowledged offsets immediately (useful with `checkpoint.type: manual` or before shutdown).
-*   `SetMetadata(...)`, `SetMetricCollectors(...)`, `SetEventHandler(...)`, and `SetSystemEventHandler(...)` let you plug in custom checkpoint storage, extra Prometheus collectors, rebalance/stream lifecycle hooks, or cluster-deduplicated scope/collection schema event hooks before calling `Start()`.
-*   `Start()` blocks until interrupted by `SIGINT`/`SIGTERM`, explicitly stopped via `Close()`, or automatically completed when `dcp.mode: finite` finishes draining all assigned vBuckets (or reaches `dcp.endTime`).
-*   `Close()` is idempotent and cleanly shuts down streams and flushes checkpoints before closing membership/leader election, stopping rollback mitigation/healthcheck/API, and closing Couchbase connections.
+*   `SetMetadata(...)`, `SetMetricCollectors(...)`, `SetEventHandler(...)`, and `SetSystemEventHandler(...)` plug in custom checkpoint storage, extra Prometheus collectors (appended across calls), rebalance/stream lifecycle hooks, or cluster-deduplicated scope/collection schema event hooks. They must be called before `Start()`; calls after `Start()` or `Close()` are ignored with a warning. Passing `nil` resets to `models.DefaultEventHandler` (re-wrapped by `batchConsumer.WrapEventHandler` for `NewBatchDcp*`) or `models.DefaultSystemEventHandler`.
+*   `Start()` ignores repeat calls, panics on fatal startup errors (such as missing explicitly configured scopes/collections or invalid metadata type), and blocks until interrupted by `SIGINT`/`SIGTERM`/`SIGABRT`, consecutive background `HealthCheck` failures trigger graceful shutdown, `Close()` is called, or `dcp.mode: finite` finishes draining all assigned vBuckets (or reaches `dcp.endTime`).
+*   `Close()` is idempotent, cancels any in-flight `st.Open()`, blocks until shutdown finishes (`<-closedCh`), and tears down components in order: stops `HealthCheck`, calls `st.Abort()`, shuts down the HTTP `API`, closes streams (flushing auto-checkpoints unless fenced/skipped), stops `BatchConsumer` (if used), closes leader election/service discovery and `VBucketDiscovery`, waits for async EventBus handlers, calls `DcpClose()`/`Close()` on the Couchbase client, and unregisters Prometheus collectors.
+*   **Distributed tracing (`tracing/`):** Register a custom tracer once before `Start()` via `tracing.RegisterRequestTracer(tracer)` (replaces `*tracing.NoopTracer`, rejects `nil`). `Start()` initializes `tracing.NewTracerComponent()`, with zero-overhead `IsNoop()` fast paths and `ListenerTracerComponent` propagation on legacy consumer events.
 
 ## Behind the Scenes
 
@@ -105,35 +111,39 @@ sequenceDiagram
     Participant CBSrv as Couchbase Server
 
     App->>DcpClient: NewDcp("config.yml", listener)
-    Note over DcpClient: Loads YAML / struct, applies defaults & validates
+    Note over DcpClient: Clones struct / expands YAML, applies defaults & validates
     DcpClient->>CBCli: Connect()
     CBCli->>CBSrv: Establish KV / Metadata connections
     CBSrv-->>CBCli: Connected
-    DcpClient->>CBSrv: Fetch cluster version & bucket info (HTTP)
-    DcpClient->>CBCli: DcpConnectWithOptions(expiryOpcode, changeStreams, osoBackfill)
+    DcpClient->>CBSrv: httpClient.Connect(), GetVersion() & GetBucketInfo() (HTTP)
+    DcpClient->>CBCli: DcpConnectWithOptions(DcpConnectOptions{...})
     CBCli->>CBSrv: Establish DCP connection (flags: deleteTimes, xattrs, noValue)
     CBSrv-->>CBCli: DCP Ready
     DcpClient-->>App: Return Dcp instance
 
     App->>DcpClient: Start()
-    Note over DcpClient: Init Metadata, Membership/VBucketDiscovery, HealthCheck, API
+    Note over DcpClient: Init Tracer, CollectionRegistry, Metadata, VBucketDiscovery, LeaderElection, API & sync fence listeners
     DcpClient->>Stream: NewStream(...) & Open()
-    Stream->>CBCli: OpenStream for assigned vBuckets
-    CBCli->>CBSrv: DCP_ADD_STREAM
+    Stream->>CBCli: OpenStreamWithFilterContext for assigned vBuckets
+    CBCli->>CBSrv: DCP_STREAM_REQ
     CBSrv-->>CBCli: Stream events
+    Note over DcpClient: Subscribe async membership changes, reconcile pending, start HealthCheck, close readyCh
 
     loop Event Stream
         CBSrv-->>CBCli: Send Event (Mutation, Deletion, Expiration)
         CBCli-->>Stream: Deliver via per-vBucket Observer
         Stream->>App: Call listener(ctx)
         App->>Stream: ctx.Ack()
-        Note over Stream: Marks vBucket offset dirty for checkpointing
+        Note over Stream: Advances contiguous FIFO offset & marks dirty
     end
 
-    App->>DcpClient: Close() (or SIGINT/SIGTERM, or finite completion)
-    DcpClient->>Stream: Close Streams & flush checkpoints
+    App->>DcpClient: Close() (or SIGINT/SIGTERM/SIGABRT, healthCheck failure, or finite completion)
+    Note over DcpClient: Stop HealthCheck, st.Abort(), shutdown API
+    DcpClient->>Stream: Stop streams & flush auto-checkpoints (unless fenced)
+    Note over DcpClient: Stop BatchConsumer, LeaderElection, VBucketDiscovery & bus.WaitAsync()
     DcpClient->>CBCli: DcpClose() & Close()
     CBCli->>CBSrv: Close connections
+    Note over DcpClient: Unregister metric collectors
     DcpClient-->>App: Return from Start()
 ```
 

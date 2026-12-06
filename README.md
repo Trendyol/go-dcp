@@ -45,23 +45,23 @@ func listener(ctx *models.ListenerContext) {
     logger.Log.Info(
       "document mutated",
       "vbID", event.VbID,
-      "eventTime", event.EventTime,
+      "eventTime", event.EventTime.UnixMilli(),
       "id", string(event.Key),
-      "value", string(event.Value),
+      "valueLength", len(event.Value),
       "created", event.IsCreated(),
     )
   case models.DcpDeletion:
     logger.Log.Info(
       "document deleted",
       "vbID", event.VbID,
-      "eventTime", event.EventTime,
+      "eventTime", event.EventTime.UnixMilli(),
       "id", string(event.Key),
     )
   case models.DcpExpiration:
     logger.Log.Info(
       "document expired",
       "vbID", event.VbID,
-      "eventTime", event.EventTime,
+      "eventTime", event.EventTime.UnixMilli(),
       "id", string(event.Key),
     )
   }
@@ -88,13 +88,15 @@ go get github.com/Trendyol/go-dcp
 ```
 
 You can construct a client with:
-- `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` with a `models.Listener` callback.
-- `dcp.NewDcpWithLogger(cfg, listener, slogLogger)` — installs a custom standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
-- `dcp.NewExtendedDcp(cfg, consumer)` — uses a full `models.Consumer` (`ConsumeEvent` + `TrackOffset`).
-- `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with value-embedded events, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker` for deferred `AckToken` acks).
-- `dcp.NewTypedDcpWithLogger(cfg, typedConsumer, slogLogger)` — combines `NewTypedDcp` with a custom standard library `*slog.Logger`.
-- `dcp.NewBatchDcp(cfg, batchCfg, batchHandler)` / `dcp.NewBatchDcpWithLogger(...)` — opt-in micro-batch wrapper backed by `models.BatchConsumer` (arena-copied owned payloads, FIFO flush by `MaxEvents`, `MaxBytes`, `FlushInterval`, rebalance, and stream stop, plus `batch.Ack()` / `batch.Commit()` or `AutoAck`).
-- `dcp.ResetCheckpoints(ctx, cfg, req)` — programmatic checkpoint reset helper supporting `clear`, `earliest`, `latest`, and `offsets` (without dialing Couchbase when resetting explicit vBuckets on `file`/`noop` metadata); on `couchbase` metadata it also publishes the monotonic reset epoch so live pods converge automatically.
+- `dcp.NewDcp(cfg, listener)` — accepts a YAML file path (`string`), `*config.Dcp`, or `config.Dcp` with a `models.Listener` callback (deep-copies struct configs via `Clone()`).
+- `dcp.NewDcpWithLogger(cfg, listener, slogLogger)` — validates inputs first, then installs a custom standard library `*slog.Logger` (also bridging `gocbcore` logs) before creating the client.
+- `dcp.NewExtendedDcp(cfg, consumer)` — uses a full `models.Consumer` (`ConsumeEvent` + `TrackOffset`). You can wrap a plain `models.Listener` with `dcp.NewSimpleConsumer(listener)`.
+- `dcp.NewTypedDcp(cfg, typedConsumer)` — zero-allocation fast path accepting `models.TypedConsumer` (`OnMutation`, `OnDeletion`, `OnExpiration` with reusable value-embedded event structs, zero-alloc `ForEachXattr`, and optional `models.AcknowledgerAware` / `models.OffsetTracker` for deferred epoch-fenced `AckToken` acks).
+- `dcp.NewTypedDcpWithLogger(cfg, typedConsumer, slogLogger)` — validates inputs, installs a custom `*slog.Logger`, and creates a typed client.
+- `dcp.NewBatchDcp(cfg, batchCfg, batchHandler)` / `dcp.NewBatchDcpWithLogger(...)` — opt-in micro-batch wrapper backed by `models.BatchConsumer` (arena-copied owned payloads, FIFO flush by `MaxEvents`, `MaxBytes`, `FlushInterval`, rebalance, checkpoint, and stream stop, plus `batch.Ack()` / `batch.Commit()` or `AutoAck`).
+- `dcp.ResetCheckpoints(ctx, cfg, req)` — programmatic offline checkpoint reset helper supporting `clear`, `earliest`, `latest`, and `offsets`. On `file`/`noop` metadata it skips dialing Couchbase for `clear`, `earliest` (unless `checkpoint.autoReset` is `latest`/`offsets`), and explicit-vBucket `offsets` with resolved `vbUUID`s (`vbUUID > 0` or `seqNo == 0`); on `couchbase` metadata it also reserves and publishes dual reset epochs so live pods converge automatically. Returns `stream.ErrReadOnlyMetadata` when `metadata.readOnly` is `true`.
+
+> Configuration setters (`SetMetadata`, `SetMetricCollectors`, `SetEventHandler`, `SetSystemEventHandler`) must be called before `Start()`; calls after `Start()` or `Close()` are ignored with a warning. `SetMetricCollectors` appends across calls.
 
 #### Zero-Allocation `TypedConsumer` Example
 
@@ -125,20 +127,20 @@ See [examples/typed/main.go](examples/typed/main.go) for a complete runnable exa
 | `scopeName`                              |      string       |    no    |  _default  | Single scope name, or `"*"` to stream all scopes and collections dynamically. Cannot be set when `scopes` is used (see [filtering rules](#bucket-scope-and-collection-filtering)).                                                            |
 | `collectionNames`                        |     []string      |    no    |  _default  | Collection names inside `scopeName`, or `["*"]` for all existing and future collections in that scope (defaults to `["*"]` when `scopeName: "*"`). Cannot be set when `scopes` is used.                                                      |
 | `scopes`                                 |  []ScopeFilter    |    no    |  *not set  | Multi-scope subscription list (`[{name, collections}]`). Cannot be combined with `scopeName` or `collectionNames`. See [Bucket, Scope, and Collection Filtering](#bucket-scope-and-collection-filtering) for examples and rules.              |
-| `connectionBufferSize`                   |   uint, string    |    no    |   512kb    | Source bucket TCP connection buffer size (x Node Count). Check this if you get OOM killed.                                                                                                                                                    |
+| `connectionBufferSize`                   |   uint, string    |    no    |   512kb    | Source bucket TCP connection buffer size (`x Node Count`, max `1 GiB`). Check this if you get OOM killed.                                                                                                                                      |
 | `maxQueueSize`                           |        int        |    no    |    2048    | Maximum number of KV requests that can be queued waiting to be sent to a node. Check this if you get queue overflowed or queue full.                                                                                                          |
 | `connectionTimeout`                      |   time.Duration   |    no    |     1m     | Couchbase connection timeout.                                                                                                                                                                                                                 |
 | `maxIdemponentCallAttempts`              |        int        |    no    |     1      | Maximum attempts for idempotent Couchbase management HTTP calls (values `<= 0` default to `1`).                                                                                                                                               |
-| `secureConnection`                       |       bool        |    no    |   false    | Enable TLS connection to Couchbase.                                                                                                                                                                                                           |
-| `rootCAPath`                             |      string       |    no    |  *not set  | Path to root CA PEM file. Required when `secureConnection` is `true`.                                                                                                                                                                         |
-| `debug`                                  |       bool        |    no    |   false    | Enables debug API endpoints (`/states/offset`, `/states/followers`, `/debug/pprof/*`).                                                                                                                                                        |
-| `dcp.bufferSize`                         |   uint, string    |    no    |    4mb     | DCP internal queue buffer size (x Node Count). Accepts integer bytes or size strings like `4mb` or `16mb`. Check this if you get OOM killed.                                                                                                  |
+| `secureConnection`                       |       bool        |    no    |   false    | Enable TLS connection to Couchbase. Also auto-enabled for `couchbases://`, `https://`, `ns_server://`, or schemeless default TLS ports (`18091`, `11207`).                                                                                    |
+| `rootCAPath`                             |      string       |    no    |  *not set  | Optional path to root CA PEM file (supports `os.ExpandEnv` variables). Uses system root CAs when omitted.                                                                                                                                     |
+| `debug`                                  |       bool        |    no    |   false    | Enables debug API endpoints (`/states/offset`, `/states/followers`, `/states/lag`, `POST /checkpoints/reset`, `/debug/pprof/*`).                                                                                                              |
+| `dcp.bufferSize`                         |   uint, string    |    no    |    4mb     | DCP internal queue buffer size (`x Node Count`, max `1 GiB`). Accepts integer bytes or size strings like `4mb` or `16mb`. Check this if you get OOM killed.                                                                                   |
 | `dcp.prefetch.enabled`                   |       bool        |    no    |   false    | Enables a byte-bounded sliding prefetch buffer between `gocbcore` and your consumer so Couchbase can stream the next window while your consumer processes the current one.                                                                    |
-| `dcp.prefetch.bufferSize`                |   uint, string    |    no    | `dcp.bufferSize` | Total byte capacity shared across the prefetch buffer (not multiplied by data node count; `gocbcore` already allocates `dcp.bufferSize` per data node) when `dcp.prefetch.enabled` is `true`. Applies backpressure to DCP once full.            |
-| `dcp.prefetch.workers`                   |        int        |    no    | `GOMAXPROCS` | Number of per-vBucket sharded worker goroutines (`vbID % workers`, `1..1024`, capped at assigned vBucket count) when `dcp.prefetch.enabled` is `true`. Preserves strict per-vBucket event ordering. Recommend `>= dataNodeCount` (higher for blocking I/O sinks); set `1` explicitly only if you need single-goroutine global ordering. |
+| `dcp.prefetch.bufferSize`                |   uint, string    |    no    | `dcp.bufferSize` | Total byte capacity shared across the prefetch buffer (max `1 GiB`, not multiplied by data node count; `gocbcore` already allocates `dcp.bufferSize` per data node) when `dcp.prefetch.enabled` is `true`. Applies backpressure to DCP once full. |
+| `dcp.prefetch.workers`                   |        int        |    no    | `GOMAXPROCS` | Number of per-vBucket sharded worker goroutines (`vbID % workers`, validated `0..1024`; `0` defaults to `GOMAXPROCS` clamped to `1..1024`, capped at assigned vBucket count) when `dcp.prefetch.enabled` is `true`. Preserves strict per-vBucket event ordering. Recommend `>= dataNodeCount` (higher for blocking I/O sinks); set `1` explicitly only if you need single-goroutine global ordering. |
 | `dcp.mode`                               |      string       |    no    |  infinite  | Set `finite` to stream existing events up to the current high sequence numbers (or `dcp.endTime`) and exit automatically; set `infinite` to stream continuously.                                                                               |
-| `dcp.endTime`                            |     time.Time     |    no    |  *not set  | Optional point-in-time upper bound for `dcp.mode: finite` (RFC3339). Drops events strictly after `endTime`; historical `endTime` stops each vBucket early once crossed, while a future `endTime` streams live until the deadline elapses.      |
-| `dcp.connectionBufferSize`               |   uint, string    |    no    |    1mb     | DCP TCP connection buffer size (x Node Count). Check this if you get OOM killed.                                                                                                                                                              |
+| `dcp.endTime`                            |     time.Time     |    no    |  *not set  | Optional point-in-time upper bound for `dcp.mode: finite` (RFC3339, must be non-zero and `>= checkpoint.startTime` / `dcp.listener.skipUntil`). Drops events strictly after `endTime`; historical `endTime` stops each vBucket early once crossed, while a future `endTime` streams live until the deadline elapses. |
+| `dcp.connectionBufferSize`               |   uint, string    |    no    |    1mb     | DCP TCP connection buffer size (`x Node Count`, max `1 GiB`). Check this if you get OOM killed.                                                                                                                                               |
 | `dcp.connectionTimeout`                  |   time.Duration   |    no    |     1m     | DCP connection timeout.                                                                                                                                                                                                                       |
 | `dcp.maxQueueSize`                       |        int        |    no    |    2048    | Maximum number of DCP requests that can be queued waiting to be sent to a node.                                                                                                                                                               |
 | `dcp.listener.skipUntil`                 |     time.Time     |    no    |  *not set  | Skip events whose timestamp is earlier than this time.                                                                                                                                                                                        |
@@ -156,12 +158,12 @@ See [examples/typed/main.go](examples/typed/main.go) for a complete runnable exa
 | `dcp.config.priority`                    |      string       |    no    |    low     | DCP stream priority requested from Couchbase: `low`, `medium`, or `high`. Maps to gocbcore `DcpAgentPriority` (`set_priority` DCP control).                                                                                                   |
 | `leaderElection.enabled`                 |       bool        |    no    |   false    | Set `true` for `kubernetesHa` membership.                                                                                                                                                                                                     |
 | `leaderElection.type`                    |      string       |    no    | kubernetes | Leader election implementation (`kubernetes`).                                                                                                                                                                                                |
-| `leaderElection.config`                  | map[string]string |    no    |  *not set  | Key-values for `kubernetes` leader election: `leaseLockName` (required), `leaseLockNamespace` (required), `leaseDuration` (`8s`), `renewDeadline` (`5s`), `retryPeriod` (`1s`). Requires `leaseDuration > renewDeadline > retryPeriod`.       |
-| `leaderElection.rpc.port`                |        int        |    no    |    8081    | gRPC bi-directional stream port used by leader/follower service discovery in `kubernetesHa` membership.                                                                                                                                      |
-| `leaderElection.rpc.tls.enabled`         |       bool        |    no    |   false    | Enable TLS on the leader/follower gRPC bi-directional stream.                                                                                                                                                                                 |
+| `leaderElection.config`                  | map[string]string |    no    |  *not set  | Key-values for `kubernetes` leader election: `leaseLockName` (required), `leaseLockNamespace` (required), `leaseDuration` (`8s`), `renewDeadline` (`5s`), `retryPeriod` (`1s`). Requires `leaseDuration > renewDeadline + retryPeriod`, `renewDeadline > 1.2 * retryPeriod`, and `leaseDuration < math.MaxInt32` seconds. |
+| `leaderElection.rpc.port`                |        int        |    no    |    8081    | gRPC bi-directional stream port used by leader/follower service discovery in `kubernetesHa` membership (`0` defaults to `8081`; must differ from `api.port` when both are enabled).                                                           |
+| `leaderElection.rpc.tls.enabled`         |       bool        |    no    |   false    | Enable TLS (`MinVersion: TLS 1.2`, hot-reloads rotated PEM files from disk) on the leader/follower gRPC bi-directional stream.                                                                                                                |
 | `leaderElection.rpc.tls.certPath`        |      string       |    no    |  *not set  | PEM certificate path for the gRPC server (and for client authentication in mTLS when set). Required when `leaderElection.rpc.tls.enabled` is `true`.                                                                                          |
 | `leaderElection.rpc.tls.keyPath`         |      string       |    no    |  *not set  | PEM private key path matching `certPath`. Required when `leaderElection.rpc.tls.enabled` is `true`.                                                                                                                                           |
-| `leaderElection.rpc.tls.caPath`          |      string       |    no    |  *not set  | Optional CA PEM bundle path for verifying the leader certificate on clients and follower client certificates when `clientAuth` is `true`.                                                                                                     |
+| `leaderElection.rpc.tls.caPath`          |      string       |    no    |  *not set  | CA PEM bundle path for verifying the leader certificate on clients and follower client certificates when `clientAuth` is `true`. **Required** when `clientAuth` is `true`; optional otherwise.                                                |
 | `leaderElection.rpc.tls.serverName`      |      string       |    no    |  *not set  | Optional TLS server name override (SNI / SAN verification when dialing pods by IP).                                                                                                                                                           |
 | `leaderElection.rpc.tls.clientAuth`      |       bool        |    no    |   false    | Require and verify client certificates (mutual TLS / mTLS) on the gRPC server.                                                                                                                                                                |
 | `leaderElection.rpc.tls.insecureSkipVerify` |    bool        |    no    |   false    | Skip server certificate verification on the gRPC client (development/testing only).                                                                                                                                                           |
@@ -183,10 +185,14 @@ See [examples/typed/main.go](examples/typed/main.go) for a complete runnable exa
 | `metadata.readOnly`                      |       bool        |    no    |   false    | Wraps metadata in a read-only adapter so checkpoints are loaded but never written (useful for debugging).                                                                                                                                     |
 | `metadata.config`                        | map[string]string |    no    |  *not set  | For `couchbase`: `hosts`, `username`, `password`, `bucket`, `scope`, `collection`, `maxQueueSize` (`2048`), `maxConcurrency` (`64`), `connectionBufferSize` (`512kb` x Node Count), `connectionTimeout` (`1m`), `secureConnection`, `rootCAPath`. For `file`: `fileName`. |
 | `api.disabled`                           |       bool        |    no    |   false    | Disable the HTTP API server (metrics, health, rebalance, membership, and debug endpoints).                                                                                                                                                    |
-| `api.port`                               |        int        |    no    |    8080    | HTTP API listen port (`0..65535`). Multiple `go-dcp` instances in the same process configured with the same port share a single HTTP server and `/metrics` endpoint.                                                                          |
-| `metric.path`                            |      string       |    no    |  /metrics  | Prometheus metrics endpoint path.                                                                                                                                                                                                             |
-| `metric.labels`                          | map[string]string |    no    |  *not set  | Optional custom Prometheus constant labels attached to every metric of this instance (valid Prometheus label names, not starting with `__`). Merged with default `bucket` and `group` labels.                                                 |
-| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`, `error`) using standard library `log/slog` JSON output. Ignored if a custom `*slog.Logger` is installed via `NewDcpWithLogger`, `NewTypedDcpWithLogger`, or `logger.Set`.                        |
+| `api.bindAddress`                        |      string       |    no    |  `""`      | Optional IP/hostname bind address for the HTTP API listener (default `""` listens on `:<port>`). Rejects whitespace and control characters.                                                                                                   |
+| `api.port`                               |        int        |    no    |    8080    | HTTP API listen port (`0..65535`; `0` defaults to `8080` via `ApplyDefaults*`). Multiple `go-dcp` instances in the same process sharing the same `(api.bindAddress, api.port)` share a single HTTP server. Must differ from `leaderElection.rpc.port` when both are enabled. |
+| `api.authToken`                          |      string       |    no    |  *not set  | Optional Bearer token required (`Authorization: Bearer <token>`, constant-time check) on operational and debug routes (`/rebalance`, `/membership/info`, `/checkpoints/reset`, `/states/*`, `/debug/pprof/*`). Probes (`/livez`, `/readyz`, `/status`) and `metric.path` remain unprotected. Redacted in logs. |
+| `metric.path`                            |      string       |    no    |  /metrics  | Prometheus metrics endpoint path. Rejects `:*+?#`, whitespace, and reserved API routes (`/status`, `/livez`, `/readyz`, `/rebalance`, `/states/*`, `/checkpoints/reset`, `/membership/info`, `/debug/pprof*`).                                |
+| `metric.labels`                          | map[string]string |    no    |  *not set  | Optional custom Prometheus constant labels attached to every metric of this instance (valid Prometheus label names, valid UTF-8 values, cannot start with `__` or be `le`/`quantile`). Merged with default `bucket` and `group` labels without overwriting existing variable labels. |
+| `logging.level`                          |      string       |    no    |    info    | Logging level (`trace`, `debug`, `info`, `warn`/`warning`, `error`) using standard library `log/slog` JSON output. Ignored if a custom `*slog.Logger` is installed via `NewDcpWithLogger`, `NewTypedDcpWithLogger`, `NewBatchDcpWithLogger`, or `logger.Set`. |
+
+> **Cross-field validation & secret redaction:** `kubernetesHa` requires `leaderElection.enabled: true`; `leaderElection.enabled: true` cannot be combined with `dcp.group.membership.type: couchbase`; `dynamic` membership requires `api.disabled: false`; and `api.port` (when `> 0`) must differ from `leaderElection.rpc.port` when both are enabled. Startup logs, `Dcp.LogValue()`/`String()`, and `CouchbaseMetadata.LogValue()`/`String()` automatically redact `password`, `api.authToken`, URL credentials/tokens (`config.SanitizeURLCredentials`, `config.SanitizeHostListString`), and sensitive config map keys.
 
 #### Bucket, Scope, and Collection Filtering
 
@@ -275,8 +281,9 @@ scopes:
 | `GO_DCP__DCP_GROUP_MEMBERSHIP_MEMBERNUMBER` | int  | dcp.group.membership.memberNumber | Overrides member number without editing config files or redeploying.    |
 | `GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS` | int  | dcp.group.membership.totalMembers | Overrides total member count without editing config files or redeploying. |
 
-2. **YAML placeholder expansion:** When loading configuration from a YAML file path, scalar values containing `${ENV_VAR}` are expanded from environment variables before decoding.
-3. **Kubernetes pod identity:** `POD_NAME` (used by `kubernetesStatefulSet` and `kubernetesHa`) and `POD_NAMESPACE` (used by `kubernetesHa`) are read when present, falling back to hostname / in-cluster service account namespace.
+2. **YAML placeholder expansion:** When loading configuration from a YAML file path, scalar values containing `${ENV_VAR}` are expanded when the variable is set (`os.LookupEnv`; unset placeholders remain verbatim). Quoted strings, null literals (`~`/`null`/`Null`/`NULL`), and values containing `\n`, `\r`, or `#` stay `!!str`.
+3. **CA path expansion:** `rootCAPath` expands environment variables via `os.ExpandEnv` for both YAML and Go struct configs.
+4. **Kubernetes pod identity:** `POD_NAME` (used by `kubernetesStatefulSet` and `kubernetesHa`), `POD_NAMESPACE` (used by `kubernetesHa`, falling back to the in-cluster service account namespace then `"default"`), and `POD_IP` (used by `kubernetesHa` before falling back to the Kubernetes Pod API).
 
 ### Monitoring
 
@@ -286,22 +293,22 @@ The client exposes an HTTP API (enabled by default on `:8080`) with operational 
 
 | Endpoint                | Description                                                                                                                | Debug Mode | Condition / Body                                             |
 |-------------------------|----------------------------------------------------------------------------------------------------------------------------|:----------:|--------------------------------------------------------------|
-| `GET /livez`            | Local in-process liveness check (no external Couchbase ping); returns `200 OK` (`OK`) while the API/stream are alive, or `503 Service Unavailable` when shutting down or permanently closed. Recommended for Kubernetes `livenessProbe`. |            | Always registered when `api.disabled` is `false`             |
-| `GET /readyz`           | Verifies the stream is open, active DCP streams match assigned vBuckets (in infinite mode), and Couchbase KV is reachable (cached KV-only ping with `2s` TTL/timeout). Recommended for Kubernetes `readinessProbe`. |            | Always registered when `api.disabled` is `false`             |
-| `GET /status`           | Performs a cached KV-only Couchbase ping (`2s` TTL/timeout) and, in infinite mode when open, verifies active DCP streams match assigned vBuckets (skipped while closed during startup/rebalance and in finite mode); returns `200 OK` (`OK`) or `503 Service Unavailable`. |            | Always registered when `api.disabled` is `false`             |
-| `GET /rebalance`        | Triggers a vBucket rebalance operation on the active stream.                                                               |            |                                                              |
-| `GET /states/offset`    | Returns the current in-memory offsets for each assigned vBucket.                                                           |     x      |                                                              |
-| `GET /states/followers` | Returns the list of follower clients when leader-election service discovery (`kubernetesHa`) is enabled.                   |     x      |                                                              |
-| `GET /states/lag`       | Returns a JSON snapshot of `open`, active/expected streams, `totalLag`, `unackedEvents`, `oldestUnackedAgeSeconds`, and per-vBucket `seqNo`/`highSeqNo`/`lag`. |     x      |                                                              |
-| `POST /checkpoints/reset` | Resets checkpoints (`clear`, `earliest`, `latest`, or `offsets`) without flushing stale offsets. On `couchbase` metadata, coordinates cluster-wide across all pods via CAS fencing and a per-group reset epoch doc (`_connector:cbgo:<group>:reset`), pausing/reopening only pods whose assigned vBuckets intersect the reset (`"allVBuckets": true` resets all vBuckets across the group). Requires `?group=` or `?bucket=` when multiple debug instances share a port. |     x      | Body: `{"mode":"earliest","allVBuckets":true}` (or `"vBuckets":[0,1]` / `"offsets":{...}`) |
-| `GET /debug/pprof/*`    | [Fiber Pprof](https://docs.gofiber.io/api/middleware/pprof/) profiling endpoints.                                          |     x      |                                                              |
-| `PUT /membership/info`  | Updates `memberNumber`/`totalMembers` (`1 <= memberNumber <= totalMembers <= 4096`) and triggers rebalance if changed.     |            | Registered when `dcp.group.membership.type` is `dynamic`; body: `{"memberNumber": 1, "totalMembers": 3}` |
+| `GET /livez`            | Local in-process liveness check (no external Couchbase ping); returns `200 OK` (`OK`) while the API/stream are alive, or `503 Service Unavailable` when shutting down, permanently closed, or `healthCheck.maxAckAge` is exceeded. Recommended for Kubernetes `livenessProbe`. |            | Always registered when `api.disabled` is `false` (unauthenticated) |
+| `GET /readyz`           | Runs liveness checks (shutdown, closed, `healthCheck.maxAckAge`), verifies the stream is open and active DCP streams match assigned vBuckets (in infinite mode), and checks Couchbase KV reachability (cached KV-only ping with `2s` TTL/timeout). Recommended for Kubernetes `readinessProbe`. |            | Always registered when `api.disabled` is `false` (unauthenticated) |
+| `GET /status`           | Runs liveness checks (including `healthCheck.maxAckAge`), performs a cached KV-only Couchbase ping (`2s` TTL/timeout), and in infinite mode when open verifies active DCP streams match assigned vBuckets (skipped while closed during startup/rebalance and in finite mode); returns `200 OK` (`OK`) or `503 Service Unavailable`. |            | Always registered when `api.disabled` is `false` (unauthenticated) |
+| `GET` / `POST /rebalance` | Triggers a vBucket rebalance operation on the active stream (`503 Service Unavailable` while shutting down).             |            | Protected by `api.authToken` when configured                 |
+| `GET /states/offset`    | Returns the current in-memory offsets for each assigned vBucket (keyed by `instanceID` when multiple instances match).     |     x      | Protected by `api.authToken` when configured                 |
+| `GET /states/followers` | Returns the list of follower clients when leader-election service discovery (`kubernetesHa`) is enabled (keyed by `instanceID` when multiple instances match). |     x      | Protected by `api.authToken` when configured                 |
+| `GET /states/lag`       | Returns a JSON snapshot of `open`, active/expected streams, `totalLag`, `unackedEvents`, `oldestUnackedAgeSeconds`, and per-vBucket `vBuckets` (`seqNo`/`highSeqNo`/`lag`). High seqNos use a `3s` timeout, `2s` TTL cache, and `singleflight` (`503` on fetch error). |     x      | Protected by `api.authToken` when configured                 |
+| `POST /checkpoints/reset` | Strictly decoded (`DisallowUnknownFields`, no trailing tokens) checkpoint reset (`clear`, `earliest`, `latest`, or `offsets`) without flushing stale offsets; timeout `max(30s, checkpoint.timeout)`. On `couchbase` metadata, coordinates cluster-wide across all pods via CAS fencing and dual reset epochs (`_connector:cbgo:<group>:reset`). Returns `409 Conflict` if a reset is already in flight (`501` if unsupported, `503` while shutting down/on failure). Requires `?group=`, `?bucket=`, or `?instance=` when multiple debug instances share a server. |     x      | Body: `{"mode":"earliest","allVBuckets":true}` (or `"vBuckets":[0,1]` / `"offsets":{...}`) |
+| `GET /debug/pprof/*`    | [Fiber Pprof](https://docs.gofiber.io/api/middleware/pprof/) profiling endpoints. On shared servers, authorizes against every debug instance's `api.authToken` (ignoring query filters). |     x      | Protected by `api.authToken` when configured                 |
+| `PUT /membership/info`  | Strictly decoded (`DisallowUnknownFields`, no trailing tokens) update of `memberNumber`/`totalMembers` (`1 <= memberNumber <= totalMembers <= 4096`), triggering rebalance if changed. |            | Active when `dcp.group.membership.type` is `dynamic`; body: `{"memberNumber": 1, "totalMembers": 3}` |
 
-Prometheus metrics are exposed at `metric.path` (default `/metrics`). When multiple `go-dcp` instances run in the same Go process on the same `api.port`, they share a single HTTP server and `/metrics` endpoint (the server stays running until the last instance shuts down). Each instance's `cbgo_*` and custom `SetMetricCollectors` metrics are automatically tagged with `bucket` (`bucketName`), `group` (`dcp.group.name`), and any custom `metric.labels` so instances remain cleanly separated in Prometheus (with automatic `dcp_instance` disambiguation if two instances share identical labels). Multi-instance operational endpoints (`/livez`, `/readyz`, `/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/states/lag`, `/checkpoints/reset`, `/membership/info`) also support optional `?group=` and `?bucket=` query filters. Multi-instance `/status` and `/readyz` checks execute concurrently across matched instances.
+Prometheus metrics are exposed at `metric.path` (default `/metrics`, unauthenticated, OpenMetrics-enabled, concurrent gather with panic recovery). When multiple `go-dcp` instances run in the same Go process on the same `(api.bindAddress, api.port)`, they share a single HTTP server (staying up until the last instance shuts down). Each instance's `cbgo_*` and custom `SetMetricCollectors` metrics are automatically tagged with `bucket` (`bucketName`), `group` (`dcp.group.name`), and any custom `metric.labels` (with automatic `dcp_instance` disambiguation if two instances share identical labels). Multi-instance operational endpoints (`/livez`, `/readyz`, `/status`, `/rebalance`, `/states/offset`, `/states/followers`, `/states/lag`, `/checkpoints/reset`, `/membership/info`) support optional `?group=`, `?bucket=`, and `?instance=` query filters (`404` when no instance matches, or `401 Unauthorized` with `WWW-Authenticate: Bearer` on protected routes if any instance sets `api.authToken`). Multi-instance `/status` and `/readyz` checks execute concurrently across matched instances.
 
 ### Exposed Metrics
 
-Every metric below (as well as custom collectors passed via `SetMetricCollectors`) automatically carries `bucket` and `group` labels when configured, plus any custom `metric.labels`.
+In addition to Go runtime, process, and `fiberprometheus` HTTP metrics, every `cbgo_*` metric below (and custom collectors passed via `SetMetricCollectors`) automatically carries `bucket` and `group` labels when configured, plus any custom `metric.labels` (never overwriting existing variable labels). Lag gauges are omitted on a scrape if the cached high-seqNo fetch (`3s` timeout, `2s` TTL, `singleflight`) fails; under `consistent` assignment, `cbgo_vbucket_range_start_current` / `cbgo_vbucket_range_end_current` report the min/max assigned vBucket ID (`0` when empty).
 
 | Metric Name                            | Description                                             | Labels                                        | Value Type |
 |----------------------------------------|---------------------------------------------------------|-----------------------------------------------|------------|
@@ -356,17 +363,23 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 
 | Go DCP Version | Minimum Couchbase Server Version |
 |----------------|----------------------------------|
-| x<1.1.16       | 6.5.x                            |
-| 1.1.16>=x      | 5.x.x                            |
+| `x < 1.1.16`   | 6.5.x                            |
+| `x >= 1.1.16`  | 5.x.x                            |
 
+- **Go & SDK:** Requires Go `1.26.0` (`toolchain go1.26.11` in `go.mod`; `Dockerfile` builds with `golang:1.27.4-alpine` into `alpine:3.24` running as non-root `65532:65532`) and uses `github.com/couchbase/gocbcore/v10` `v10.10.1`.
+- **CI-tested Couchbase Server matrix:** Full suite (`master` / schedule) covers `5.0.1`, `5.1.3`, `5.5.6`, `6.0.5`, `6.5.2`, `6.6.6`, `7.0.5`, `7.1.6`, `7.2.5`, `7.6.5`, `7.6.11`, and `8.0.3` (PR subset: `5.0.1`, `6.5.2`, `7.6.5`, `7.6.11`, `8.0.3`).
+- On Couchbase Server `< 5.5.0`, rebalances automatically fall back to full-teardown mode (incremental diff-based rebalancing is enabled on `5.5.0+`).
 - On Couchbase Server `6.5.0+`, `go-dcp` automatically enables `UseExpiryOpcode` and `memd.DcpOpenFlagIncludeDeleteTimes` so expired documents arrive as `models.DcpExpiration` (and deletions carry delete timestamps). Older servers emit expirations as `models.DcpDeletion`.
+- On Couchbase Server `7.1.0+` persistent buckets, `dcp.config.enableOSOBackfill: true` negotiates Out-of-Sequence-Order backfill snapshots (skipped with a warning on older servers or ephemeral buckets).
 - On Couchbase Server `7.2.0+` with Magma buckets, DCP change streams are enabled by default unless `dcp.config.disableChangeStreams: true`.
 
 ## Breaking Changes
 
-| Date taking effect | Version | Change                                                                                 | How to check        |
-|--------------------|---------|----------------------------------------------------------------------------------------|---------------------|
-| December 14, 2023  | v1.1.19 | dcp.config.[DisableExpiryOpcode,DisableStreamEndByClient, EnableChangeStreams] removed | Review your configs |
+| Date taking effect | Version | Change | How to check |
+|--------------------|---------|--------|--------------|
+| December 14, 2023  | v1.1.19 | `dcp.config.[DisableExpiryOpcode, DisableStreamEndByClient, EnableChangeStreams]` removed | Review your configs |
+| —                  | v1.2.16, v1.2.17 | Retracted in `go.mod` | Upgrade to the latest `1.x` release |
+| December 6, 2026   | v1.4.2  | Default buffer sizes lowered (`connectionBufferSize: 512kb`, `dcp.bufferSize: 4mb`, `dcp.connectionBufferSize: 1mb`, `1 GiB` cap); strict JSON decoding on `PUT /membership/info` & `POST /checkpoints/reset`; tighter `leaderElection.config` checks (`leaseDuration > renewDeadline + retryPeriod`, `renewDeadline > 1.2 * retryPeriod`); `leaderElection.rpc.tls.caPath` required when `clientAuth: true`; inbound gRPC `RebalanceRequest` disabled by default (`servicediscovery.WithAllowInboundRebalance`) | Run `Validate()` and check API/RPC callers |
 
 ### Examples
 
@@ -374,32 +387,53 @@ Every metric below (as well as custom collectors passed via `SetMetricCollectors
 - [zero-allocation `TypedConsumer` + `log/slog` example](examples/typed/main.go)
 - [multiple go-dcp instances sharing `/metrics` example](examples/multi/main.go)
 - [couchbase membership config](examples/simple/config.yml) - thanks to [@onursak](https://github.com/onursak)
+- [kubernetes default config](examples/simple/config_k8s_default.yml) and [Kubernetes manifests](examples/simple/kubernetes)
 - [kubernetesStatefulSet membership config](examples/simple/config_k8s_stateful_set.yml)
 - [kubernetesHa membership config](examples/simple/config_k8s_leader_election.yml)
 - [static membership config](examples/simple/config_static.yml)
 - [dynamic membership config](examples/simple/config_dynamic.yml)
+- [noop metadata config](examples/simple/config_noop.yml)
 
 ### Testing
 
-- **Unit tests (with race detector):**
+- **Unit tests, coverage, & linting** (`golangci-lint v2.15.0`, `goreleaser v2.8.2`):
   ```sh
-  make test
+  make init      # install golangci-lint@v2.15.0 and fieldalignment@v0.53.0
+  make test      # unit tests with race detector
+  make coverage  # unit tests with coverage report
+  make lint      # run golangci-lint on root module (use `make linter` for fieldalignment + --fix)
   ```
-- **Live 3-node Couchbase integration tests** (stop/resume, finite mode, dynamic/couchbase membership, rebalance, rollback, hard & graceful failover, collections/deletions/expirations, ephemeral buckets, async batching):
+  CI also runs `golangci-lint` on `./test/k8s` (`--build-tags=k8s_integration`) and `test/integration`, checks `golangci-lint fmt --config=.golangci.yml --diff`, and validates `.goreleaser.yml` with `goreleaser check`.
+- **Live 3-node Couchbase integration tests** (stop/resume, finite mode, dynamic/couchbase membership incl. file metadata, manual API & topology rebalance, rollback, hard & graceful failover, collections/scope system events, deletions/expirations, XATTRs/Snappy compression, OSO backfill, Magma change history, ephemeral buckets, live/offline checkpoint reset, typed/batch consumers, HTTP ops + `?instance=` filtering):
   ```sh
-  make create-cluster version=8.0.3
-  cd test/integration && CB_REQUIRE_CLUSTER=true go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
-  make delete-cluster
+  make create-cluster version=8.0.3 hosts_path=/tmp/cb_hosts.txt
+  cd test/integration && CB_REQUIRE_CLUSTER=true CB_HOSTS="$(paste -sd, /tmp/cb_hosts.txt)" go test -v -race -count=1 -timeout=20m -run "^(TestCouchbase|TestIntegration_)" .
+  make delete-cluster && rm -f /tmp/cb_hosts.txt
   ```
-  Override cluster targets with `CB_HOSTS`, `CB_USERNAME`, and `CB_PASSWORD`. When `CB_REQUIRE_CLUSTER` is unset and no cluster is reachable, integration tests skip cleanly.
-- **Kubernetes HA (`kubernetesHa` + gRPC bidi/mTLS) `kind` integration tests:**
+  Override cluster targets with `CB_HOSTS`, `CB_USERNAME`, `CB_PASSWORD`, `CB_VERSION`, and `CB_LOG_LEVEL`. Helper scripts in `scripts/` (`create_cluster.sh`, `delete_cluster.sh`, `cluster.sh`) support custom node counts, memory limits, subnets, ports, and `--skip-travel-sample`. When `CB_REQUIRE_CLUSTER` is unset and no cluster is reachable, integration tests skip cleanly.
+- **Single-node throughput test (testcontainers, default `CB_VERSION=8.0.3`):**
+  ```sh
+  cd test/integration && CB_VERSION=8.0.3 go test -v -count=1 -timeout=10m -run "^TestDcp$" .
+  ```
+- **Kubernetes HA (`kubernetesHa` + gRPC bidi/mTLS) `kind` integration tests (`kind v0.27.0`):**
   ```sh
   kind create cluster --name go-dcp-ha --kubeconfig /tmp/kind-kubeconfig --wait 120s
   docker build -f test/k8s/Dockerfile -t go-dcp-k8s-ha-test:local .
   kind load docker-image go-dcp-k8s-ha-test:local --name go-dcp-ha
-  KUBECONFIG=/tmp/kind-kubeconfig K8S_REQUIRE_CLUSTER=true go test -v -race -tags=k8s_integration -count=1 -timeout=10m ./test/k8s
-  kind delete cluster --name go-dcp-ha
+  KUBECONFIG=/tmp/kind-kubeconfig K8S_REQUIRE_CLUSTER=true K8S_HA_IMAGE=go-dcp-k8s-ha-test:local go test -v -race -tags=k8s_integration -count=1 -timeout=10m -run "^TestK8sIntegration_KubernetesHA_" ./test/k8s
+  kind delete cluster --name go-dcp-ha && rm -f /tmp/kind-kubeconfig
   ```
+- **Kubernetes Couchbase membership `kind` integration tests:**
+  ```sh
+  bash scripts/create_cluster.sh --version 8.0.3 --total-node 1 --memory-as-mb 768 --skip-travel-sample --hosts-path /tmp/cb_hosts.txt
+  kind create cluster --name go-dcp-cb-membership --kubeconfig /tmp/kind-cb-kubeconfig --wait 120s
+  docker network connect couchbase go-dcp-cb-membership-control-plane
+  docker build -f test/k8s/Dockerfile -t go-dcp-k8s-ha-test:local .
+  kind load docker-image go-dcp-k8s-ha-test:local --name go-dcp-cb-membership
+  KUBECONFIG=/tmp/kind-cb-kubeconfig K8S_REQUIRE_CLUSTER=true CB_REQUIRE_CLUSTER=true CB_HOSTS="$(paste -sd, /tmp/cb_hosts.txt)" K8S_HA_IMAGE=go-dcp-k8s-ha-test:local go test -v -race -tags=k8s_integration -count=1 -timeout=15m -run "^TestK8sIntegration_CouchbaseMembership$" ./test/k8s
+  kind delete cluster --name go-dcp-cb-membership && rm -f /tmp/kind-cb-kubeconfig /tmp/cb_hosts.txt && make delete-cluster
+  ```
+  *(Note: `test/k8s` Couchbase membership tests read `CB_USER` / `CB_PASS`, whereas `test/integration` reads `CB_USERNAME` / `CB_PASSWORD`.)*
 
 ## Grafana Metric Dashboard
 

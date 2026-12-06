@@ -1237,12 +1237,8 @@ func cloneAndRedactMap(src map[string]string) map[string]string {
 		case isSensitiveConfigKey(k):
 			cloned[k] = redactedSecretMask
 		case strings.EqualFold(k, config.CouchbaseMetadataHostsConfig):
-			parts := strings.Split(v, ",")
-			for i, p := range parts {
-				parts[i] = sanitizeHostURL(strings.TrimSpace(p))
-			}
-			cloned[k] = strings.Join(parts, ",")
-		case strings.Contains(v, "://") && (strings.Contains(v, "@") || strings.Contains(v, "?")):
+			cloned[k] = config.SanitizeHostListString(v)
+		case strings.Contains(v, "://") && strings.ContainsAny(v, "@?#"):
 			cloned[k] = sanitizeHostURL(v)
 		default:
 			cloned[k] = v

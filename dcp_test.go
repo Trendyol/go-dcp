@@ -1466,28 +1466,356 @@ func TestDcp_Iteration4Hardening(t *testing.T) {
 		if gotNoMangle != "couchbases://cb.local:11207/b?user=alice@corp.com" {
 			t.Fatalf("unexpectedly mangled URL without userinfo: %q", gotNoMangle)
 		}
-		for _, raw := range []string{
-			"https://admin:psecret@host.local/v1/k=v",
-			"ldap://admin:psecret@ldap.local/dc=example,dc=com",
-			"couchbases://admin:psecret@cb.local:11207/a&b?token=qsecret",
-			"couchbases://admin:1234?psecret@cb.local:11207/b",
-			"couchbases://admin:1234/xyz?psecret@cb.local:11207/b",
-			"couchbases://admin:1234?a=1&psecret@cb.local:11207/b",
-			"couchbases://admin:psecret]?x@cb.local:11207/b",
-			"couchbases://psecret?x@cb.local:11207/b",
-			"couchbases://?psecret@cb.local",
-			"couchbases://admin:psecret?a=1@cb.local/v1/k=v",
-			"couchbases://admin:1234/x?a=1&psecret@cb.local:11207/v1/k=v",
-			"couchbases://[admin:psecret]?a=1@cb.local/b",
-		} {
-			san := sanitizeHostURL(raw)
-			if strings.Contains(san, "psecret") || strings.Contains(san, "qsecret") {
-				t.Fatalf("sanitizeHostURL(%q) leaked secret: %q", raw, san)
+		exactCases := []struct {
+			raw  string
+			want string
+		}{
+			// Valid URLs with query @ and sensitive query tokens (must neither leak nor mangle).
+			{
+				raw:  "couchbases://cb.local:11207?user=alice@corp.com&token=qsecret",
+				want: "couchbases://cb.local:11207?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207?user=alice@corp.com/sub&token=qsecret",
+				want: "couchbases://cb.local:11207?user=alice@corp.com/sub&token=*****",
+			},
+			{
+				raw:  "cb.local:11207?user=alice@corp.com&token=qsecret",
+				want: "cb.local:11207?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?alice@corp.com&token=qsecret",
+				want: "couchbases://cb.local:11207/b?alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://admin:psecret@cb.local:11207/b?alice@corp.com&token=qsecret",
+				want: "couchbases://*****@cb.local:11207/b?alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?user=alice@corp.com&token=qsecret&next=https://x.local/p?a=1",
+				want: "couchbases://cb.local:11207/b?user=alice@corp.com&token=*****&next=https://x.local/p?a=1",
+			},
+			{
+				raw:  "couchbases://admin:psecret@cb.local:11207/b?user=alice@corp.com&token=qsecret&q=why?",
+				want: "couchbases://*****@cb.local:11207/b?user=alice@corp.com&token=*****&q=why?",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?user=alice@corp.com&token=qsecret#frag?x=1",
+				want: "couchbases://cb.local:11207/b?user=alice@corp.com&token=*****#frag?x=1",
+			},
+			{
+				raw:  "couchbases://node1:11207,node2/b?user=alice@corp.com&token=qsecret",
+				want: "couchbases://node1:11207,node2/b?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://[2001:db8::1]:11207,[2001:db8::2]:11207/b?user=alice@corp.com&token=qsecret",
+				want: "couchbases://[2001:db8::1]:11207,[2001:db8::2]:11207/b?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://node1:11207,node2:11207?user=alice@corp.com&token=qsecret",
+				want: "couchbases://node1:11207,node2:11207?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:/b?user=alice@corp.com&token=qsecret",
+				want: "couchbases://cb.local:/b?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "//cb.local:11207/b?user=alice@corp.com&token=qsecret",
+				want: "//cb.local:11207/b?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "file:///path/to/file?user=alice@corp.com&token=qsecret",
+				want: "file:///path/to/file?user=alice@corp.com&token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207?user=alice@&token=qsecret",
+				want: "couchbases://cb.local:11207?user=alice@&token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207?user=alice@/sub&token=qsecret",
+				want: "couchbases://cb.local:11207?user=alice@/sub&token=*****",
+			},
+			// Preserved valid URLs without secrets.
+			{
+				raw:  "couchbases://cb.local:11207?user=alice@corp.com",
+				want: "couchbases://cb.local:11207?user=alice@corp.com",
+			},
+			{
+				raw:  "cb.local:11207?user=alice@corp.com",
+				want: "cb.local:11207?user=alice@corp.com",
+			},
+			{
+				raw:  "https://registry.local/v2?image=app@sha256:deadbeef",
+				want: "https://registry.local/v2?image=app@sha256:deadbeef",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?user=alice@[2001:db8::1]",
+				want: "couchbases://cb.local:11207/b?user=alice@[2001:db8::1]",
+			},
+			{
+				raw:  "couchbases://[2001:db8::1]:11207/b?user=alice@corp.com",
+				want: "couchbases://[2001:db8::1]:11207/b?user=alice@corp.com",
+			},
+			{
+				raw:  "https://docs.example.com/page#alice@corp.com",
+				want: "https://docs.example.com/page#alice@corp.com",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?alice@corp.com&x=1",
+				want: "couchbases://cb.local:11207/b?alice@corp.com&x=1",
+			},
+			// Passwords with unencoded '/', '?', '@', '#', invalid host prefixes, and path '=' / '&'.
+			{
+				raw:  "https://admin:psecret@host.local/v1/k=v",
+				want: "https://*****@host.local/v1/k=v",
+			},
+			{
+				raw:  "ldap://admin:psecret@ldap.local/dc=example,dc=com",
+				want: "ldap://*****@ldap.local/dc=example,dc=com",
+			},
+			{
+				raw:  "couchbases://admin:psecret@cb.local:11207/a&b?token=qsecret",
+				want: "couchbases://*****@cb.local:11207/a&b?token=*****",
+			},
+			{
+				raw:  "couchbases://admin:1234?psecret@cb.local:11207/b",
+				want: "couchbases://*****@cb.local:11207/b",
+			},
+			{
+				raw:  "couchbases://admin:1234/xyz?psecret@cb.local:11207/b",
+				want: "couchbases://*****@cb.local:11207/b",
+			},
+			{
+				raw:  "couchbases://admin:1234?a=1&psecret@cb.local:11207/b",
+				want: "couchbases://*****@cb.local:11207/b",
+			},
+			{
+				raw:  "couchbases://admin:1234/x?a=1&psecret@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:1234/psecret?a=1@cb.local:11207/a&b",
+				want: "couchbases://*****@cb.local:11207/a&b",
+			},
+			{
+				raw:  "couchbases://[::1]:1234?a=1&psecret@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret]?x@cb.local:11207/b",
+				want: "couchbases://*****@cb.local:11207/b",
+			},
+			{
+				raw:  "couchbases://psecret?x@cb.local:11207/b",
+				want: "couchbases://*****@cb.local:11207/b",
+			},
+			{
+				raw:  "couchbases://psecret?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://?psecret@cb.local",
+				want: "couchbases://*****@cb.local",
+			},
+			{
+				raw:  "couchbases://admin:psecret?a=1@cb.local/v1/k=v",
+				want: "couchbases://*****@cb.local/v1/k=v",
+			},
+			{
+				raw:  "couchbases://admin:1234/x?a=1&psecret@cb.local:11207/v1/k=v",
+				want: "couchbases://*****@cb.local:11207/v1/k=v",
+			},
+			{
+				raw:  "couchbases://[admin:psecret]?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@/x?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@k=v?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@a&b?x=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@?a=1@[2001:db8::1]/x&y",
+				want: "couchbases://*****@[2001:db8::1]/x&y",
+			},
+			{
+				raw:  "couchbases://admin:psecret@pass:word?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@pass:word/x?a=1@cb.local:11207/a&b",
+				want: "couchbases://*****@cb.local:11207/a&b",
+			},
+			{
+				raw:  "couchbases://admin:psecret@[bad:ipv6]?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://:1234/psecret?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:psecret:1234/x?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://p]secret?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://a[psecret]?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://a=psecret?b=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://a&psecret?b=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://p#secret?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://[::1%admin:psecret]?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:01234/psecret?a=1@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:1234/x#y?a=1&psecret@cb.local/b",
+				want: "couchbases://*****@cb.local/b",
+			},
+			{
+				raw:  "couchbases://admin:1234#psecret@cb.local",
+				want: "couchbases://*****@cb.local",
+			},
+			// Schemeless URLs containing "://".
+			{
+				raw:  "admin:psecret@cb.local:11207/b?next=https://other.local",
+				want: "*****@cb.local:11207/b?next=https://other.local",
+			},
+			{
+				raw:  "cb.local:11207/b?token=qsecret&next=https://other.local",
+				want: "cb.local:11207/b?token=*****&next=https://other.local",
+			},
+			{
+				raw:  "admin:p://secret@cb.local:11207/b",
+				want: "*****@cb.local:11207/b",
+			},
+			// Raw embedded URLs, percent-encoded keys, secondary '?', fragments, semicolons.
+			{
+				raw:  "https://cb.local:8091/proxy?target=https://admin:embeddedsecret@internal.local/api",
+				want: "https://cb.local:8091/proxy?target=https://*****@internal.local/api",
+			},
+			{
+				raw:  "https://cb.local:8091/proxy?target=https://admin:embeddedsecret@internal.local:8091/api&ok=1",
+				want: "https://cb.local:8091/proxy?target=https://*****@internal.local:8091/api&ok=1",
+			},
+			{
+				raw:  "https://cb.local:8091/proxy?target=https://internal.local/api?token=innersecret&ok=1",
+				want: "https://cb.local:8091/proxy?target=https://internal.local/api?token=*****&ok=1",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?%74oken=qsecret&api%5Fkey=ksecret",
+				want: "couchbases://cb.local:11207/b?%74oken=*****&api%5Fkey=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?a=1?token=qsecret",
+				want: "couchbases://cb.local:11207/b?a=1?token=*****",
+			},
+			{
+				raw:  "couchbases://cb.local:11207/b?a=1;token=qsecret",
+				want: "couchbases://cb.local:11207/b?a=1;token=*****",
+			},
+			{
+				raw:  "https://cb.local:8091/cb?token=qsecret#section",
+				want: "https://cb.local:8091/cb?token=*****#section",
+			},
+			{
+				raw:  "https://cb.local:8091/cb?ok=1#token=fsecret",
+				want: "https://cb.local:8091/cb?ok=1#token=*****",
+			},
+			// Malformed / truncated authorities before query.
+			{
+				raw:  "couchbases://admin:psecret@",
+				want: "couchbases://*****@",
+			},
+			{
+				raw:  "couchbases://admin:psecret@/path",
+				want: "couchbases://*****@/path",
+			},
+			{
+				raw:  "couchbases://admin:psecret@?a=1",
+				want: "couchbases://*****@?a=1",
+			},
+			{
+				raw:  "couchbases://admin:psecret@#frag",
+				want: "couchbases://*****@#frag",
+			},
+			{
+				raw:  "couchbases://admin:psecret@host=bad",
+				want: "couchbases://*****@host=bad",
+			},
+			{
+				raw:  "couchbases://admin:psecret@cb.local&x=1",
+				want: "couchbases://*****@cb.local&x=1",
+			},
+			{
+				raw:  "https://admin:psecret@cb.local\\a=b",
+				want: "https://*****@cb.local\\a=b",
+			},
+			{
+				raw:  "https://admin:psecret@cb.local;jsessionid=xyz/p",
+				want: "https://*****@cb.local;jsessionid=xyz/p",
+			},
+			{
+				raw:  "couchbases://admin:1234?psecret@",
+				want: "couchbases://*****@",
+			},
+			{
+				raw:  "couchbases://bad:port?user=alice@corp.com&token=qsecret#sec",
+				want: "couchbases://*****@corp.com&token=*****#sec",
+			},
+		}
+		for _, tc := range exactCases {
+			if san := sanitizeHostURL(tc.raw); san != tc.want {
+				t.Fatalf("sanitizeHostURL(%q) = %q, want %q", tc.raw, san, tc.want)
 			}
 		}
-		gotIPv6NoMangle := sanitizeHostURL("couchbases://[2001:db8::1]:11207/b?user=alice@corp.com")
-		if gotIPv6NoMangle != "couchbases://[2001:db8::1]:11207/b?user=alice@corp.com" {
-			t.Fatalf("unexpectedly mangled IPv6 URL without userinfo: %q", gotIPv6NoMangle)
+		for _, encRaw := range []string{
+			"https://cb.local:8091/proxy?target=https%3A%2F%2Fadmin%3Aembeddedsecret%40internal.local%2Fapi",
+			"https://cb.local:8091/proxy?target=https%3A%2F%2Finternal.local%2Fapi%3Ftoken%3Dinnersecret",
+		} {
+			san := sanitizeHostURL(encRaw)
+			if strings.Contains(san, "embeddedsecret") || strings.Contains(san, "innersecret") || !strings.HasPrefix(san, "https://cb.local:8091/proxy?target=") {
+				t.Fatalf("sanitizeHostURL(%q) leaked encoded embedded secret: %q", encRaw, san)
+			}
+		}
+		commaHosts := cloneAndRedactMap(map[string]string{
+			config.CouchbaseMetadataHostsConfig: "couchbases://admin:a,b@node1:11207,couchbases://admin:c,d@node2:11207",
+			"fragURL":                           "https://cb.local:8091/cb#token=fsecret",
+		})
+		if commaHosts[config.CouchbaseMetadataHostsConfig] != "couchbases://*****@node1:11207,couchbases://*****@node2:11207" {
+			t.Fatalf("unexpected comma-password hosts redaction: %q", commaHosts[config.CouchbaseMetadataHostsConfig])
+		}
+		if commaHosts["fragURL"] != "https://cb.local:8091/cb#token=*****" {
+			t.Fatalf("unexpected fragment URL redaction: %q", commaHosts["fragURL"])
 		}
 		cfgQ := config.Dcp{Hosts: []string{"couchbases://u:upass@cb.local/b?token=cfgsecret"}}
 		if strings.Contains(cfgQ.String(), "upass") || strings.Contains(cfgQ.String(), "cfgsecret") {

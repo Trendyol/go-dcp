@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"net/netip"
+	"net/url"
 	"os"
 	"runtime"
 	"slices"
@@ -280,27 +281,353 @@ func IsSensitiveKey(key string) bool {
 	return false
 }
 
-func redactURLQuery(query string) string {
+const maxURLSanitizeDepth = 4
+
+func isValidURLScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.EqualFold(s, "ns_server") {
+		return true
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+			continue
+		}
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func splitURLScheme(raw string) (scheme, rest string) {
+	if idx := strings.Index(raw, "://"); idx > 0 && isValidURLScheme(raw[:idx]) {
+		return raw[:idx+3], raw[idx+3:]
+	}
+	if strings.HasPrefix(raw, "//") {
+		return "//", raw[2:]
+	}
+	return "", raw
+}
+
+func hasValidURLScheme(raw string) bool {
+	idx := strings.Index(raw, "://")
+	return idx > 0 && isValidURLScheme(raw[:idx])
+}
+
+func hasEmbeddedURLPrefix(raw string) bool {
+	return hasValidURLScheme(raw) || (strings.HasPrefix(raw, "//") && len(raw) > 2 && raw[2] != '/')
+}
+
+func isSchemeBodyChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == '_'
+}
+
+func isInlineURLBoundary(c byte) bool {
+	switch c {
+	case '=', ',', '"', '\'', '{', '[', '(', '<', ':', ';', ' ', '\t', '\n', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+func findInlineURLStart(s string, from int) int {
+	best := -1
+	for i := from; i < len(s); {
+		rel := strings.Index(s[i:], "://")
+		if rel == -1 {
+			break
+		}
+		pos := i + rel
+		start := pos
+		for start > from && isSchemeBodyChar(s[start-1]) {
+			start--
+		}
+		if start < pos && (start == 0 || isInlineURLBoundary(s[start-1])) && isValidURLScheme(s[start:pos]) {
+			best = start
+			break
+		}
+		i = pos + 3
+	}
+	limit := len(s)
+	if best != -1 {
+		limit = best
+	}
+	for i := from; i+2 < limit; {
+		rel := strings.Index(s[i:limit], "//")
+		if rel == -1 {
+			break
+		}
+		pos := i + rel
+		if pos+2 < len(s) && s[pos+2] != '/' &&
+			(pos == 0 || (s[pos-1] != ':' && isInlineURLBoundary(s[pos-1]))) {
+			return pos
+		}
+		i = pos + 2
+	}
+	return best
+}
+
+func findInlineURLEnd(s string, start int) int {
+	inBracket := false
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			inBracket = true
+		case ']':
+			if inBracket {
+				inBracket = false
+				continue
+			}
+			return i
+		case '"', '\'', ' ', '\t', '\n', '\r', '}', ')', '<', '>':
+			return i
+		case ',':
+			if hasEmbeddedURLPrefix(strings.TrimSpace(s[i+1:])) {
+				return i
+			}
+		}
+	}
+	return len(s)
+}
+
+func sanitizeInlineURLs(val string, depth int) string {
+	if depth >= maxURLSanitizeDepth {
+		return val
+	}
+	var b strings.Builder
+	changed := false
+	cursor := 0
+	for cursor < len(val) {
+		start := findInlineURLStart(val, cursor)
+		if start == -1 {
+			break
+		}
+		end := findInlineURLEnd(val, start)
+		tok := val[start:end]
+		san := tok
+		if strings.ContainsAny(tok, "@?#") {
+			san = sanitizeURLCredentialsDepth(tok, depth+1)
+		}
+		if san != tok && !changed {
+			b.Grow(len(val))
+			b.WriteString(val[:start])
+			changed = true
+		} else if changed {
+			b.WriteString(val[cursor:start])
+		}
+		if changed {
+			b.WriteString(san)
+		}
+		cursor = end
+	}
+	if !changed {
+		return val
+	}
+	b.WriteString(val[cursor:])
+	return b.String()
+}
+
+func isSensitiveQueryKey(key string) bool {
+	if IsSensitiveKey(key) {
+		return true
+	}
+	cur := key
+	for range 2 {
+		if !strings.Contains(cur, "%") {
+			break
+		}
+		dec, err := url.QueryUnescape(cur)
+		if err != nil || dec == cur {
+			break
+		}
+		if IsSensitiveKey(dec) {
+			return true
+		}
+		cur = dec
+	}
+	return false
+}
+
+func sanitizeQueryValue(val string, depth int) string {
+	if depth >= maxURLSanitizeDepth || val == "" {
+		return val
+	}
+	if hasEmbeddedURLPrefix(val) {
+		if end := findInlineURLEnd(val, 0); end < len(val) {
+			return sanitizeInlineURLs(val, depth)
+		}
+		if strings.ContainsAny(val, "@?#") {
+			return sanitizeURLCredentialsDepth(val, depth+1)
+		}
+	}
+	if subQ := strings.IndexByte(val, '?'); subQ != -1 {
+		left := sanitizeQueryValue(val[:subQ], depth+1)
+		right := redactURLTail(val[subQ+1:], depth+1)
+		if left != val[:subQ] || right != val[subQ+1:] {
+			return left + "?" + right
+		}
+		return val
+	}
+	if sanInline := sanitizeInlineURLs(val, depth); sanInline != val {
+		return sanInline
+	}
+	if strings.Contains(val, "%") {
+		if dec, err := url.QueryUnescape(val); err == nil && dec != val {
+			sanDec := sanitizeDecodedQueryValue(dec, depth+1)
+			if sanDec != dec {
+				return url.QueryEscape(sanDec)
+			}
+		}
+	}
+	return val
+}
+
+func sanitizeDecodedQueryValue(dec string, depth int) string {
+	if san := sanitizeQueryValue(dec, depth); san != dec {
+		return san
+	}
+	if strings.ContainsAny(dec, "&;#") {
+		return redactURLTail(dec, depth)
+	}
+	return dec
+}
+
+func sanitizeQueryPart(part string, depth int) string {
+	if hasEmbeddedURLPrefix(part) {
+		return sanitizeQueryValue(part, depth)
+	}
+	k, v, hasEq := strings.Cut(part, "=")
+	if !hasEq {
+		return sanitizeQueryValue(part, depth)
+	}
+	if isSensitiveQueryKey(k) {
+		return k + "=*****"
+	}
+	sanV := sanitizeQueryValue(v, depth)
+	if sanV == v {
+		return part
+	}
+	return k + "=" + sanV
+}
+
+func redactQueryString(query string, depth int) string {
 	if query == "" {
 		return ""
 	}
-	parts := strings.Split(query, "&")
+	var b strings.Builder
 	changed := false
-	for i, part := range parts {
-		k, _, hasEq := strings.Cut(part, "=")
-		if hasEq && IsSensitiveKey(k) {
-			parts[i] = k + "=*****"
+	start := 0
+	for start <= len(query) {
+		rel := strings.IndexAny(query[start:], "&;")
+		end := len(query)
+		if rel != -1 {
+			end = start + rel
+		}
+		part := query[start:end]
+		sanPart := sanitizeQueryPart(part, depth)
+		if sanPart != part && !changed {
+			b.Grow(len(query))
+			b.WriteString(query[:start])
 			changed = true
 		}
+		if changed {
+			b.WriteString(sanPart)
+			if end < len(query) {
+				b.WriteByte(query[end])
+			}
+		}
+		if rel == -1 {
+			break
+		}
+		start = end + 1
 	}
 	if !changed {
 		return query
 	}
-	return strings.Join(parts, "&")
+	return b.String()
+}
+
+func redactFragmentSegment(seg string, depth int) string {
+	if seg == "" {
+		return ""
+	}
+	if q := strings.IndexByte(seg, '?'); q != -1 {
+		left := redactQueryString(seg[:q], depth)
+		right := redactQueryString(seg[q+1:], depth)
+		if left == seg[:q] && right == seg[q+1:] {
+			return seg
+		}
+		return left + "?" + right
+	}
+	return redactQueryString(seg, depth)
+}
+
+func redactFragment(frag string, depth int) string {
+	if frag == "" {
+		return ""
+	}
+	if !strings.Contains(frag, "#") {
+		return redactFragmentSegment(frag, depth)
+	}
+	parts := strings.Split(frag, "#")
+	changed := false
+	for i, p := range parts {
+		if san := redactFragmentSegment(p, depth); san != p {
+			parts[i] = san
+			changed = true
+		}
+	}
+	if !changed {
+		return frag
+	}
+	return strings.Join(parts, "#")
+}
+
+func redactURLTail(tail string, depth int) string {
+	query, frag, hasFrag := strings.Cut(tail, "#")
+	sanQ := redactQueryString(query, depth)
+	if !hasFrag {
+		return sanQ
+	}
+	sanF := redactFragment(frag, depth)
+	if sanQ == query && sanF == frag {
+		return tail
+	}
+	return sanQ + "#" + sanF
+}
+
+func sanitizePathAndTail(s string, depth int) string {
+	qIdx := strings.IndexByte(s, '?')
+	hIdx := strings.IndexByte(s, '#')
+	if hIdx != -1 && (qIdx == -1 || hIdx < qIdx) {
+		sanF := redactFragment(s[hIdx+1:], depth)
+		if sanF == s[hIdx+1:] {
+			return s
+		}
+		return s[:hIdx+1] + sanF
+	}
+	if qIdx != -1 {
+		sanT := redactURLTail(s[qIdx+1:], depth)
+		if sanT == s[qIdx+1:] {
+			return s
+		}
+		return s[:qIdx+1] + sanT
+	}
+	return s
 }
 
 func parseValidPort(raw string) bool {
-	if raw == "" || len(raw) > 5 {
+	if raw == "" || len(raw) > 5 || raw[0] == '0' {
 		return false
 	}
 	for i := range len(raw) {
@@ -312,114 +639,454 @@ func parseValidPort(raw string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
-func looksLikeQueryHostPrefix(beforeQuery string) bool {
-	if beforeQuery == "" || strings.Contains(beforeQuery, "@") {
+func isValidIPv6Zone(zone string) bool {
+	if zone == "" {
 		return false
 	}
-	slash := strings.IndexByte(beforeQuery, '/')
-	hostPart := beforeQuery
-	if slash != -1 {
-		hostPart = beforeQuery[:slash]
+	for i := range len(zone) {
+		c := zone[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' && c != '_' {
+			return false
+		}
 	}
-	if hostPart == "" {
-		return false
-	}
-	if strings.HasPrefix(hostPart, "[") {
-		return isValidBracketedIPv6Host(hostPart)
-	}
-	colon := strings.LastIndexByte(hostPart, ':')
-	if colon == -1 {
-		return true
-	}
-	// Fail closed on ambiguous "user:digits?..." when no path slash precedes '?'.
-	if slash == -1 {
-		return false
-	}
-	return parseValidPort(hostPart[colon+1:])
+	return true
 }
 
-func isValidBracketedIPv6Host(hostPart string) bool {
+func isValidHostLabel(label string) bool {
+	if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	hasAlnum := false
+	for _, r := range label {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlnum = true
+			continue
+		}
+		if r != '-' && r != '_' {
+			return false
+		}
+	}
+	return hasAlnum
+}
+
+func isValidHostToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	trimmed := strings.TrimSuffix(s, ".")
+	if trimmed == "" {
+		return false
+	}
+	for label := range strings.SplitSeq(trimmed, ".") {
+		if !isValidHostLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidBracketedIPv6Host(hostPart string) (valid, hasPort, hasEmptyPort bool) {
 	endBracket := strings.IndexByte(hostPart, ']')
 	if endBracket <= 1 {
-		return false
+		return false, false, false
 	}
-	if addr, err := netip.ParseAddr(hostPart[1:endBracket]); err != nil || !addr.Is6() {
-		return false
+	addrPart, zone, hasZone := strings.Cut(hostPart[1:endBracket], "%")
+	if hasZone {
+		if len(zone) > 2 && zone[0] == '2' && zone[1] == '5' {
+			zone = zone[2:]
+		}
+		if !isValidIPv6Zone(zone) {
+			return false, false, false
+		}
+	}
+	if addr, err := netip.ParseAddr(addrPart); err != nil || !addr.Is6() {
+		return false, false, false
 	}
 	if endBracket == len(hostPart)-1 {
+		return true, false, false
+	}
+	if hostPart[endBracket+1] != ':' {
+		return false, false, false
+	}
+	port := hostPart[endBracket+2:]
+	if port == "" {
+		return true, false, true
+	}
+	return parseValidPort(port), true, false
+}
+
+func parseHostList(raw string) (valid, anyPort, anyEmptyPort bool) {
+	if raw == "" {
+		return false, false, false
+	}
+	for item := range strings.SplitSeq(raw, ",") {
+		if item == "" {
+			return false, false, false
+		}
+		if strings.HasPrefix(item, "[") {
+			ok, hasPort, emptyPort := isValidBracketedIPv6Host(item)
+			if !ok {
+				return false, false, false
+			}
+			anyPort = anyPort || hasPort
+			anyEmptyPort = anyEmptyPort || emptyPort
+			continue
+		}
+		host, port, hasColon := strings.Cut(item, ":")
+		if !isValidHostToken(host) {
+			return false, false, false
+		}
+		if hasColon {
+			if port == "" {
+				anyEmptyPort = true
+				continue
+			}
+			if !parseValidPort(port) {
+				return false, false, false
+			}
+			anyPort = true
+		}
+	}
+	return true, anyPort, anyEmptyPort
+}
+
+func parseAuthorityPrefix(beforeSep string) (valid, hasAt, hasSlash, hasPort bool) {
+	if beforeSep == "" || strings.Contains(beforeSep, "#") {
+		return false, false, false, false
+	}
+	if lastAt := strings.LastIndexByte(beforeSep, '@'); lastAt != -1 {
+		hasAt = true
+		beforeSep = beforeSep[lastAt+1:]
+	}
+	hostPart, _, slash := strings.Cut(beforeSep, "/")
+	ok, port, emptyPort := parseHostList(hostPart)
+	if !ok || (emptyPort && !slash) {
+		return false, false, false, false
+	}
+	return true, hasAt, slash, port
+}
+
+func lastQueryParam(segment string) string {
+	if sep := strings.LastIndexAny(segment, "&;"); sep != -1 {
+		return segment[sep+1:]
+	}
+	return segment
+}
+
+func lastParamIsSensitive(segment string) bool {
+	if h := strings.LastIndexByte(segment, '#'); h != -1 {
+		segment = segment[h+1:]
+	}
+	last := lastQueryParam(segment)
+	if hasEmbeddedURLPrefix(last) {
+		return false
+	}
+	key, val, hasEq := strings.Cut(last, "=")
+	if !hasEq || key == "" {
+		return false
+	}
+	if q := strings.LastIndexByte(key, '?'); q != -1 {
+		key = key[q+1:]
+		return key != "" && isSensitiveQueryKey(key)
+	}
+	if isSensitiveQueryKey(key) {
 		return true
 	}
-	return hostPart[endBracket+1] == ':' && parseValidPort(hostPart[endBracket+2:])
+	if q := strings.LastIndexByte(val, '?'); q != -1 {
+		subKey, _, subEq := strings.Cut(lastQueryParam(val[q+1:]), "=")
+		return subEq && subKey != "" && isSensitiveQueryKey(subKey)
+	}
+	return false
 }
 
-func isQueryEmbeddedAt(beforeAt, after, hostSeg string, qIdx int) bool {
-	beforeQ := beforeAt[:qIdx]
-	if !strings.Contains(beforeAt[qIdx+1:], "=") || strings.Contains(after, "?") {
-		return false
+func hasTrailingEmbeddedScheme(segment string) bool {
+	last := lastQueryParam(segment)
+	if findInlineURLStart(last, 0) != -1 {
+		return true
 	}
-	if !strings.Contains(beforeQ, "@") && !looksLikeQueryHostPrefix(beforeQ) {
-		return false
-	}
-	beforeQAfter := after
-	if sep := strings.IndexAny(after, "?#"); sep != -1 {
-		beforeQAfter = after[:sep]
-	}
-	return strings.Contains(beforeQAfter, "&") ||
-		strings.Contains(hostSeg, "=") ||
-		!strings.Contains(hostSeg, ":")
+	key, val, hasEq := strings.Cut(last, "=")
+	return hasEq && key != "" && findInlineURLStart(val, 0) != -1
 }
 
-func findAuthorityAtIndex(rest string) int {
+func hasAmpParamContinuation(s string) bool {
+	if q := strings.IndexByte(s, '?'); q != -1 {
+		s = s[:q]
+	}
+	_, tail, ok := strings.Cut(s, "&")
+	if !ok {
+		return false
+	}
+	for seg := range strings.SplitSeq(tail, "&") {
+		if strings.IndexByte(seg, '=') > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractHostSeg(after string) string {
+	if sep := strings.IndexAny(after, "/?#"); sep != -1 {
+		return after[:sep]
+	}
+	return after
+}
+
+func isFragmentEmbeddedAt(rest string, prefixEnd, hIdx, idx int) bool {
+	validPrefix, prefixHasAt, prefixHasSlash, prefixHasPort := parseAuthorityPrefix(rest[:prefixEnd])
+	if !validPrefix {
+		return false
+	}
+	fragBeforeAt := rest[hIdx+1 : idx]
+	if lastParamIsSensitive(fragBeforeAt) || hasTrailingEmbeddedScheme(fragBeforeAt) {
+		return true
+	}
+	if !prefixHasSlash && !prefixHasAt && prefixHasPort {
+		return false
+	}
+	after := rest[idx+1:]
+	hostSeg := extractHostSeg(after)
+	validHost, hasPort, _ := parseHostList(hostSeg)
+	if !validHost {
+		return strings.ContainsAny(hostSeg, "&;") || hasAmpParamContinuation(after)
+	}
+	if hasPort {
+		return false
+	}
+	key, _, hasEq := strings.Cut(lastQueryParam(fragBeforeAt), "=")
+	if (hasEq && key != "" && !strings.Contains(key, "?")) || strings.HasPrefix(fragBeforeAt, "/") {
+		ambiguousPrefix := !prefixHasSlash && !prefixHasAt && !strings.Contains(rest[:prefixEnd], ".")
+		return !ambiguousPrefix || !strings.Contains(after, "/")
+	}
+	return !strings.ContainsAny(after, "/?")
+}
+
+func isQueryEmbeddedInvalidHost(hostSeg, afterBeforeFrag string, hasLastKey, prefixHasSlash bool) bool {
+	if strings.ContainsAny(hostSeg, "&;") || hasAmpParamContinuation(afterBeforeFrag) {
+		return true
+	}
+	// Preserve non-host digest/identifier values like ?image=app@sha256:deadbeef.
+	return hasLastKey && prefixHasSlash && hostSeg != "" &&
+		!strings.ContainsAny(hostSeg, "=%") && !strings.Contains(afterBeforeFrag, "/")
+}
+
+func isQueryEmbeddedAt(rest string, qIdx, idx int) bool {
+	beforeQ := rest[:qIdx]
+	validPrefix, prefixHasAt, prefixHasSlash, prefixHasPort := parseAuthorityPrefix(beforeQ)
+	if !validPrefix {
+		return false
+	}
+	queryBeforeAt := rest[qIdx+1 : idx]
+	if lastParamIsSensitive(queryBeforeAt) || hasTrailingEmbeddedScheme(queryBeforeAt) {
+		return true
+	}
+	lastKey, _, lastHasEq := strings.Cut(lastQueryParam(queryBeforeAt), "=")
+	hasLastKey := lastHasEq && lastKey != ""
+	afterBeforeFrag, _, _ := strings.Cut(rest[idx+1:], "#")
+	hostSeg := extractHostSeg(afterBeforeFrag)
+	validHost, afterHasPort, _ := parseHostList(hostSeg)
+	if !validHost {
+		return isQueryEmbeddedInvalidHost(hostSeg, afterBeforeFrag, hasLastKey, prefixHasSlash)
+	}
+	if !hasLastKey || afterHasPort {
+		return false
+	}
+	if hasAmpParamContinuation(afterBeforeFrag) {
+		return true
+	}
+	if strings.Contains(afterBeforeFrag, "?") {
+		return false
+	}
+	// Fail closed on ambiguous user:digits or single-label token without a path slash
+	// or earlier '@' when after contains a '/path' (e.g. admin:1234?a=1@cb.local/b).
+	ambiguousPrefix := !prefixHasSlash && !prefixHasAt && (prefixHasPort || !strings.Contains(beforeQ, "."))
+	return !ambiguousPrefix || !strings.Contains(afterBeforeFrag, "/")
+}
+
+func findAuthorityAtIndex(scheme, rest string) int {
+	qIdx := strings.IndexByte(rest, '?')
+	hIdx := strings.IndexByte(rest, '#')
+	if strings.HasPrefix(rest, "/") {
+		if strings.EqualFold(scheme, "file://") {
+			return -1
+		}
+		// Only redact triple-slash config typos (e.g. https:///user:pass@host) when '@'
+		// appears before any '?' or '#'; leave path-only URLs with query '@' intact.
+		tailIdx := len(rest)
+		if qIdx != -1 && qIdx < tailIdx {
+			tailIdx = qIdx
+		}
+		if hIdx != -1 && hIdx < tailIdx {
+			tailIdx = hIdx
+		}
+		return strings.LastIndexByte(rest[:tailIdx], '@')
+	}
 	for idx := len(rest) - 1; idx >= 0; idx-- {
 		if rest[idx] != '@' {
 			continue
 		}
-		after := rest[idx+1:]
-		if after == "" {
-			continue
-		}
-		hostSeg := after
-		if sep := strings.IndexAny(after, "/?#"); sep != -1 {
-			hostSeg = after[:sep]
-		}
-		qIdx := strings.IndexByte(rest[:idx], '?')
-		if qIdx == -1 {
-			if hostSeg == "" || strings.ContainsAny(hostSeg, "&=") {
+		if hIdx != -1 && idx > hIdx {
+			prefixEnd := hIdx
+			if qIdx != -1 && qIdx < hIdx {
+				prefixEnd = qIdx
+			}
+			if isFragmentEmbeddedAt(rest, prefixEnd, hIdx, idx) {
 				continue
 			}
 			return idx
 		}
-		if isQueryEmbeddedAt(rest[:idx], after, hostSeg, qIdx) {
-			continue
+		if qIdx != -1 && idx > qIdx {
+			if isQueryEmbeddedAt(rest, qIdx, idx) {
+				continue
+			}
+			return idx
 		}
 		return idx
 	}
 	return -1
 }
 
-// SanitizeURLCredentials redacts userinfo (including passwords containing unencoded
-// '/' or '?') and sensitive query parameters from a URL/host string.
-func SanitizeURLCredentials(raw string) string {
-	scheme := ""
-	rest := raw
-	if idx := strings.Index(raw, "://"); idx != -1 {
-		scheme = raw[:idx+3]
-		rest = raw[idx+3:]
+func sanitizeCrossedTail(afterAt string, crossedSensitive bool, depth int) string {
+	if crossedSensitive {
+		if sep := strings.IndexAny(afterAt, "&;#"); sep != -1 {
+			if afterAt[sep] == '#' {
+				return "*****#" + redactFragment(afterAt[sep+1:], depth)
+			}
+			return "*****" + afterAt[sep:sep+1] + redactURLTail(afterAt[sep+1:], depth)
+		}
+		return "*****"
 	}
-	if atIdx := findAuthorityAtIndex(rest); atIdx != -1 {
+	firstH := strings.IndexByte(afterAt, '#')
+	nextQ := strings.IndexByte(afterAt, '?')
+	preTail := afterAt
+	tailSuffix := ""
+	switch {
+	case nextQ != -1 && (firstH == -1 || nextQ < firstH):
+		preTail = afterAt[:nextQ]
+		tailSuffix = "?" + redactURLTail(afterAt[nextQ+1:], depth)
+	case firstH != -1:
+		preTail = afterAt[:firstH]
+		tailSuffix = "#" + redactFragment(afterAt[firstH+1:], depth)
+	}
+	// Preserve a real host/path (e.g. auth.example.com/dc=example) while still redacting
+	// any trailing &key=val query parameters after the first delimiter.
+	if sep := strings.IndexAny(preTail, "&;"); sep != -1 {
+		first := preTail[:sep]
+		if !startsWithValidHostPath(first) {
+			first = sanitizeQueryPart(first, depth)
+		}
+		return first + preTail[sep:sep+1] + redactQueryString(preTail[sep+1:], depth) + tailSuffix
+	}
+	if startsWithValidHostPath(preTail) {
+		return preTail + tailSuffix
+	}
+	return redactQueryString(preTail, depth) + tailSuffix
+}
+
+func startsWithValidHostPath(seg string) bool {
+	host, _, hasSlash := strings.Cut(seg, "/")
+	if !hasSlash {
+		return false
+	}
+	ok, _, _ := parseHostList(host)
+	return ok
+}
+
+func crossedSensitiveParam(rest string, qIdx, hIdx, atIdx int) bool {
+	if hIdx != -1 && atIdx > hIdx {
+		return lastParamIsSensitive(rest[hIdx+1 : atIdx])
+	}
+	if qIdx != -1 && atIdx > qIdx {
+		return lastParamIsSensitive(rest[qIdx+1 : atIdx])
+	}
+	return false
+}
+
+func sanitizeURLCredentialsDepth(raw string, depth int) string {
+	scheme, rest := splitURLScheme(raw)
+	qIdx := strings.IndexByte(rest, '?')
+	hIdx := strings.IndexByte(rest, '#')
+	if atIdx := findAuthorityAtIndex(scheme, rest); atIdx != -1 {
 		afterAt := rest[atIdx+1:]
-		if qIdx := strings.IndexByte(afterAt, '?'); qIdx != -1 {
-			afterAt = afterAt[:qIdx+1] + redactURLQuery(afterAt[qIdx+1:])
+		crossedTail := (qIdx != -1 && atIdx > qIdx) || (hIdx != -1 && atIdx > hIdx)
+		if crossedTail {
+			afterAt = sanitizeCrossedTail(afterAt, crossedSensitiveParam(rest, qIdx, hIdx, atIdx), depth)
+		} else {
+			afterAt = sanitizePathAndTail(afterAt, depth)
 		}
 		return scheme + "*****@" + afterAt
 	}
-	if qIdx := strings.IndexByte(rest, '?'); qIdx != -1 {
-		redacted := redactURLQuery(rest[qIdx+1:])
-		if redacted != rest[qIdx+1:] {
-			return scheme + rest[:qIdx+1] + redacted
-		}
+	if sanitized := sanitizePathAndTail(rest, depth); sanitized != rest {
+		return scheme + sanitized
 	}
 	return raw
+}
+
+func shouldSplitSchemelessHost(left, right string) bool {
+	hostPart := left
+	leftHasAt := false
+	if at := strings.LastIndexByte(left, '@'); at != -1 {
+		leftHasAt = true
+		hostPart = left[at+1:]
+	}
+	hostOnly, _, _ := strings.Cut(hostPart, "/")
+	ok, _, emptyPort := parseHostList(hostOnly)
+	if !ok || emptyPort {
+		return false
+	}
+	// Avoid splitting schemeless passwords like "admin:1234,b@node1" where left is
+	// user:digits without '@' and right's first entry has '@' with no ':' before it.
+	if !leftHasAt && strings.Contains(left, ":") {
+		nextSeg := right
+		if sep := strings.IndexAny(right, ",/?#"); sep != -1 {
+			nextSeg = right[:sep]
+		}
+		if at := strings.IndexByte(nextSeg, '@'); at != -1 && !strings.Contains(nextSeg[:at], ":") {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeHostListString sanitizes a comma-delimited host/connection-string value without
+// splitting commas inside passwords, multi-host connection strings, or query strings.
+func SanitizeHostListString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var out []string
+	entryStart := 0
+	entryHasScheme := hasValidURLScheme(trimmed)
+	inTail := false
+	for i := range len(trimmed) {
+		switch trimmed[i] {
+		case '?', '#':
+			inTail = true
+		case ',':
+			if inTail {
+				continue
+			}
+			left := strings.TrimSpace(trimmed[entryStart:i])
+			right := strings.TrimSpace(trimmed[i+1:])
+			split := hasValidURLScheme(right) || (!entryHasScheme && shouldSplitSchemelessHost(left, right))
+			if split {
+				out = append(out, SanitizeURLCredentials(left))
+				entryStart = i + 1
+				entryHasScheme = hasValidURLScheme(right)
+				inTail = false
+			}
+		}
+	}
+	out = append(out, SanitizeURLCredentials(strings.TrimSpace(trimmed[entryStart:])))
+	return strings.Join(out, ",")
+}
+
+// SanitizeURLCredentials redacts userinfo (including passwords containing unencoded
+// '/' or '?'), sensitive query/fragment parameters, and embedded URLs from a URL/host string.
+func SanitizeURLCredentials(raw string) string {
+	return sanitizeURLCredentialsDepth(raw, 0)
 }
 
 func redactHostList(hosts []string) []string {

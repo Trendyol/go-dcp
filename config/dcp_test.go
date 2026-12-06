@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -1400,5 +1401,201 @@ func TestValidate_RPCTLSClientAuthAndLeaderElectorOverflow(t *testing.T) {
 	badBind.ApplyDefaultsWithoutLogging()
 	if err := badBind.Validate(); err == nil {
 		t.Fatal("expected whitespace api.bindAddress to fail Validate")
+	}
+}
+
+func TestSanitizeURLCredentialsAndHostList(t *testing.T) {
+	exactCases := []struct {
+		raw  string
+		want string
+	}{
+		// Valid URLs with query @ and sensitive query tokens (must neither leak nor mangle).
+		{"couchbases://cb.local:11207?user=alice@corp.com&token=qsecret", "couchbases://cb.local:11207?user=alice@corp.com&token=*****"},
+		{"couchbases://cb.local:11207?user=alice@corp.com/sub&token=qsecret", "couchbases://cb.local:11207?user=alice@corp.com/sub&token=*****"},
+		{"cb.local:11207?user=alice@corp.com&token=qsecret", "cb.local:11207?user=alice@corp.com&token=*****"},
+		{"couchbases://cb.local:11207/b?alice@corp.com&token=qsecret", "couchbases://cb.local:11207/b?alice@corp.com&token=*****"},
+		{"couchbases://admin:psecret@cb.local:11207/b?alice@corp.com&token=qsecret", "couchbases://*****@cb.local:11207/b?alice@corp.com&token=*****"},
+		{"couchbases://cb.local:11207/b?user=alice@corp.com&token=qsecret&next=https://x.local/p?a=1", "couchbases://cb.local:11207/b?user=alice@corp.com&token=*****&next=https://x.local/p?a=1"},
+		{"couchbases://admin:psecret@cb.local:11207/b?user=alice@corp.com&token=qsecret&q=why?", "couchbases://*****@cb.local:11207/b?user=alice@corp.com&token=*****&q=why?"},
+		{"couchbases://cb.local:11207/b?user=alice@corp.com&token=qsecret#frag?x=1", "couchbases://cb.local:11207/b?user=alice@corp.com&token=*****#frag?x=1"},
+		{"couchbases://node1:11207,node2/b?user=alice@corp.com&token=qsecret", "couchbases://node1:11207,node2/b?user=alice@corp.com&token=*****"},
+		{"couchbases://[2001:db8::1]:11207,[2001:db8::2]:11207/b?user=alice@corp.com&token=qsecret", "couchbases://[2001:db8::1]:11207,[2001:db8::2]:11207/b?user=alice@corp.com&token=*****"},
+		{"couchbases://node1:11207,node2:11207?user=alice@corp.com&token=qsecret", "couchbases://node1:11207,node2:11207?user=alice@corp.com&token=*****"},
+		{"couchbases://cb.local:/b?user=alice@corp.com&token=qsecret", "couchbases://cb.local:/b?user=alice@corp.com&token=*****"},
+		{"//cb.local:11207/b?user=alice@corp.com&token=qsecret", "//cb.local:11207/b?user=alice@corp.com&token=*****"},
+		{"file:///path/to/file?user=alice@corp.com&token=qsecret", "file:///path/to/file?user=alice@corp.com&token=*****"},
+		{"couchbases://cb.local:11207?user=alice@&token=qsecret", "couchbases://cb.local:11207?user=alice@&token=*****"},
+		{"couchbases://cb.local:11207?user=alice@/sub&token=qsecret", "couchbases://cb.local:11207?user=alice@/sub&token=*****"},
+		// Sensitive query/fragment parameter values containing '@'.
+		{"couchbases://cb.local:11207/b?password=p1@p2:1234", "couchbases://cb.local:11207/b?password=*****"},
+		{"couchbases://admin:psecret@cb.local:11207/b?password=p1@p2:1234", "couchbases://*****@cb.local:11207/b?password=*****"},
+		{"couchbases://cb.local:11207/b?password=p1@p2?p3", "couchbases://cb.local:11207/b?password=*****"},
+		{"couchbases://cb.local:11207/b?password=p1?p2?p3@p4:1234", "couchbases://cb.local:11207/b?password=*****"},
+		{"couchbases://cb.local:11207/b?a=1?password=p1@p2:1234", "couchbases://cb.local:11207/b?a=1?password=*****"},
+		{"https://cb.local:8091/cb#page?token=p1@p2/p3", "https://cb.local:8091/cb#page?token=*****"},
+		{"couchbases://cb.local:11207?password=p1@p2/p3", "couchbases://cb.local:11207?password=*****"},
+		{"couchbases://cb.local:11207/b?token=p1@p2:1234/p3&debug", "couchbases://cb.local:11207/b?token=*****&debug"},
+		{"couchbases://cb.local:11207#token=p1@p2", "couchbases://cb.local:11207#token=*****"},
+		{"couchbases://cb.local:11207?ok=1#token=p1@p2", "couchbases://cb.local:11207?ok=1#token=*****"},
+		{"https://cb.local:8091/cb#token=p1@p2/p3", "https://cb.local:8091/cb#token=*****"},
+		{"https://cb.local:8091/cb#token=p1@p2:8080", "https://cb.local:8091/cb#token=*****"},
+		{"couchbases://bad:port?token=p1@p2&ok=1", "couchbases://*****@*****&ok=1"},
+		// Preserved valid URLs without secrets (including fragments, SPA hash routes, IDN).
+		{"couchbases://cb.local:11207?user=alice@corp.com", "couchbases://cb.local:11207?user=alice@corp.com"},
+		{"cb.local:11207?user=alice@corp.com", "cb.local:11207?user=alice@corp.com"},
+		{"https://registry.local/v2?image=app@sha256:deadbeef", "https://registry.local/v2?image=app@sha256:deadbeef"},
+		{"couchbases://cb.local:11207/b?user=alice@[2001:db8::1]", "couchbases://cb.local:11207/b?user=alice@[2001:db8::1]"},
+		{"couchbases://[2001:db8::1]:11207/b?user=alice@corp.com", "couchbases://[2001:db8::1]:11207/b?user=alice@corp.com"},
+		{"couchbases://[fe80::1%25eth0]:11207/b?user=alice@corp.com", "couchbases://[fe80::1%25eth0]:11207/b?user=alice@corp.com"},
+		{"https://docs.example.com/page#alice@corp.com", "https://docs.example.com/page#alice@corp.com"},
+		{"https://docs.example.com/page#user=alice@corp.com/team", "https://docs.example.com/page#user=alice@corp.com/team"},
+		{"https://docs.example.com/page#user=alice@corp.com/team&tab=1", "https://docs.example.com/page#user=alice@corp.com/team&tab=1"},
+		{"https://app.example.com/#/users/alice@corp.com?tab=1", "https://app.example.com/#/users/alice@corp.com?tab=1"},
+		{"https://münchen.de/b?user=alice@corp.com", "https://münchen.de/b?user=alice@corp.com"},
+		{"couchbases://cb.local:11207/b?alice@corp.com&x=1", "couchbases://cb.local:11207/b?alice@corp.com&x=1"},
+		{"ns_server://admin:psecret@cb.local:8091/pools", "ns_server://*****@cb.local:8091/pools"},
+		// Passwords with unencoded '/', '?', '@', '#', empty port, invalid host prefixes, path '=' / '&' / ';'.
+		{"https://admin:psecret@host.local/v1/k=v", "https://*****@host.local/v1/k=v"},
+		{"ldap://admin:psecret@ldap.local/dc=example,dc=com", "ldap://*****@ldap.local/dc=example,dc=com"},
+		{"ldap://admin:p?secret@auth.example.com/dc=example,dc=com", "ldap://*****@auth.example.com/dc=example,dc=com"},
+		{"couchbases://admin:psecret@cb.local:11207/a&b?token=qsecret", "couchbases://*****@cb.local:11207/a&b?token=*****"},
+		{"couchbases://admin:#psecret@cb.local", "couchbases://*****@cb.local"},
+		{"couchbases://[2001:db8::1]:#psecret@cb.local", "couchbases://*****@cb.local"},
+		{"couchbases://john.doe:?a=psecret@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:?a=psecret@cb.local", "couchbases://*****@cb.local"},
+		{"couchbases://admin:p1@p2:#secret@cb.local", "couchbases://*****@cb.local"},
+		{"couchbases://admin:1234?psecret@cb.local:11207/b", "couchbases://*****@cb.local:11207/b"},
+		{"couchbases://admin:1234?psecret@cb.local:11207/b;v=1", "couchbases://*****@cb.local:11207/b;v=1"},
+		{"couchbases://admin:1234?psecret@cb.local:11207/a&k=v", "couchbases://*****@cb.local:11207/a&k=v"},
+		{"https://admin:1234?psecret@host.local:8443/v1/items;limit=10?token=qsecret", "https://*****@host.local:8443/v1/items;limit=10?token=*****"},
+		{"couchbases://admin:?psecret@cb.local:11207/a;v=1", "couchbases://*****@cb.local:11207/a;v=1"},
+		{"couchbases://admin:1234/psecret?a=1@cb.local:11207/a&k=v", "couchbases://*****@cb.local:11207/a&k=v"},
+		{"couchbases://admin:1234/xyz?psecret@cb.local:11207/b", "couchbases://*****@cb.local:11207/b"},
+		{"couchbases://admin:1234?a=1&psecret@cb.local:11207/b", "couchbases://*****@cb.local:11207/b"},
+		{"couchbases://admin:1234/x?a=1&psecret@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:1234/psecret?a=1@cb.local:11207/a&b", "couchbases://*****@cb.local:11207/a&b"},
+		{"couchbases://[::1]:1234?a=1&psecret@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret]?x@cb.local:11207/b", "couchbases://*****@cb.local:11207/b"},
+		{"couchbases://psecret?x@cb.local:11207/b", "couchbases://*****@cb.local:11207/b"},
+		{"couchbases://psecret?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://?psecret@cb.local", "couchbases://*****@cb.local"},
+		{"couchbases://admin:psecret?a=1@cb.local/v1/k=v", "couchbases://*****@cb.local/v1/k=v"},
+		{"couchbases://admin:1234/x?a=1&psecret@cb.local:11207/v1/k=v", "couchbases://*****@cb.local:11207/v1/k=v"},
+		{"couchbases://[admin:psecret]?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret@?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret@/x?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret@k=v?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret@a&b?x=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret@?a=1@[2001:db8::1]/x&y", "couchbases://*****@[2001:db8::1]/x&y"},
+		{"couchbases://admin:psecret@pass:word?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret@pass:word/x?a=1@cb.local:11207/a&b", "couchbases://*****@cb.local:11207/a&b"},
+		{"couchbases://admin:psecret@[bad:ipv6]?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://:1234/psecret?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:psecret:1234/x?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://p]secret?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://a[psecret]?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://a=psecret?b=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://a&psecret?b=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://p#secret?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://[::1%admin:psecret]?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://[::1%p.secret]?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:01234/psecret?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:1234/x#y?a=1&psecret@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://admin:1234#psecret@cb.local", "couchbases://*****@cb.local"},
+		{"couchbases://..?a=psecret@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://---.?a=psecret@cb.local/b", "couchbases://*****@cb.local/b"},
+		{"couchbases://.psecret?a=1@cb.local/b", "couchbases://*****@cb.local/b"},
+		// Triple-slash scheme typos.
+		{"https:///admin:psecret@cb.local:11207/b", "https://*****@cb.local:11207/b"},
+		{"couchbases:///admin:psecret@cb.local:11207/b", "couchbases://*****@cb.local:11207/b"},
+		{"///admin:psecret@cb.local:11207/b", "//*****@cb.local:11207/b"},
+		{"https:///path/only?user=alice@corp.com&token=qsecret", "https:///path/only?user=alice@corp.com&token=*****"},
+		// Schemeless URLs containing "://".
+		{"admin:psecret@cb.local:11207/b?next=https://other.local", "*****@cb.local:11207/b?next=https://other.local"},
+		{"cb.local:11207/b?token=qsecret&next=https://other.local", "cb.local:11207/b?token=*****&next=https://other.local"},
+		{"admin:p://secret@cb.local:11207/b", "*****@cb.local:11207/b"},
+		// Embedded URLs (raw, protocol-relative, non-prefix), encoded keys, secondary '?' / '#', semicolons.
+		{"https://cb.local:8091/proxy?target=https://admin:embeddedsecret@internal.local/api", "https://cb.local:8091/proxy?target=https://*****@internal.local/api"},
+		{"https://cb.local:8091/proxy?target=https://admin:embeddedsecret@internal.local:8091/api&ok=1", "https://cb.local:8091/proxy?target=https://*****@internal.local:8091/api&ok=1"},
+		{"https://cb.local:8091/proxy?target=https://internal.local/api?token=innersecret&ok=1", "https://cb.local:8091/proxy?target=https://internal.local/api?token=*****&ok=1"},
+		{"https://cb.local:8091/proxy?target=//admin:embeddedsecret@internal.local/api", "https://cb.local:8091/proxy?target=//*****@internal.local/api"},
+		{"https://cb.local:8091/proxy?target=//admin:embeddedsecret@internal.local:8091/api&ok=1", "https://cb.local:8091/proxy?target=//*****@internal.local:8091/api&ok=1"},
+		{"https://docs.example.com/page#target=//admin:fsecret@internal.local", "https://docs.example.com/page#target=//*****@internal.local"},
+		{"https://cb.local/proxy?filter=a=https://admin:embeddedsecret@internal.local/api", "https://cb.local/proxy?filter=a=https://*****@internal.local/api"},
+		{"https://cb.local/proxy?targets=https://a.local/p?x=1,https://admin:embeddedsecret@internal.local/api", "https://cb.local/proxy?targets=https://a.local/p?x=1,https://*****@internal.local/api"},
+		{`https://cb.local/proxy?cfg={"url":"https://admin:embeddedsecret@internal.local/api"}`, `https://cb.local/proxy?cfg={"url":"https://*****@internal.local/api"}`},
+		{`https://cb.local/proxy?cfg={"url":"https://admin:sec@[2001:db8::1]:8091/api"}`, `https://cb.local/proxy?cfg={"url":"https://*****@[2001:db8::1]:8091/api"}`},
+		{"couchbases://cb.local:11207/b?%74oken=qsecret&api%5Fkey=ksecret&%2574oken=dsecret", "couchbases://cb.local:11207/b?%74oken=*****&api%5Fkey=*****&%2574oken=*****"},
+		{"couchbases://cb.local:11207/b?a=1?token=qsecret", "couchbases://cb.local:11207/b?a=1?token=*****"},
+		{"couchbases://cb.local:11207/b?a=1;token=qsecret", "couchbases://cb.local:11207/b?a=1;token=*****"},
+		{"https://cb.local:8091/cb?token=qsecret#section", "https://cb.local:8091/cb?token=*****#section"},
+		{"https://cb.local:8091/cb?ok=1#token=fsecret", "https://cb.local:8091/cb?ok=1#token=*****"},
+		{"https://docs.example.com/page#a=1#token=fsecret", "https://docs.example.com/page#a=1#token=*****"},
+		// Truncated / malformed / encoded / IDN targets after '?' or '#'.
+		{"couchbases://admin:psecret@", "couchbases://*****@"},
+		{"couchbases://admin:psecret@/path", "couchbases://*****@/path"},
+		{"couchbases://admin:psecret@?a=1", "couchbases://*****@?a=1"},
+		{"couchbases://admin:psecret@#frag", "couchbases://*****@#frag"},
+		{"couchbases://admin:psecret@host=bad", "couchbases://*****@host=bad"},
+		{"couchbases://admin:psecret@cb.local&x=1", "couchbases://*****@cb.local&x=1"},
+		{`https://admin:psecret@cb.local\a=b`, `https://*****@cb.local\a=b`},
+		{"https://admin:psecret@cb.local;jsessionid=xyz/p", "https://*****@cb.local;jsessionid=xyz/p"},
+		{"couchbases://admin:1234?psecret@", "couchbases://*****@"},
+		{"couchbases://admin:1234?a=1&psecret@", "couchbases://*****@"},
+		{"couchbases://admin:1234?a=1&psecret@/path", "couchbases://*****@/path"},
+		{"couchbases://admin:1234?a=1&pwval@host=bad", "couchbases://*****@host=bad"},
+		{"couchbases://admin:1234?a=1&psecret@cb.local:badport", "couchbases://*****@cb.local:badport"},
+		{"http+unix://admin:1234?a=1&psecret@%2Fvar%2Frun%2Fdocker.sock/info", "http+unix://*****@%2Fvar%2Frun%2Fdocker.sock/info"},
+		{"https://admin:1234?a=1&psecret@bücher.example/b", "https://*****@bücher.example/b"},
+		{"couchbases://admin:#a=psecret@", "couchbases://*****@"},
+		{"couchbases://admin:1234/psecret#a=1@", "couchbases://*****@"},
+		{"couchbases://psecret#a=1@", "couchbases://*****@"},
+		{"couchbases://bad:port?user=alice@corp.com&token=qsecret#sec", "couchbases://*****@corp.com&token=*****#sec"},
+		{"couchbases://bad:port?user=alice@corp.com/sub&token=qsecret#sec", "couchbases://*****@corp.com/sub&token=*****#sec"},
+	}
+	for _, tc := range exactCases {
+		if got := SanitizeURLCredentials(tc.raw); got != tc.want {
+			t.Fatalf("SanitizeURLCredentials(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	encodedSecretCases := []struct {
+		raw    string
+		secret string
+	}{
+		{"https://cb.local:8091/proxy?target=https%3A%2F%2Fadmin%3Aembeddedsecret%40internal.local%2Fapi", "embeddedsecret"},
+		{"https://cb.local:8091/proxy?target=https%3A%2F%2Finternal.local%2Fapi%3Ftoken%3Dinnersecret", "innersecret"},
+		{"https://cb.local:8091/proxy?target=%2F%2Fadmin%3Aembeddedsecret%40internal.local%2Fapi", "embeddedsecret"},
+		{"https://cb.local:8091/proxy?target=https%3A%2F%2Fadmin%3Aembeddedsecret%40internal.local%2Fapi?token=s1", "embeddedsecret"},
+		{"https://cb.local/p?target=https://internal.local/api?ok=1%26token%3Dinnersecret", "innersecret"},
+		{"https://cb.local/p?target=https://internal.local/api?ok=1%23token%3Dinnersecret", "innersecret"},
+		{"https://cb.local/p?next=foo%23token%3Dinnersecret", "innersecret"},
+	}
+	for _, tc := range encodedSecretCases {
+		got := SanitizeURLCredentials(tc.raw)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("SanitizeURLCredentials(%q) leaked %q: %q", tc.raw, tc.secret, got)
+		}
+	}
+
+	hostListCases := []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"couchbases://admin:a,b@node1:11207,node2:11207", "couchbases://*****@node1:11207,node2:11207"},
+		{"couchbases://admin:a,b@node1:11207,couchbases://admin:c,d@node2:11207", "couchbases://*****@node1:11207,couchbases://*****@node2:11207"},
+		{"couchbases://admin:a,b@node1:11207/b?next=https://other.local", "couchbases://*****@node1:11207/b?next=https://other.local"},
+		{"couchbases://node1:11207/b?next=https://x.local&tags=a,b&token=qsecret", "couchbases://node1:11207/b?next=https://x.local&tags=a,b&token=*****"},
+		{"couchbases://node1:11207/b?tags=a,b&user=alice@corp.com&token=qsecret", "couchbases://node1:11207/b?tags=a,b&user=alice@corp.com&token=*****"},
+		{"admin:p1@node1:11207,admin:p2@node2:11207", "*****@node1:11207,*****@node2:11207"},
+		{"node1:11207,admin:p2@node2:11207", "node1:11207,*****@node2:11207"},
+		{"admin:1234,b@node1:11207", "*****@node1:11207"},
+		{"node1:11207, node2:11207", "node1:11207,node2:11207"},
+	}
+	for _, tc := range hostListCases {
+		if got := SanitizeHostListString(tc.raw); got != tc.want {
+			t.Fatalf("SanitizeHostListString(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }

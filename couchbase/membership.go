@@ -420,10 +420,6 @@ func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) e
 	)
 }
 
-func (h *cbMembership) updateBarrierState(instances []Instance, memberIDs []string, epoch uint64) {
-	h.stageBarrierState(instances, memberIDs, epoch, true, true)
-}
-
 func (h *cbMembership) stageBarrierState(
 	instances []Instance,
 	memberIDs []string,
@@ -841,32 +837,9 @@ func (h *cbMembership) monitor() {
 
 	filteredInstances, deadIDs, earliestExpiry := h.partitionInstances(all, nowNano)
 
-	pruned := len(deadIDs) > 0
-	if pruned {
-		deleted, pruneErr := pruneDeadPathsWithCount(
-			ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, deadIDs, data.Cas,
-		)
-		if deleted > 0 {
-			h.metricDeadPruned.Add(int64(deleted))
-		}
-		if pruneErr != nil {
-			if isCasMismatchErr(pruneErr) {
-				// Another member refreshed its heartbeat or modified the membership doc;
-				// abort pruning and re-read fresh state after jittered backoff to prevent
-				// N-pod CAS retry storms.
-				h.lastIndexCas = 0
-				if h.waitPruneCasBackoff() {
-					h.triggerMonitor()
-				}
-				return
-			}
-			h.incErrorIfActive(&h.metricErrorPrune)
-			logger.Log.Error("error while pruning dead instances", "error", pruneErr)
-			return
-		}
-		h.pruneCasRetries = 0
-	} else {
-		h.pruneCasRetries = 0
+	pruned, ok := h.pruneDeadInstances(ctx, deadIDs, data.Cas)
+	if !ok {
+		return
 	}
 
 	if len(filteredInstances) == 0 {
@@ -906,8 +879,38 @@ func (h *cbMembership) monitor() {
 	h.stageBarrierState(filteredInstances, memberIDs, epoch, curInfo != nil && curInfo.Epoch == epoch, true)
 }
 
-func (h *cbMembership) rebalance(instances []Instance) bool {
-	return h.rebalanceAtGen(instances, h.registerGen.Load())
+func (h *cbMembership) pruneDeadInstances(ctx context.Context, deadIDs []string, cas gocbcore.Cas) (bool, bool) {
+	if len(deadIDs) == 0 {
+		h.pruneCasRetries = 0
+		return false, true
+	}
+	deleted, pruneErr := pruneDeadPathsWithCount(
+		ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, deadIDs, cas,
+	)
+	if deleted > 0 {
+		h.metricDeadPruned.Add(int64(deleted))
+	}
+	if pruneErr != nil {
+		if isCasMismatchErr(pruneErr) {
+			// Another member refreshed its heartbeat or modified the membership doc;
+			// abort pruning and re-read fresh state after jittered backoff to prevent
+			// N-pod CAS retry storms.
+			h.lastIndexCas = 0
+			if h.waitPruneCasBackoff() {
+				h.triggerMonitor()
+			}
+			return true, false
+		}
+		h.incErrorIfActive(&h.metricErrorPrune)
+		logger.Log.Error("error while pruning dead instances", "error", pruneErr)
+		return true, false
+	}
+	h.pruneCasRetries = 0
+	return true, true
+}
+
+func (h *cbMembership) rebalance(instances []Instance) {
+	h.rebalanceAtGen(instances, h.registerGen.Load())
 }
 
 func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64) bool {

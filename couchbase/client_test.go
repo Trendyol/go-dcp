@@ -783,7 +783,7 @@ func TestClient_RollbackFailoverSeqNoAndNilAgentBranches(t *testing.T) {
 		t.Fatalf("normalizeHostForSeed(explicit port) = (%q, %v)", h, tls)
 	}
 
-	// 2. resolveSeqNoCollectionIDsWithSupport across Bucket, Scope, Collections, and no-registry modes.
+	// 2. resolveSeqNoCollectionIDsWithContext across Bucket, Scope, Collections, and no-registry modes.
 	manifest := &gocbcore.Manifest{
 		UID: 1,
 		Scopes: []gocbcore.ManifestScope{
@@ -792,21 +792,21 @@ func TestClient_RollbackFailoverSeqNoAndNilAgentBranches(t *testing.T) {
 	}
 	colReg, _ := NewCollectionRegistry(&config.Dcp{ScopeName: "shop", CollectionNames: []string{"orders"}}, manifest, nil)
 	c.SetCollectionRegistry(colReg)
-	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || !ok || len(ids) != 1 || ids[0] != 11 {
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithContext(context.Background(), true, true); err != nil || !ok || len(ids) != 1 || ids[0] != 11 {
 		t.Fatalf("collections seqNo IDs = (%v, %v, %v)", ids, ok, err)
 	}
 	scopeReg, _ := NewCollectionRegistry(&config.Dcp{ScopeName: "shop", CollectionNames: []string{config.WildcardCollectionName}}, manifest, nil)
 	c.SetCollectionRegistry(scopeReg)
-	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || !ok || len(ids) != 2 {
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithContext(context.Background(), true, true); err != nil || !ok || len(ids) != 2 {
 		t.Fatalf("scope seqNo IDs = (%v, %v, %v)", ids, ok, err)
 	}
 	bucketReg, _ := NewCollectionRegistry(&config.Dcp{ScopeName: config.WildcardScopeName}, manifest, nil)
 	c.SetCollectionRegistry(bucketReg)
-	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || ok || ids != nil {
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithContext(context.Background(), true, true); err != nil || ok || ids != nil {
 		t.Fatalf("bucket seqNo IDs = (%v, %v, %v)", ids, ok, err)
 	}
 	c.SetCollectionRegistry(nil)
-	if ids, ok, err := c.resolveSeqNoCollectionIDsWithSupport(true, true); err != nil || ok || len(ids) != 0 {
+	if ids, ok, err := c.resolveSeqNoCollectionIDsWithContext(context.Background(), true, true); err != nil || ok || len(ids) != 0 {
 		t.Fatalf("fallback without registry = (%v, %v, %v)", ids, ok, err)
 	}
 

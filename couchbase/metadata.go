@@ -70,12 +70,6 @@ func (s *cbMetadata) setTrackedAbsent(vbID uint16) {
 	s.casMu.Unlock()
 }
 
-func (s *cbMetadata) clearTrackedCas(vbID uint16) {
-	s.casMu.Lock()
-	delete(s.casByVB, vbID)
-	s.casMu.Unlock()
-}
-
 func (s *cbMetadata) SupportsDirtyOnlySave() bool {
 	return true
 }

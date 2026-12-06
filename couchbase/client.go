@@ -952,10 +952,6 @@ func (s *client) resolveSeqNoCollectionIDs(ctx context.Context, dcpAgent *gocbco
 	return s.resolveSeqNoCollectionIDsWithContext(ctx, hasSupport, awareCollection)
 }
 
-func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awareCollection bool) ([]uint32, bool, error) {
-	return s.resolveSeqNoCollectionIDsWithContext(context.Background(), hasCollectionsSupport, awareCollection)
-}
-
 func (s *client) resolveSeqNoCollectionIDsWithContext(
 	ctx context.Context,
 	hasCollectionsSupport, awareCollection bool,
@@ -1118,14 +1114,7 @@ func (s *client) getVBucketSeqNosOnce(
 	defer cancel()
 
 	collectionIDSize := max(len(collectionIDs), 1)
-	var seenByCollection [][]atomic.Bool
-	if hasCollectionSupport && collectionIDSize > 1 && vBuckets > 0 {
-		backing := make([]atomic.Bool, collectionIDSize*vBuckets)
-		seenByCollection = make([][]atomic.Bool, collectionIDSize)
-		for j := range collectionIDSize {
-			seenByCollection[j] = backing[j*vBuckets : (j+1)*vBuckets]
-		}
-	}
+	seenByCollection := allocateSeenByCollection(hasCollectionSupport, collectionIDSize, vBuckets)
 	eg, egCtx := errgroup.WithContext(attemptCtx)
 	eg.SetLimit(defaultVBSeqNosConcurrency)
 
@@ -1154,6 +1143,26 @@ func (s *client) getVBucketSeqNosOnce(
 	if vBuckets > 0 && seqNos.Count() < vBuckets {
 		return nil, fmt.Errorf("%w: got %d of %d", errIncompleteVBucketSeqNos, seqNos.Count(), vBuckets)
 	}
+	if err = verifySeenByCollection(seenByCollection, collectionIDs, vBuckets); err != nil {
+		return nil, err
+	}
+
+	return seqNos, nil
+}
+
+func allocateSeenByCollection(hasCollectionSupport bool, collectionIDSize, vBuckets int) [][]atomic.Bool {
+	if !hasCollectionSupport || collectionIDSize <= 1 || vBuckets <= 0 {
+		return nil
+	}
+	backing := make([]atomic.Bool, collectionIDSize*vBuckets)
+	seenByCollection := make([][]atomic.Bool, collectionIDSize)
+	for j := range collectionIDSize {
+		seenByCollection[j] = backing[j*vBuckets : (j+1)*vBuckets]
+	}
+	return seenByCollection
+}
+
+func verifySeenByCollection(seenByCollection [][]atomic.Bool, collectionIDs []uint32, vBuckets int) error {
 	for j, seenSlice := range seenByCollection {
 		count := 0
 		for vb := range seenSlice {
@@ -1162,11 +1171,10 @@ func (s *client) getVBucketSeqNosOnce(
 			}
 		}
 		if count < vBuckets {
-			return nil, fmt.Errorf("%w: collection %d got %d of %d", errIncompleteVBucketSeqNos, collectionIDs[j], count, vBuckets)
+			return fmt.Errorf("%w: collection %d got %d of %d", errIncompleteVBucketSeqNos, collectionIDs[j], count, vBuckets)
 		}
 	}
-
-	return seqNos, nil
+	return nil
 }
 
 func (s *client) GetVBucketSeqNosWithContext(

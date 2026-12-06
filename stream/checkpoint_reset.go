@@ -854,10 +854,6 @@ func (s *stream) newResetWatchContext() (context.Context, context.CancelFunc) {
 	}
 }
 
-func (s *stream) pollRemoteResetState(reader metadata.ResetStateReader) bool {
-	return s.pollRemoteResetStateWithTracker(reader, &resetWatchState{})
-}
-
 func (s *stream) pollRemoteResetStateWithTracker(reader metadata.ResetStateReader, ws *resetWatchState) bool {
 	if s.resetReopenPending.Load() {
 		s.retryPendingResetReopen()

@@ -671,4 +671,31 @@ func TestCBMetadata_ResetControlDocEpochsAndKeyPrefix(t *testing.T) {
 	if ep5, err := coord.ReserveResetEpoch(ctx); err != nil || ep5 != 5 {
 		t.Fatalf("expected CAS retry to reserve epoch 5, got %d (%v)", ep5, err)
 	}
+
+	// Out-of-order non-clear publish after a newer clear reports ErrCheckpointFenced.
+	ep6, err := coord.ReserveResetEpoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep7, err := coord.ReserveResetEpoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.PublishResetEpoch(ctx, ep7, models.CheckpointResetModeClear, []uint16{1}, false); err != nil {
+		t.Fatalf("clear ep7 failed: %v", err)
+	}
+	if _, err := coord.PublishResetEpoch(ctx, ep6, models.CheckpointResetModeOffsets, []uint16{1}, false); !errors.Is(err, metadata.ErrCheckpointFenced) {
+		t.Fatalf("expected ErrCheckpointFenced for superseded non-clear publish, got %v", err)
+	}
+
+	// Clear marks tracked CAS absent so subsequent Save stays fenced instead of unconditional.
+	meta := coord.(*cbMetadata)
+	meta.setTrackedCas(2, 99)
+	if err := meta.Clear([]uint16{2}); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+	tracked, ok := meta.getTrackedCas(2)
+	if !ok || !tracked.absent {
+		t.Fatalf("expected vb 2 tracked as absent after Clear, got (%+v, %v)", tracked, ok)
+	}
 }

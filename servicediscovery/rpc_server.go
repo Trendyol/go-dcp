@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,7 @@ import (
 
 const (
 	maxRPCConnections         = 1024
+	maxRegisterIdentityLen    = 253
 	serverKeepaliveTime       = 30 * time.Second
 	serverKeepaliveTimeout    = 10 * time.Second
 	serverKeepaliveMinTime    = 5 * time.Second
@@ -154,6 +156,12 @@ func (rh *Handler) Ping(_ Ping, reply *Pong) error {
 func isValidRegisterIdentity(myIdentity, target *models.Identity) error {
 	if target == nil || target.IP == "" || target.Name == "" {
 		return errors.New("invalid register payload: identity IP and Name are required")
+	}
+	if len(target.Name) > maxRegisterIdentityLen {
+		return fmt.Errorf("invalid register payload: identity Name exceeds max length %d", maxRegisterIdentityLen)
+	}
+	if strings.ContainsRune(target.Name, '\x00') {
+		return errors.New("invalid register payload: identity Name contains null byte")
 	}
 
 	ip := net.ParseIP(target.IP)
@@ -330,8 +338,16 @@ func (s *server) handleRegisterRequest(
 		}
 	}
 	existing := *registeredService
+	if existing != nil && existing.Name != req.Identity.Name {
+		stateMu.Unlock()
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: "cannot change identity name on an existing session",
+		}
+	}
 	if existing == nil ||
-		existing.Name != req.Identity.Name ||
 		existing.ClusterJoinTime != req.Identity.ClusterJoinTime ||
 		existing.AssignmentStrategy != req.AssignmentStrategy {
 		sc := newStreamClient(sess, s.handler.myIdentity, req.Identity)
@@ -340,14 +356,15 @@ func (s *server) handleRegisterRequest(
 		if s.handler.serviceDiscovery != nil {
 			if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
 				var accepted bool
-				replaced, accepted = sd.addFromSessionIfLeader(svc, existing)
+				var rejectMsg string
+				replaced, accepted, rejectMsg = sd.addFromSessionIfLeaderBounded(svc, existing, maxRPCConnections)
 				if !accepted {
 					stateMu.Unlock()
 					return &sessionMessage{
 						Kind:  messageKindRegisterResponse,
 						From:  s.handler.myIdentity,
 						OK:    false,
-						Error: errNotLeaderMsg,
+						Error: rejectMsg,
 					}
 				}
 			} else {
@@ -389,18 +406,17 @@ func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
 	}
 	if s.handler.serviceDiscovery != nil {
 		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
-			if !sd.amILeader.Load() {
-				leader, everAssigned := sd.getLeaderState()
-				switch {
-				case leader != nil:
-					if req.From != nil && req.From.Name != "" && leader.Name == req.From.Name {
-						applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
-					}
-				case !everAssigned:
-					if req.From != nil && req.From.Name != "" {
-						applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
-					}
-				}
+			if req.From != nil && req.From.Name != "" {
+				strategy, selfID := resolveRebalanceStrategyAndSelf(s.handler.myIdentity, req)
+				newInfo, _ := buildTopologyModel(
+					int(req.MemberNumber),
+					int(req.TotalMembers),
+					selfID,
+					req.MemberIDs,
+					req.Epoch,
+					strategy,
+				)
+				sd.setFollowerTopologyInfoFromLeaderName(req.From.Name, newInfo)
 			}
 		} else {
 			applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)

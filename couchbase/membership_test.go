@@ -1065,3 +1065,68 @@ func TestCBMembership_ForceRebalanceOrderingJoinTimeChangeAndCasBackoff(t *testi
 		t.Fatalf("expected pruneCasRetries=1, got %d", cbm.pruneCasRetries)
 	}
 }
+
+func TestCBMembership_UnpublishedBarrierAndReregisterDedup(t *testing.T) {
+	// 1. Self-eviction staging an unpublished epoch must NOT signal topologyChanged for old epoch.
+	cbm := &cbMembership{
+		id:          []byte("self"),
+		instanceAll: []byte("doc"),
+		config:      &config.Dcp{},
+		membershipConfig: &config.CouchbaseMembership{
+			Timeout: time.Second,
+		},
+	}
+	cbm.stageBarrierState([]Instance{}, []string{"peer-1", "peer-2"}, 200, false, false)
+	allRel, topoChanged, _ := cbm.checkBarrierState(100)
+	if allRel || topoChanged {
+		t.Fatalf("expected unpublished epoch not to trigger topologyChanged, got allRel=%v topoChanged=%v", allRel, topoChanged)
+	}
+	cbm.markBarrierEpochPublished(200)
+	_, topoChanged, _ = cbm.checkBarrierState(100)
+	if !topoChanged {
+		t.Fatal("expected published epoch 200 to trigger topologyChanged for old epoch 100")
+	}
+
+	// 2. reregisterSelfIfGen deduplicates stale concurrent re-registration attempts.
+	origCreate := createPathFn
+	defer func() { createPathFn = origCreate }()
+	var createCalls atomic.Int32
+	createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _, _, _ []byte, _ memd.SubdocDocFlag) error {
+		createCalls.Add(1)
+		return nil
+	}
+	cbm.client = &mockClient{}
+	gen := cbm.registerGen.Load()
+	reg1, err1 := cbm.reregisterSelfIfGen(gen)
+	reg2, err2 := cbm.reregisterSelfIfGen(gen)
+	if err1 != nil || !reg1 || err2 != nil || reg2 || createCalls.Load() != 1 {
+		t.Fatalf("expected single reregister, got (%v,%v) (%v,%v) calls=%d", reg1, err1, reg2, err2, createCalls.Load())
+	}
+
+	// 3. pruneDeadPathsWithCount does not treat errNilAgent as benign deletion and returns partial counts.
+	origDel := deletePathsWithCasFn
+	defer func() { deletePathsWithCasFn = origDel }()
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
+		return 0, errNilAgent
+	}
+	deleted, err := pruneDeadPathsWithCount(context.Background(), nil, "_default", "_default", []byte("doc"), []string{"a"}, 1)
+	if !errors.Is(err, errNilAgent) || deleted != 0 {
+		t.Fatalf("expected (0, errNilAgent), got (%d, %v)", deleted, err)
+	}
+	batchCall := 0
+	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
+		batchCall++
+		if batchCall == 1 {
+			return 2, nil
+		}
+		return 0, gocbcore.ErrCasMismatch
+	}
+	ids := make([]string, maxSubdocDeleteOps+2)
+	for i := range ids {
+		ids[i] = "peer"
+	}
+	deleted, err = pruneDeadPathsWithCount(context.Background(), nil, "_default", "_default", []byte("doc"), ids, 1)
+	if !errors.Is(err, gocbcore.ErrCasMismatch) || deleted != maxSubdocDeleteOps {
+		t.Fatalf("expected partial deleted=%d with ErrCasMismatch, got (%d, %v)", maxSubdocDeleteOps, deleted, err)
+	}
+}

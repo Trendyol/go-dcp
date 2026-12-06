@@ -76,38 +76,39 @@ type rebalanceCoordinatorSetter interface {
 }
 
 type dcp struct {
-	bus                EventBus.Bus
-	stream             stream.Stream
-	api                api.API
-	leaderElection     stream.LeaderElection
-	vBucketDiscovery   stream.VBucketDiscovery
-	serviceDiscovery   servicediscovery.ServiceDiscovery
-	metadata           metadata.Metadata
-	eventHandler       models.EventHandler
-	systemEventHandler models.SystemEventHandler
-	client             couchbase.Client
-	apiDoneCh          chan struct{}
-	config             *config.Dcp
-	version            *couchbase.Version
-	bucketInfo         *couchbase.BucketInfo
-	healthCheck        couchbase.HealthCheck
-	consumer           models.Consumer
-	batchConsumer      *models.BatchConsumer
-	readyCh            chan struct{}
-	cancelCh           chan os.Signal
-	stopCh             chan struct{}
-	closedCh           chan struct{}
-	metricCollectors   []prometheus.Collector
-	mu                 sync.RWMutex
-	readyOnce          sync.Once
-	closeOnce          sync.Once
-	cleanupOnce        sync.Once
-	closedOnce         sync.Once
-	pendingForceFull   atomic.Bool
-	started            bool
-	opened             bool
-	closing            bool
-	closeWithCancel    bool
+	bus                  EventBus.Bus
+	stream               stream.Stream
+	api                  api.API
+	leaderElection       stream.LeaderElection
+	vBucketDiscovery     stream.VBucketDiscovery
+	serviceDiscovery     servicediscovery.ServiceDiscovery
+	metadata             metadata.Metadata
+	eventHandler         models.EventHandler
+	systemEventHandler   models.SystemEventHandler
+	client               couchbase.Client
+	apiDoneCh            chan struct{}
+	config               *config.Dcp
+	version              *couchbase.Version
+	bucketInfo           *couchbase.BucketInfo
+	healthCheck          couchbase.HealthCheck
+	consumer             models.Consumer
+	batchConsumer        *models.BatchConsumer
+	readyCh              chan struct{}
+	cancelCh             chan os.Signal
+	stopCh               chan struct{}
+	closedCh             chan struct{}
+	metricCollectors     []prometheus.Collector
+	mu                   sync.RWMutex
+	readyOnce            sync.Once
+	closeOnce            sync.Once
+	cleanupOnce          sync.Once
+	closedOnce           sync.Once
+	pendingForceFull     atomic.Bool
+	started              bool
+	opened               bool
+	membershipSubscribed bool
+	closing              bool
+	closeWithCancel      bool
 }
 
 func (s *dcp) SetMetadata(metadata metadata.Metadata) {
@@ -145,13 +146,13 @@ func (s *dcp) membershipForceFullListener(model *membership.Model) {
 	}
 	s.mu.RLock()
 	st := s.stream
-	opened := s.opened
+	subscribed := s.membershipSubscribed
 	closing := s.closing
 	s.mu.RUnlock()
 	if closing {
 		return
 	}
-	if !opened {
+	if !subscribed {
 		s.pendingForceFull.Store(true)
 	}
 	if st != nil {
@@ -445,6 +446,10 @@ func (s *dcp) Start() {
 		panic(err)
 	}
 
+	s.mu.Lock()
+	s.membershipSubscribed = true
+	s.mu.Unlock()
+
 	// If a membership change (or ForceFullRebalance) arrived while st.Open() was loading checkpoints, trigger rebalance now.
 	s.reconcilePendingMembershipAfterOpen(st, vbd)
 
@@ -585,6 +590,10 @@ func (s *dcp) close() {
 			s.healthCheck.Stop()
 		}
 
+		if aborter, ok := st.(streamAborter); ok {
+			aborter.Abort()
+		}
+
 		if s.api != nil && (s.config == nil || !s.config.API.Disabled) {
 			s.api.Shutdown()
 			if s.apiDoneCh != nil {
@@ -597,6 +606,9 @@ func (s *dcp) close() {
 		// Close streams and flush checkpoints before closing membership or leader election
 		// so peers that detect graceful deregistration resume from committed checkpoints.
 		stopStreamOnClose(st, closeWithCancel)
+		if s.batchConsumer != nil {
+			s.batchConsumer.Stop()
+		}
 
 		s.stopLeaderElectionServices()
 
@@ -1024,11 +1036,11 @@ func ResetCheckpoints(
 			return nil, err
 		}
 		defer client.Close()
-		vBuckets = client.GetNumVBuckets()
 		if needDCP {
 			if err := client.DcpConnect(false, false); err != nil {
 				return nil, err
 			}
+			defer client.DcpClose()
 			if mc, ok := client.(couchbase.ManifestClient); ok {
 				if manifest, mErr := mc.GetCollectionManifest(); mErr == nil && manifest != nil {
 					if reg, rErr := couchbase.NewCollectionRegistry(dcpCfg, manifest, nil); rErr == nil {
@@ -1039,6 +1051,7 @@ func ResetCheckpoints(
 				}
 			}
 		}
+		vBuckets = client.GetNumVBuckets()
 	}
 
 	var meta metadata.Metadata

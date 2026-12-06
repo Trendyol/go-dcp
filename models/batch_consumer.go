@@ -138,6 +138,7 @@ type BatchConsumer struct {
 	tickerMu     sync.Mutex
 	tickerStopCh chan struct{}
 	tickerDoneCh chan struct{}
+	closed       bool
 }
 
 // NewBatchConsumer constructs a BatchConsumer with the provided config and handler.
@@ -182,7 +183,7 @@ func (bc *BatchConsumer) ensureTicker() {
 		return
 	}
 	bc.tickerMu.Lock()
-	if bc.tickerStopCh != nil {
+	if bc.tickerStopCh != nil || bc.closed {
 		bc.tickerMu.Unlock()
 		return
 	}
@@ -208,8 +209,11 @@ func (bc *BatchConsumer) ensureTicker() {
 	}()
 }
 
-func (bc *BatchConsumer) stopTicker() {
+func (bc *BatchConsumer) stopTicker(markClosed bool) {
 	bc.tickerMu.Lock()
+	if markClosed {
+		bc.closed = true
+	}
 	stopCh := bc.tickerStopCh
 	doneCh := bc.tickerDoneCh
 	bc.tickerStopCh = nil
@@ -220,6 +224,16 @@ func (bc *BatchConsumer) stopTicker() {
 		close(stopCh)
 		<-doneCh
 	}
+}
+
+func (bc *BatchConsumer) discardBuffered() {
+	bc.flushMu.Lock()
+	bc.mu.Lock()
+	bc.items = nil
+	bc.arena = nil
+	bc.bytes = 0
+	bc.mu.Unlock()
+	bc.flushMu.Unlock()
 }
 
 func (bc *BatchConsumer) appendItem(item BatchItem, key, val, xattrRaw []byte) {
@@ -290,7 +304,7 @@ func (bc *BatchConsumer) OnDeletion(ev *DeletionEvent) bool {
 		CollectionName: ev.CollectionName,
 		Offset:         ev.Offset,
 		AckToken:       ev.AckToken(),
-	}, ev.Key, nil, ev.RawXattrs())
+	}, ev.Key, ev.Value, ev.RawXattrs())
 	return false
 }
 
@@ -362,10 +376,17 @@ func (bc *BatchConsumer) Flush() error {
 	return err
 }
 
-// Close stops the background flush ticker (if active) and flushes any buffered items.
+// Close permanently stops the background flush ticker (if active) and flushes any buffered items.
 func (bc *BatchConsumer) Close() error {
-	bc.stopTicker()
+	bc.stopTicker(true)
 	return bc.Flush()
+}
+
+// Stop permanently stops the background flush ticker and discards any unacked buffered items
+// without invoking the batch handler (used after stream shutdown has already released offsets).
+func (bc *BatchConsumer) Stop() {
+	bc.stopTicker(true)
+	bc.discardBuffered()
 }
 
 // EventHandler implementation: flush cleanly before rebalances and stream stops.
@@ -376,10 +397,14 @@ func (bc *BatchConsumer) AfterRebalanceEnd()    {}
 func (bc *BatchConsumer) BeforeStreamStart()    {}
 func (bc *BatchConsumer) AfterStreamStart()     {}
 func (bc *BatchConsumer) BeforeStreamStop() {
-	bc.stopTicker()
+	bc.stopTicker(false)
 	_ = bc.flushWithCallback()
 }
-func (bc *BatchConsumer) AfterStreamStop() {}
+
+func (bc *BatchConsumer) AfterStreamStop() {
+	bc.stopTicker(false)
+	bc.discardBuffered()
+}
 
 type chainedBatchEventHandler struct {
 	batch *BatchConsumer
@@ -394,15 +419,21 @@ func (h *chainedBatchEventHandler) BeforeRebalanceStart() {
 func (h *chainedBatchEventHandler) AfterRebalanceStart() { h.inner.AfterRebalanceStart() }
 func (h *chainedBatchEventHandler) BeforeRebalanceEnd()  { h.inner.BeforeRebalanceEnd() }
 func (h *chainedBatchEventHandler) AfterRebalanceEnd()   { h.inner.AfterRebalanceEnd() }
-func (h *chainedBatchEventHandler) BeforeStreamStart()   { h.inner.BeforeStreamStart() }
-func (h *chainedBatchEventHandler) AfterStreamStart()    { h.inner.AfterStreamStart() }
+func (h *chainedBatchEventHandler) BeforeStreamStart() {
+	h.batch.BeforeStreamStart()
+	h.inner.BeforeStreamStart()
+}
+func (h *chainedBatchEventHandler) AfterStreamStart() { h.inner.AfterStreamStart() }
 
 func (h *chainedBatchEventHandler) BeforeStreamStop() {
 	h.batch.BeforeStreamStop()
 	h.inner.BeforeStreamStop()
 }
 
-func (h *chainedBatchEventHandler) AfterStreamStop() { h.inner.AfterStreamStop() }
+func (h *chainedBatchEventHandler) AfterStreamStop() {
+	h.batch.AfterStreamStop()
+	h.inner.AfterStreamStop()
+}
 
 // WrapEventHandler returns an EventHandler that flushes this BatchConsumer on
 // BeforeRebalanceStart and BeforeStreamStop before invoking inner.

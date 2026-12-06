@@ -18,9 +18,13 @@ import (
 )
 
 const (
-	defaultResetWatchInterval    = 2 * time.Second
-	fastResetWatchRetryInterval  = 100 * time.Millisecond
-	defaultResetWatchReadTimeout = 5 * time.Second
+	defaultResetWatchInterval     = 2 * time.Second
+	fastResetWatchRetryInterval   = 100 * time.Millisecond
+	defaultResetWatchReadTimeout  = 5 * time.Second
+	defaultResetPublishTimeout    = time.Minute
+	maxConsecutiveFastResetPolls  = 10
+	maxFencedReloadBackoffShift   = 4
+	baseFencedReloadBackoffWindow = 500 * time.Millisecond
 )
 
 var (
@@ -58,6 +62,10 @@ func ValidateCheckpointResetRequest(req models.CheckpointResetRequest, numVBucke
 			"%w: unsupported mode %q (expected clear, earliest, latest, or offsets)",
 			ErrInvalidCheckpointReset, req.Mode,
 		)
+	}
+
+	if req.AllVBuckets && len(req.VBuckets) > 0 {
+		return fmt.Errorf("%w: vBuckets and allVBuckets cannot both be specified", ErrInvalidCheckpointReset)
 	}
 
 	for _, vbID := range req.VBuckets {
@@ -184,11 +192,22 @@ func buildResetDocsEarliest(
 	bucketUUID string,
 ) (map[uint16]*models.CheckpointDocument, error) {
 	var zeroUUIDs map[uint16]gocbcore.VbUUID
-	if cp.client != nil && cp.config != nil && requiresNonZeroEmptyVbUUID(cp.config.Checkpoint.AutoReset) {
+	if cp.config != nil && requiresNonZeroEmptyVbUUID(cp.config.Checkpoint.AutoReset) {
+		if cp.client == nil {
+			return nil, fmt.Errorf(
+				"%w: couchbase client is required for mode %q when checkpoint.autoReset is %q",
+				ErrInvalidCheckpointReset, models.CheckpointResetModeEarliest, cp.config.Checkpoint.AutoReset,
+			)
+		}
 		var err error
-		zeroUUIDs, err = fetchActiveVbUUIDs(ctx, cp, vbIDs, false)
+		zeroUUIDs, err = fetchActiveVbUUIDs(ctx, cp, vbIDs, true)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("fetch failover logs: %w", err)
+		}
+		for _, vbID := range vbIDs {
+			if zeroUUIDs[vbID] == 0 {
+				return nil, fmt.Errorf("empty vbUUID in failover logs for vbID %d", vbID)
+			}
 		}
 	}
 	docs := make(map[uint16]*models.CheckpointDocument, len(vbIDs))
@@ -286,6 +305,7 @@ type allStateMetadata interface {
 }
 
 func saveResetDocs(
+	ctx context.Context,
 	meta metadata.Metadata,
 	docs map[uint16]*models.CheckpointDocument,
 	vbIDs []uint16,
@@ -302,6 +322,9 @@ func saveResetDocs(
 		for _, vbID := range vbIDs {
 			dirty[vbID] = true
 		}
+		if ctxMeta, ok := meta.(metadata.ContextResetMetadata); ok {
+			return ctxMeta.SaveResetContext(ctx, docs, dirty, bucketUUID)
+		}
 		if coord, ok := meta.(metadata.ResetCoordinator); ok {
 			return coord.SaveReset(docs, dirty, bucketUUID)
 		}
@@ -311,7 +334,11 @@ func saveResetDocs(
 	// Full-state metadata backend (e.g. file metadata): preserve untouched vBuckets on partial reset.
 	merged := make(map[uint16]*models.CheckpointDocument, max(numVBuckets, len(vbIDs)))
 	if loader, ok := meta.(allStateMetadata); ok {
-		if existing, exists, err := loader.LoadAll(); err == nil && exists {
+		existing, exists, err := loader.LoadAll()
+		if err != nil {
+			return fmt.Errorf("load existing checkpoints for partial reset: %w", err)
+		}
+		if exists {
 			for vbID, doc := range existing {
 				if doc != nil {
 					merged[vbID] = doc
@@ -324,7 +351,11 @@ func saveResetDocs(
 		for i := range numVBuckets {
 			allVBs[i] = uint16(i)
 		}
-		if existing, _, err := meta.Load(allVBs, bucketUUID); err == nil && existing != nil {
+		existing, _, err := meta.Load(allVBs, bucketUUID)
+		if err != nil {
+			return fmt.Errorf("load existing checkpoints for partial reset: %w", err)
+		}
+		if existing != nil {
 			existing.Range(func(vbID uint16, doc *models.CheckpointDocument) bool {
 				if doc != nil {
 					merged[vbID] = doc
@@ -341,7 +372,15 @@ func saveResetDocs(
 	return meta.Save(merged, dirty, bucketUUID)
 }
 
+func clearMetadataContext(ctx context.Context, meta metadata.Metadata, vbIDs []uint16) error {
+	if ctxMeta, ok := meta.(metadata.ContextResetMetadata); ok {
+		return ctxMeta.ClearContext(ctx, vbIDs)
+	}
+	return meta.Clear(vbIDs)
+}
+
 func clearResetDocs(
+	ctx context.Context,
 	meta metadata.Metadata,
 	vbIDs []uint16,
 	partial bool,
@@ -350,12 +389,15 @@ func clearResetDocs(
 	if partial {
 		if loader, ok := meta.(allStateMetadata); ok {
 			existing, exists, err := loader.LoadAll()
-			if err == nil && exists {
+			if err != nil {
+				return fmt.Errorf("load existing checkpoints for partial clear: %w", err)
+			}
+			if exists {
 				for _, vbID := range vbIDs {
 					delete(existing, vbID)
 				}
 				if len(existing) == 0 {
-					return meta.Clear(vbIDs)
+					return clearMetadataContext(ctx, meta, vbIDs)
 				}
 				dirty := make(map[uint16]bool, len(existing))
 				for vbID := range existing {
@@ -365,7 +407,7 @@ func clearResetDocs(
 			}
 		}
 	}
-	return meta.Clear(vbIDs)
+	return clearMetadataContext(ctx, meta, vbIDs)
 }
 
 func buildResetDocsByMode(
@@ -423,30 +465,39 @@ func publishResetEpochIfCoordinated(
 	return publishedEpoch, nil
 }
 
-func executeCheckpointResetMutation(
+func resetPublishContext(parent context.Context, cfg *config.Dcp) (context.Context, context.CancelFunc) {
+	timeout := defaultResetPublishTimeout
+	if cfg != nil && cfg.Checkpoint.Timeout > 0 {
+		timeout = cfg.Checkpoint.Timeout
+	}
+	// Once checkpoint documents have been mutated, publish the epoch even if the caller's
+	// context expired mid-write so peer pods observe the reset and converge cleanly.
+	return context.WithTimeout(context.WithoutCancel(parent), timeout)
+}
+
+func applyResetMutation(
 	ctx context.Context,
-	cp *checkpoint,
 	meta metadata.Metadata,
 	req models.CheckpointResetRequest,
 	mode string,
+	docs map[uint16]*models.CheckpointDocument,
 	vbIDs []uint16,
 	numVBuckets int,
 	bucketUUID string,
 	reservedEpoch uint64,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if mode == models.CheckpointResetModeClear {
 		partial := len(req.VBuckets) > 0 && !req.AllVBuckets && (numVBuckets <= 0 || len(vbIDs) < numVBuckets)
-		if err := clearResetDocs(meta, vbIDs, partial, bucketUUID); err != nil {
+		if err := clearResetDocs(ctx, meta, vbIDs, partial, bucketUUID); err != nil {
 			return fmt.Errorf("clear checkpoints: %w", err)
 		}
 		return nil
 	}
-	docs, err := buildResetDocsByMode(ctx, cp, mode, vbIDs, req.Offsets, bucketUUID)
-	if err != nil {
-		return err
-	}
 	stampResetEpoch(docs, reservedEpoch)
-	if err := saveResetDocs(meta, docs, vbIDs, numVBuckets, bucketUUID); err != nil {
+	if err := saveResetDocs(ctx, meta, docs, vbIDs, numVBuckets, bucketUUID); err != nil {
 		return fmt.Errorf("save reset checkpoints: %w", err)
 	}
 	return nil
@@ -469,6 +520,9 @@ func ResetCheckpoints(
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	numVBuckets := 0
@@ -497,6 +551,17 @@ func ResetCheckpoints(
 		bucketUUID = cp.currentBucketUUID()
 	}
 
+	var docs map[uint16]*models.CheckpointDocument
+	if mode != models.CheckpointResetModeClear {
+		docs, err = buildResetDocsByMode(ctx, cp, mode, vbIDs, req.Offsets, bucketUUID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	coord, _ := meta.(metadata.ResetCoordinator)
 	var reservedEpoch uint64
 	if coord != nil {
@@ -506,13 +571,19 @@ func ResetCheckpoints(
 		}
 	}
 
-	if err := executeCheckpointResetMutation(ctx, cp, meta, req, mode, vbIDs, numVBuckets, bucketUUID, reservedEpoch); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	mutErr := applyResetMutation(ctx, meta, req, mode, docs, vbIDs, numVBuckets, bucketUUID, reservedEpoch)
 	isAll := isFullResetScope(req, mode, len(vbIDs), numVBuckets)
-	publishedEpoch, err := publishResetEpochIfCoordinated(ctx, coord, reservedEpoch, mode, vbIDs, isAll)
-	if err != nil {
-		return nil, err
+	pubCtx, pubCancel := resetPublishContext(ctx, cfg)
+	publishedEpoch, pubErr := publishResetEpochIfCoordinated(pubCtx, coord, reservedEpoch, mode, vbIDs, isAll)
+	pubCancel()
+	if mutErr != nil {
+		return nil, errors.Join(mutErr, pubErr)
+	}
+	if pubErr != nil {
+		return nil, pubErr
 	}
 	return &models.CheckpointResetResult{
 		Mode:       mode,
@@ -558,7 +629,13 @@ func (s *stream) prepareLiveResetLocked(
 	assigned := s.currentAssignedVBIDsLocked()
 	s.stateMu.RUnlock()
 
-	if len(effectiveReq.VBuckets) == 0 && !effectiveReq.AllVBuckets && mode != models.CheckpointResetModeOffsets && len(assigned) > 0 {
+	if len(effectiveReq.VBuckets) == 0 && !effectiveReq.AllVBuckets && mode != models.CheckpointResetModeOffsets {
+		if len(assigned) == 0 {
+			return effectiveReq, false, fmt.Errorf(
+				"%w: no locally assigned vBuckets (specify vBuckets or set allVBuckets=true)",
+				ErrInvalidCheckpointReset,
+			)
+		}
 		effectiveReq.VBuckets = assigned
 	}
 	targetVBIDs, err := resolveResetVBuckets(effectiveReq, mode, numVBuckets)
@@ -587,6 +664,11 @@ func (s *stream) ResetCheckpoints(
 	if s.closed.Load() {
 		return nil, errors.New("stream is permanently closed")
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 
 	numVBuckets := s.effectiveNumVBuckets()
 	if err := ValidateCheckpointResetRequest(req, numVBuckets); err != nil {
@@ -598,6 +680,11 @@ func (s *stream) ResetCheckpoints(
 
 	if s.closed.Load() {
 		return nil, errors.New("stream is permanently closed")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	effectiveReq, needLocalBounce, err := s.prepareLiveResetLocked(req, numVBuckets)
@@ -623,9 +710,9 @@ func (s *stream) ResetCheckpoints(
 
 func (s *stream) finishLiveResetLocked(needLocalBounce bool, res *models.CheckpointResetResult, err error) {
 	if needLocalBounce && !s.closed.Load() {
-		s.openLocked(false)
+		reopened := s.reopenAfterResetLocked()
 		if res != nil {
-			res.Reopened = true
+			res.Reopened = reopened
 		}
 	} else if !needLocalBounce && err == nil && res != nil && res.ResetEpoch > 0 {
 		s.notifyResetWatch()
@@ -654,6 +741,11 @@ func (s *stream) resetWatchReadTimeout() time.Duration {
 		timeout = s.config.Checkpoint.Timeout
 	}
 	return timeout
+}
+
+func (s *stream) onCheckpointSaveFenced() {
+	s.saveFencedPending.Store(true)
+	s.notifyResetWatch()
 }
 
 func (s *stream) notifyResetWatch() {
@@ -699,6 +791,14 @@ func (s *stream) stopResetWatcher() {
 	s.resetWatchWg.Wait()
 }
 
+type resetWatchState struct {
+	lastEpoch        uint64
+	lastNextEpoch    uint64
+	fastPollCount    int
+	fencedBackoffExp int
+	nextFencedReload time.Time
+}
+
 func (s *stream) resetWatchLoop(reader metadata.ResetStateReader) {
 	defer s.resetWatchWg.Done()
 
@@ -707,6 +807,7 @@ func (s *stream) resetWatchLoop(reader metadata.ResetStateReader) {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
+	var ws resetWatchState
 	for {
 		select {
 		case <-s.closedCh:
@@ -724,7 +825,7 @@ func (s *stream) resetWatchLoop(reader metadata.ResetStateReader) {
 		if s.closed.Load() {
 			return
 		}
-		if s.pollRemoteResetState(reader) {
+		if s.pollRemoteResetStateWithTracker(reader, &ws) {
 			timer.Reset(retryInterval)
 		} else {
 			timer.Reset(interval)
@@ -754,6 +855,14 @@ func (s *stream) newResetWatchContext() (context.Context, context.CancelFunc) {
 }
 
 func (s *stream) pollRemoteResetState(reader metadata.ResetStateReader) bool {
+	return s.pollRemoteResetStateWithTracker(reader, &resetWatchState{})
+}
+
+func (s *stream) pollRemoteResetStateWithTracker(reader metadata.ResetStateReader, ws *resetWatchState) bool {
+	if s.resetReopenPending.Load() {
+		s.retryPendingResetReopen()
+	}
+
 	ctx, cancel := s.newResetWatchContext()
 	state, err := reader.LoadResetState(ctx)
 	cancel()
@@ -763,15 +872,102 @@ func (s *stream) pollRemoteResetState(reader metadata.ResetStateReader) bool {
 		}
 		return false
 	}
-	if state == nil {
-		return false
-	}
+
 	localEpoch := s.resetEpoch.Load()
-	if state.Epoch > localEpoch {
+	if state != nil && state.Epoch > localEpoch {
+		s.saveFencedPending.Store(false)
+		ws.fencedBackoffExp = 0
 		s.applyRemoteResetState(state)
 		localEpoch = s.resetEpoch.Load()
 	}
-	return state.NextEpoch > localEpoch
+
+	pendingReserve := state != nil && state.NextEpoch > localEpoch && s.IsOpen()
+	if pendingReserve {
+		if state.Epoch == ws.lastEpoch && state.NextEpoch == ws.lastNextEpoch {
+			ws.fastPollCount++
+		} else {
+			ws.lastEpoch = state.Epoch
+			ws.lastNextEpoch = state.NextEpoch
+			ws.fastPollCount = 1
+		}
+		if ws.fastPollCount <= maxConsecutiveFastResetPolls {
+			return true
+		}
+	} else {
+		ws.fastPollCount = 0
+		if state != nil {
+			ws.lastEpoch = state.Epoch
+			ws.lastNextEpoch = state.NextEpoch
+		}
+	}
+
+	// Recover from stale CAS (ambiguous KV timeout, rebalance overlap, partial reset,
+	// or deleted/recreated reset control doc) when no newer reset epoch explains fencing.
+	if s.saveFencedPending.Load() && s.IsOpen() {
+		now := time.Now()
+		if now.Before(ws.nextFencedReload) {
+			return false
+		}
+		s.saveFencedPending.Store(false)
+		s.reloadAfterStaleCas(localEpoch, state)
+		backoff := baseFencedReloadBackoffWindow << min(ws.fencedBackoffExp, maxFencedReloadBackoffShift)
+		ws.fencedBackoffExp = min(ws.fencedBackoffExp+1, maxFencedReloadBackoffShift)
+		ws.nextFencedReload = now.Add(backoff)
+	}
+	return false
+}
+
+func (s *stream) safeReopenAfterResetLocked(reason string) {
+	if s.closed.Load() {
+		s.resetReopenPending.Store(false)
+		return
+	}
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		s.reopenAfterResetLocked()
+	}()
+	if recovered != nil {
+		if s.closed.Load() {
+			s.resetReopenPending.Store(false)
+			return
+		}
+		s.resetReopenPending.Store(true)
+		logger.Log.Warn("failed to reopen stream after checkpoint reset, will retry", "reason", reason, "error", recovered)
+		return
+	}
+	s.resetReopenPending.Store(false)
+}
+
+func (s *stream) retryPendingResetReopen() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.closed.Load() || s.IsOpen() || !s.resetReopenPending.Load() {
+		s.resetReopenPending.Store(false)
+		return
+	}
+	s.safeReopenAfterResetLocked("retry")
+}
+
+func (s *stream) reloadAfterStaleCas(localEpoch uint64, state *models.CheckpointResetState) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.closed.Load() || !s.IsOpen() {
+		return
+	}
+	var remoteEpoch uint64
+	if state != nil {
+		remoteEpoch = state.Epoch
+	}
+	logger.Log.Warn(
+		"checkpoint save fenced without newer reset epoch, reloading checkpoints to refresh CAS",
+		"localEpoch", localEpoch,
+		"remoteEpoch", remoteEpoch,
+	)
+	s.closeLockedForReset()
+	s.safeReopenAfterResetLocked("fenced-cas-refresh")
 }
 
 func (s *stream) applyRemoteResetState(state *models.CheckpointResetState) {
@@ -802,7 +998,5 @@ func (s *stream) applyRemoteResetState(state *models.CheckpointResetState) {
 		"assignedCount", len(assigned),
 	)
 	s.closeLockedForReset()
-	if !s.closed.Load() {
-		s.openLocked(false)
-	}
+	s.safeReopenAfterResetLocked("remote-reset")
 }

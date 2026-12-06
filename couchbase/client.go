@@ -544,29 +544,33 @@ func normalizeHostForSeed(host string, secureConnection bool) (string, bool) {
 	return trimmed, false
 }
 
-func collectExplicitPorts(addrs []connstr.Address) map[string]int {
-	explicitPortByHost := make(map[string]int, len(addrs))
+type seedHostPort struct {
+	host string
+	port int
+}
+
+func collectExplicitPorts(addrs []connstr.Address) map[seedHostPort]struct{} {
+	explicitPorts := make(map[seedHostPort]struct{}, len(addrs))
 	for _, addr := range addrs {
 		clean := strings.TrimSuffix(strings.TrimPrefix(addr.Host, "["), "]")
 		if addr.Port != -1 {
-			explicitPortByHost[clean] = addr.Port
+			explicitPorts[seedHostPort{host: clean, port: addr.Port}] = struct{}{}
 		}
 	}
-	return explicitPortByHost
+	return explicitPorts
 }
 
 func appendResolvedSeedAddrs(
 	seedCfg *gocbcore.SeedConfig,
 	out connstr.ResolvedConnSpec,
-	explicitPortByHost map[string]int,
+	explicitPorts map[seedHostPort]struct{},
 	effectiveTLS bool,
 ) {
 	for _, specHost := range out.MemdHosts {
 		cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
 		port := specHost.Port
-		explicitPort, hasExplicit := explicitPortByHost[cleanHost]
-		isSynthesizedMemd := port == connstr.DefaultMemdPort && explicitPort != connstr.DefaultMemdPort
-		if effectiveTLS && !out.UseSsl && (!hasExplicit || isSynthesizedMemd) {
+		_, isExplicit := explicitPorts[seedHostPort{host: cleanHost, port: port}]
+		if effectiveTLS && !out.UseSsl && port == connstr.DefaultMemdPort && !isExplicit {
 			port = connstr.DefaultSslMemdPort
 		}
 		seedCfg.MemdAddrs = append(seedCfg.MemdAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
@@ -575,7 +579,8 @@ func appendResolvedSeedAddrs(
 	for _, specHost := range out.HttpHosts {
 		cleanHost := strings.TrimSuffix(strings.TrimPrefix(specHost.Host, "["), "]")
 		port := specHost.Port
-		if _, hasExplicit := explicitPortByHost[cleanHost]; effectiveTLS && !out.UseSsl && !hasExplicit {
+		_, isExplicit := explicitPorts[seedHostPort{host: cleanHost, port: port}]
+		if effectiveTLS && !out.UseSsl && port == connstr.DefaultHttpPort && !isExplicit {
 			port = connstr.DefaultSslHttpPort
 		}
 		seedCfg.HTTPAddrs = append(seedCfg.HTTPAddrs, net.JoinHostPort(cleanHost, strconv.Itoa(port)))
@@ -795,7 +800,8 @@ func (s *client) DcpConnectWithOptions(opts DcpConnectOptions) error {
 		SeedConfig:     seedCfg,
 		SecurityConfig: CreateSecurityConfig(s.config.Username, s.config.Password, useTLS, s.config.RootCAPath),
 		CompressionConfig: gocbcore.CompressionConfig{
-			Enabled: !s.config.Dcp.Config.DisableCompression,
+			Enabled:              !s.config.Dcp.Config.DisableCompression,
+			DisableDecompression: true,
 		},
 		DCPConfig: gocbcore.DCPConfig{
 			BufferSize:       helpers.ResolveUnionIntOrStringValue(s.config.Dcp.BufferSize),
@@ -941,12 +947,19 @@ func (s *client) DcpClose() {
 	logger.Log.Info("dcp connection closed", "hosts", sanitizeHostsForLog(s.config.Hosts))
 }
 
-func (s *client) resolveSeqNoCollectionIDs(dcpAgent *gocbcore.DCPAgent, awareCollection bool) ([]uint32, bool, error) {
+func (s *client) resolveSeqNoCollectionIDs(ctx context.Context, dcpAgent *gocbcore.DCPAgent, awareCollection bool) ([]uint32, bool, error) {
 	hasSupport := dcpAgent != nil && dcpAgent.HasCollectionsSupport()
-	return s.resolveSeqNoCollectionIDsWithSupport(hasSupport, awareCollection)
+	return s.resolveSeqNoCollectionIDsWithContext(ctx, hasSupport, awareCollection)
 }
 
 func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awareCollection bool) ([]uint32, bool, error) {
+	return s.resolveSeqNoCollectionIDsWithContext(context.Background(), hasCollectionsSupport, awareCollection)
+}
+
+func (s *client) resolveSeqNoCollectionIDsWithContext(
+	ctx context.Context,
+	hasCollectionsSupport, awareCollection bool,
+) ([]uint32, bool, error) {
 	if !awareCollection || !hasCollectionsSupport {
 		return nil, false, nil
 	}
@@ -957,6 +970,9 @@ func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awa
 		case StreamFilterModeCollections:
 			return filter.CollectionIDs, true, nil
 		case StreamFilterModeScope:
+			if filter.ScopeDeleted {
+				return nil, true, nil
+			}
 			// Scope-wide streams cover all active collections in the target scope;
 			// fall back to bucket-wide seqNos if the scope currently has no collections.
 			activeIDs := reg.ActiveCollectionIDsMap()
@@ -972,25 +988,11 @@ func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awa
 	}
 
 	if s.config.HasMultiScopes() && !s.config.IsAllScopes() {
-		collectionIDs := make([]uint32, 0)
-		for _, sf := range s.config.Scopes {
-			if slices.Contains(sf.Collections, config.WildcardCollectionName) {
-				continue
-			}
-			cIds, cidErr := s.GetCollectionIDs(sf.Name, sf.Collections)
-			if cidErr != nil {
-				return nil, false, cidErr
-			}
-			for collectionID := range cIds {
-				collectionIDs = append(collectionIDs, collectionID)
-			}
-		}
-		slices.Sort(collectionIDs)
-		return collectionIDs, len(collectionIDs) > 0, nil
+		return s.resolveMultiScopeSeqNoCollectionIDs(ctx)
 	}
 
 	if !s.config.IsAllScopes() && !s.config.IsAllCollections() && len(s.config.CollectionNames) > 0 {
-		cIds, cidErr := s.GetCollectionIDs(s.config.ScopeName, s.config.CollectionNames)
+		cIds, cidErr := s.getCollectionIDsWithContext(ctx, s.config.ScopeName, s.config.CollectionNames)
 		if cidErr != nil {
 			return nil, false, cidErr
 		}
@@ -1002,6 +1004,26 @@ func (s *client) resolveSeqNoCollectionIDsWithSupport(hasCollectionsSupport, awa
 	}
 
 	return nil, false, nil
+}
+
+func (s *client) resolveMultiScopeSeqNoCollectionIDs(ctx context.Context) ([]uint32, bool, error) {
+	for _, sf := range s.config.Scopes {
+		if slices.Contains(sf.Collections, config.WildcardCollectionName) {
+			return nil, false, nil
+		}
+	}
+	collectionIDs := make([]uint32, 0)
+	for _, sf := range s.config.Scopes {
+		cIds, cidErr := s.getCollectionIDsWithContext(ctx, sf.Name, sf.Collections)
+		if cidErr != nil {
+			return nil, false, cidErr
+		}
+		for collectionID := range cIds {
+			collectionIDs = append(collectionIDs, collectionID)
+		}
+	}
+	slices.Sort(collectionIDs)
+	return collectionIDs, len(collectionIDs) > 0, nil
 }
 
 func isNonRetryableVBSeqNosErr(err error) bool {
@@ -1021,6 +1043,7 @@ func (s *client) fetchNodeVBucketSeqNos(
 	nodeIdx int,
 	opts gocbcore.GetVbucketSeqnoOptions,
 	seqNos *wrapper.ConcurrentSwissMap[uint16, uint64],
+	seenVBs []atomic.Bool,
 ) error {
 	if dcpAgent == nil {
 		return errNilAgent
@@ -1033,6 +1056,9 @@ func (s *client) fetchNodeVBucketSeqNos(
 		func(entries []gocbcore.VbSeqNoEntry, cbErr error) {
 			if cbErr == nil {
 				for _, entry := range entries {
+					if seenVBs != nil && int(entry.VbID) < len(seenVBs) {
+						seenVBs[entry.VbID].Store(true)
+					}
 					entrySeq := uint64(entry.SeqNo)
 					seqNos.StoreIf(entry.VbID, func(prev uint64, found bool) (uint64, bool) {
 						if !found || entrySeq > prev {
@@ -1078,7 +1104,7 @@ func (s *client) getVBucketSeqNosOnce(
 		return nil, err
 	}
 
-	collectionIDs, hasCollectionSupport, err := s.resolveSeqNoCollectionIDs(dcpAgent, awareCollection)
+	collectionIDs, hasCollectionSupport, err := s.resolveSeqNoCollectionIDs(ctx, dcpAgent, awareCollection)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,12 +1118,24 @@ func (s *client) getVBucketSeqNosOnce(
 	defer cancel()
 
 	collectionIDSize := max(len(collectionIDs), 1)
+	var seenByCollection [][]atomic.Bool
+	if hasCollectionSupport && collectionIDSize > 1 && vBuckets > 0 {
+		backing := make([]atomic.Bool, collectionIDSize*vBuckets)
+		seenByCollection = make([][]atomic.Bool, collectionIDSize)
+		for j := range collectionIDSize {
+			seenByCollection[j] = backing[j*vBuckets : (j+1)*vBuckets]
+		}
+	}
 	eg, egCtx := errgroup.WithContext(attemptCtx)
 	eg.SetLimit(defaultVBSeqNosConcurrency)
 
 	for i := 1; i <= numNodes; i++ {
 		for j := range collectionIDSize {
 			nodeIdx := i
+			var seenSlice []atomic.Bool
+			if seenByCollection != nil {
+				seenSlice = seenByCollection[j]
+			}
 			opts := gocbcore.GetVbucketSeqnoOptions{}
 			if hasCollectionSupport {
 				opts.FilterOptions = &gocbcore.GetVbucketSeqnoFilterOptions{
@@ -1105,7 +1143,7 @@ func (s *client) getVBucketSeqNosOnce(
 				}
 			}
 			eg.Go(func() error {
-				return s.fetchNodeVBucketSeqNos(egCtx, dcpAgent, nodeIdx, opts, seqNos)
+				return s.fetchNodeVBucketSeqNos(egCtx, dcpAgent, nodeIdx, opts, seqNos, seenSlice)
 			})
 		}
 	}
@@ -1115,6 +1153,17 @@ func (s *client) getVBucketSeqNosOnce(
 	}
 	if vBuckets > 0 && seqNos.Count() < vBuckets {
 		return nil, fmt.Errorf("%w: got %d of %d", errIncompleteVBucketSeqNos, seqNos.Count(), vBuckets)
+	}
+	for j, seenSlice := range seenByCollection {
+		count := 0
+		for vb := range seenSlice {
+			if seenSlice[vb].Load() {
+				count++
+			}
+		}
+		if count < vBuckets {
+			return nil, fmt.Errorf("%w: collection %d got %d of %d", errIncompleteVBucketSeqNos, collectionIDs[j], count, vBuckets)
+		}
 	}
 
 	return seqNos, nil
@@ -1155,7 +1204,7 @@ func (s *client) GetVBucketSeqNosWithContext(
 			reg := s.getCollectionRegistry()
 			if !manifestSynced && reg != nil && s.getDcpAgent() != nil {
 				manifestSynced = true
-				if manifest, mErr := s.GetCollectionManifest(); mErr == nil {
+				if manifest, mErr := s.getCollectionManifestWithContext(ctx); mErr == nil {
 					reg.SyncManifest(manifest)
 					continue
 				}
@@ -1193,6 +1242,12 @@ func (s *client) GetVBucketSeqNos(awareCollection bool) (*wrapper.ConcurrentSwis
 
 func (s *client) GetNumVBuckets() int {
 	snapshot, err := s.GetDcpAgentConfigSnapshot()
+	if err != nil {
+		if kvSnapshot, kvErr := s.GetAgentConfigSnapshot(); kvErr == nil {
+			snapshot = kvSnapshot
+			err = nil
+		}
+	}
 	if err != nil {
 		logger.Log.Error("error while get config snapshot", "error", err)
 		panic(err)
@@ -1822,6 +1877,10 @@ func (s *client) getCollectionID(ctx context.Context, scopeName string, collecti
 }
 
 func (s *client) GetCollectionManifest() (*gocbcore.Manifest, error) {
+	return s.getCollectionManifestWithContext(context.Background())
+}
+
+func (s *client) getCollectionManifestWithContext(parent context.Context) (*gocbcore.Manifest, error) {
 	dcpAgent := s.getDcpAgent()
 	if dcpAgent == nil || !dcpAgent.HasCollectionsSupport() {
 		return nil, nil
@@ -1830,8 +1889,11 @@ func (s *client) GetCollectionManifest() (*gocbcore.Manifest, error) {
 	if agent == nil {
 		return nil, errNilAgent
 	}
+	if parent == nil {
+		parent = context.Background()
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
 
 	type manifestOutcome struct {
@@ -1874,7 +1936,18 @@ func (s *client) GetCollectionManifest() (*gocbcore.Manifest, error) {
 }
 
 func (s *client) GetCollectionIDs(scopeName string, collectionNames []string) (map[uint32]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	return s.getCollectionIDsWithContext(context.Background(), scopeName, collectionNames)
+}
+
+func (s *client) getCollectionIDsWithContext(
+	parent context.Context,
+	scopeName string,
+	collectionNames []string,
+) (map[uint32]string, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
 
 	collectionIDs := map[uint32]string{}

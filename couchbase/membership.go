@@ -79,6 +79,7 @@ type cbMembership struct {
 	barrierMemberIDs       []string
 	barrierDepartureAt     time.Time
 	barrierEpoch           uint64
+	publishedEpoch         uint64
 	barrierHasDeparture    bool
 	metricDeadPruned       atomic.Int64
 	metricSelfReregister   atomic.Int64
@@ -87,6 +88,8 @@ type cbMembership struct {
 	metricErrorPrune       atomic.Int64
 	metricErrorRegister    atomic.Int64
 	lastJoinTime           atomic.Int64
+	registerGen            atomic.Uint64
+	registerMu             sync.Mutex
 	forceRebalance         atomic.Bool
 	infoMu                 sync.RWMutex
 	wg                     sync.WaitGroup
@@ -200,7 +203,7 @@ func isHeartbeatAliveAt(heartbeatTime, nowNano, upperWaitLimit int64) bool {
 }
 
 func isBenignDeleteErr(err error) bool {
-	if err == nil || errors.Is(err, errNilAgent) ||
+	if err == nil ||
 		errors.Is(err, gocbcore.ErrDocumentNotFound) ||
 		errors.Is(err, gocbcore.ErrPathNotFound) {
 		return true
@@ -240,25 +243,42 @@ func pruneDeadPaths(
 	deadIDs []string,
 	cas gocbcore.Cas,
 ) error {
+	_, err := pruneDeadPathsWithCount(ctx, agent, scopeName, collectionName, docID, deadIDs, cas)
+	return err
+}
+
+func pruneDeadPathsWithCount(
+	ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	docID []byte,
+	deadIDs []string,
+	cas gocbcore.Cas,
+) (int, error) {
 	if len(deadIDs) == 0 {
-		return nil
+		return 0, nil
 	}
 
+	deleted := 0
 	curCas := cas
 	for start := 0; start < len(deadIDs); start += maxSubdocDeleteOps {
 		end := min(start+maxSubdocDeleteOps, len(deadIDs))
-		nextCas, err := deletePathsWithCasFn(ctx, agent, scopeName, collectionName, docID, deadIDs[start:end], curCas)
+		batch := deadIDs[start:end]
+		nextCas, err := deletePathsWithCasFn(ctx, agent, scopeName, collectionName, docID, batch, curCas)
 		if err != nil {
 			if isBenignDeleteErr(err) {
+				deleted += len(batch)
 				continue
 			}
-			return err
+			return deleted, err
 		}
+		deleted += len(batch)
 		if nextCas != 0 {
 			curCas = nextCas
 		}
 	}
-	return nil
+	return deleted, nil
 }
 
 func (h *cbMembership) setInfo(model *membership.Model) {
@@ -314,6 +334,24 @@ func (h *cbMembership) triggerMonitor() {
 }
 
 func (h *cbMembership) registerSelf() error {
+	h.registerMu.Lock()
+	defer h.registerMu.Unlock()
+	return h.registerSelfLocked()
+}
+
+func (h *cbMembership) reregisterSelfIfGen(expectedGen uint64) (bool, error) {
+	h.registerMu.Lock()
+	defer h.registerMu.Unlock()
+	if h.registerGen.Load() != expectedGen {
+		return false, nil
+	}
+	if err := h.registerSelfLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (h *cbMembership) registerSelfLocked() error {
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 
@@ -333,6 +371,7 @@ func (h *cbMembership) registerSelf() error {
 		logger.Log.Error("error register while create index", "error", err)
 		return err
 	}
+	h.registerGen.Add(1)
 	return nil
 }
 
@@ -350,7 +389,7 @@ func (h *cbMembership) deregisterSelf() {
 	defer cancel()
 
 	err := deletePathFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, h.id)
-	if !isBenignDeleteErr(err) {
+	if !isBenignDeleteErr(err) && !errors.Is(err, errNilAgent) {
 		logger.Log.Warn("error while removing self from couchbase membership index on close", "error", err)
 	}
 }
@@ -382,6 +421,16 @@ func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) e
 }
 
 func (h *cbMembership) updateBarrierState(instances []Instance, memberIDs []string, epoch uint64) {
+	h.stageBarrierState(instances, memberIDs, epoch, true, true)
+}
+
+func (h *cbMembership) stageBarrierState(
+	instances []Instance,
+	memberIDs []string,
+	epoch uint64,
+	markPublished bool,
+	wake bool,
+) {
 	copied := slices.Clone(instances)
 	h.barrierMu.Lock()
 	if h.barrierEpoch != epoch {
@@ -404,6 +453,21 @@ func (h *cbMembership) updateBarrierState(instances []Instance, memberIDs []stri
 		h.barrierEpoch = epoch
 	}
 	h.barrierInstances = copied
+	if markPublished {
+		h.publishedEpoch = epoch
+	}
+	if wake && h.barrierCh != nil {
+		close(h.barrierCh)
+		h.barrierCh = make(chan struct{})
+	}
+	h.barrierMu.Unlock()
+}
+
+func (h *cbMembership) markBarrierEpochPublished(epoch uint64) {
+	h.barrierMu.Lock()
+	if h.barrierEpoch == epoch {
+		h.publishedEpoch = epoch
+	}
 	if h.barrierCh != nil {
 		close(h.barrierCh)
 		h.barrierCh = make(chan struct{})
@@ -420,7 +484,7 @@ func (h *cbMembership) checkBarrierState(epoch uint64) (allReleased bool, topolo
 	}
 	waitCh = h.barrierCh
 
-	if h.barrierEpoch != 0 && h.barrierEpoch != epoch {
+	if h.barrierEpoch != 0 && h.barrierEpoch != epoch && h.publishedEpoch == h.barrierEpoch {
 		return false, true, waitCh
 	}
 	// When a peer departed, hold the rebalanceDelay safety window before acquiring its vBuckets.
@@ -565,8 +629,13 @@ func (h *cbMembership) heartbeat() {
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 
+	regGen := h.registerGen.Load()
+	nowNano := time.Now().UnixNano()
+	if prev := h.lastJoinTime.Load(); nowNano < prev {
+		nowNano = prev
+	}
 	var buf [24]byte
-	payload := strconv.AppendInt(buf[:0], time.Now().UnixNano(), 10)
+	payload := strconv.AppendInt(buf[:0], nowNano, 10)
 
 	heartbeatPath := h.heartbeatPath
 	if len(heartbeatPath) == 0 {
@@ -582,9 +651,10 @@ func (h *cbMembership) heartbeat() {
 			// Mark forced full rebalance BEFORE re-registering so a concurrent monitor()
 			// pass cannot observe our re-inserted entry without ForceFullRebalance set.
 			h.forceRebalance.Store(true)
-			if regErr := h.registerSelf(); regErr != nil {
+			registered, regErr := h.reregisterSelfIfGen(regGen)
+			if regErr != nil {
 				logger.Log.Error("error while re-registering couchbase membership", "error", regErr)
-			} else {
+			} else if registered {
 				h.metricSelfReregister.Add(1)
 				h.triggerMonitor()
 			}
@@ -742,6 +812,7 @@ func (h *cbMembership) monitor() {
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 
+	regGen := h.registerGen.Load()
 	data, err := getDocumentFn(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll)
 	if err != nil {
 		h.incErrorIfActive(&h.metricErrorMonitor)
@@ -772,9 +843,14 @@ func (h *cbMembership) monitor() {
 
 	pruned := len(deadIDs) > 0
 	if pruned {
-		err = pruneDeadPaths(ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, deadIDs, data.Cas)
-		if err != nil {
-			if isCasMismatchErr(err) {
+		deleted, pruneErr := pruneDeadPathsWithCount(
+			ctx, h.client.GetMetaAgent(), h.scopeName, h.collectionName, h.instanceAll, deadIDs, data.Cas,
+		)
+		if deleted > 0 {
+			h.metricDeadPruned.Add(int64(deleted))
+		}
+		if pruneErr != nil {
+			if isCasMismatchErr(pruneErr) {
 				// Another member refreshed its heartbeat or modified the membership doc;
 				// abort pruning and re-read fresh state after jittered backoff to prevent
 				// N-pod CAS retry storms.
@@ -785,11 +861,10 @@ func (h *cbMembership) monitor() {
 				return
 			}
 			h.incErrorIfActive(&h.metricErrorPrune)
-			logger.Log.Error("error while pruning dead instances", "error", err)
+			logger.Log.Error("error while pruning dead instances", "error", pruneErr)
 			return
 		}
 		h.pruneCasRetries = 0
-		h.metricDeadPruned.Add(int64(len(deadIDs)))
 	} else {
 		h.pruneCasRetries = 0
 	}
@@ -797,8 +872,8 @@ func (h *cbMembership) monitor() {
 	if len(filteredInstances) == 0 {
 		h.lastIndexCas = 0
 		h.earliestExpiryNano = 0
-		h.updateBarrierState(nil, nil, 0)
-		h.rebalance(filteredInstances)
+		h.stageBarrierState(nil, nil, 0, false, false)
+		h.rebalanceAtGen(filteredInstances, regGen)
 		return
 	}
 
@@ -819,16 +894,23 @@ func (h *cbMembership) monitor() {
 	epoch := computeCBTopologyEpoch(effectiveStrategy, filteredInstances)
 
 	if h.isClusterChanged(filteredInstances) || h.getInfo() == nil || h.forceRebalance.Load() {
-		if h.rebalance(filteredInstances) {
-			h.updateBarrierState(filteredInstances, memberIDs, epoch)
+		if h.rebalanceAtGen(filteredInstances, regGen) {
+			// Record departure timing on self-eviction without marking the unpublished
+			// epoch as published or waking WaitAllReleased(oldEpoch) early.
+			h.stageBarrierState(filteredInstances, memberIDs, epoch, false, false)
 			h.lastIndexCas = 0
 		}
 		return
 	}
-	h.updateBarrierState(filteredInstances, memberIDs, epoch)
+	curInfo := h.getInfo()
+	h.stageBarrierState(filteredInstances, memberIDs, epoch, curInfo != nil && curInfo.Epoch == epoch, true)
 }
 
 func (h *cbMembership) rebalance(instances []Instance) bool {
+	return h.rebalanceAtGen(instances, h.registerGen.Load())
+}
+
+func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64) bool {
 	selfOrder := 0
 	selfID := string(h.id)
 	var selfJoinTime int64
@@ -844,11 +926,14 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 	if selfOrder == 0 {
 		logger.Log.Warn("cant find self in cluster, attempting re-registration", "self", selfID)
 		h.forceRebalance.Store(true)
-		if err := h.registerSelf(); err != nil {
+		registered, err := h.reregisterSelfIfGen(regGen)
+		if err != nil {
 			logger.Log.Error("error while re-registering self after eviction", "self", selfID, "error", err)
 			return true
 		}
-		h.metricSelfReregister.Add(1)
+		if registered {
+			h.metricSelfReregister.Add(1)
+		}
 		if h.consecutiveSelfMissing == 0 {
 			h.triggerMonitor()
 		}
@@ -884,12 +969,11 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 		if selfJoinTime != 0 {
 			h.lastPublishedJoinTime = selfJoinTime
 		}
-		// Publish info BEFORE waking barrier waiters so any goroutine woken from
-		// WaitAllReleased(oldEpoch) observes the new epoch via GetInfo() immediately.
+		// Stage barrier state before publishing so MarkReleased(newEpoch) sees it,
+		// then publish info + EventBus synchronously (delivering ForceFullRebalance)
+		// BEFORE marking publishedEpoch and waking WaitAllReleased(oldEpoch).
+		h.stageBarrierState(instances, memberIDs, epoch, false, false)
 		h.setInfo(newInfo)
-	}
-	h.updateBarrierState(instances, memberIDs, epoch)
-	if changed {
 		logger.Log.Debug(
 			"new info arrived for member",
 			"memberNumber", newInfo.MemberNumber,
@@ -898,6 +982,9 @@ func (h *cbMembership) rebalance(instances []Instance) bool {
 			"epoch", newInfo.Epoch,
 		)
 		h.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
+		h.markBarrierEpochPublished(epoch)
+	} else {
+		h.stageBarrierState(instances, memberIDs, epoch, true, true)
 	}
 
 	h.lastActiveInstances = instances

@@ -37,13 +37,20 @@ func getPodOrdinalFromHostname() (int, error) {
 
 	separatorIndex := strings.LastIndex(hostname, "-")
 
-	if separatorIndex == -1 {
+	if separatorIndex <= 0 || separatorIndex == len(hostname)-1 {
 		return -1, errors.New("hostname is not in statefulSet format")
 	}
 
-	podOrdinal, err := strconv.Atoi(hostname[separatorIndex+1:])
-	if err != nil {
-		return -1, err
+	suffix := hostname[separatorIndex+1:]
+	for i := range len(suffix) {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return -1, errors.New("hostname ordinal is not a non-negative integer")
+		}
+	}
+
+	podOrdinal, err := strconv.Atoi(suffix)
+	if err != nil || podOrdinal < 0 {
+		return -1, errors.New("hostname ordinal is out of range")
 	}
 
 	return podOrdinal, nil
@@ -56,18 +63,18 @@ func NewStatefulSetMembership(config *config.Dcp) membership.Membership {
 		panic(err)
 	}
 
-	memberNumber := podOrdinal + 1
-
-	if memberNumber > config.Dcp.Group.Membership.TotalMembers {
+	totalMembers := config.Dcp.Group.Membership.TotalMembers
+	if totalMembers < 1 || podOrdinal >= totalMembers {
 		err := errors.New("memberNumber is greater than totalMembers")
 		logger.Log.Error(
 			"error while statefulSet membership",
-			"memberNumber", memberNumber,
-			"totalMembers", config.Dcp.Group.Membership.TotalMembers,
+			"podOrdinal", podOrdinal,
+			"totalMembers", totalMembers,
 			"error", err,
 		)
 		panic(err)
 	}
+	memberNumber := podOrdinal + 1
 
 	return &statefulSetMembership{
 		info: &membership.Model{

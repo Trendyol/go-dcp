@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Trendyol/go-dcp/config"
@@ -81,6 +82,7 @@ func WithClientDialContext(ctx context.Context) ClientOption {
 type client struct {
 	conn               *grpc.ClientConn
 	session            *bidiSession
+	activeSession      atomic.Pointer[bidiSession]
 	serviceDiscovery   ServiceDiscovery
 	myIdentity         *models.Identity
 	targetIdentity     *models.Identity
@@ -199,7 +201,10 @@ func (c *client) handleIncomingRequest(sess *bidiSession, req *sessionMessage) *
 			}
 		}
 		if c.serviceDiscovery != nil {
-			applyIncomingRebalanceFromClient(c.serviceDiscovery, c, c.myIdentity, req)
+			isStillActive := func() bool {
+				return c.activeSession.Load() == sess
+			}
+			applyIncomingRebalanceFromClientSession(c.serviceDiscovery, c, isStillActive, c.myIdentity, req)
 		}
 		return &sessionMessage{
 			Kind: messageKindRebalanceResponse,
@@ -208,7 +213,12 @@ func (c *client) handleIncomingRequest(sess *bidiSession, req *sessionMessage) *
 		}
 	case messageKindBarrierReady:
 		if req.Epoch != 0 && c.serviceDiscovery != nil {
-			if notifier, ok := c.serviceDiscovery.(clientBarrierReadyNotifier); ok {
+			isStillActive := func() bool {
+				return c.activeSession.Load() == sess
+			}
+			if notifier, ok := c.serviceDiscovery.(clientSessionBarrierReadyNotifier); ok {
+				notifier.onClientSessionBarrierReady(c, isStillActive, req.Epoch)
+			} else if notifier, ok := c.serviceDiscovery.(clientBarrierReadyNotifier); ok {
 				notifier.onClientBarrierReady(c, req.Epoch)
 			} else if notifier, ok := c.serviceDiscovery.(barrierReadyNotifier); ok {
 				notifier.onBarrierReady(req.Epoch)
@@ -228,6 +238,7 @@ func (c *client) onSessionClosed(sess *bidiSession) {
 	c.mu.Lock()
 	if c.session == sess {
 		c.connected = false
+		c.activeSession.Store(nil)
 	}
 	c.mu.Unlock()
 }
@@ -268,10 +279,20 @@ func (c *client) dialAndOpenStream(
 	}
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
-	grpcStream, err := conn.NewStream(streamCtx, &sessionStreamDesc, sessionFullMethod)
-	if err != nil {
+	openCtx, openCancel := context.WithTimeout(baseCtx, dialTimeout)
+	stopOpenCancel := context.AfterFunc(openCtx, func() {
 		streamCancel()
 		_ = conn.Close()
+	})
+	grpcStream, err := conn.NewStream(streamCtx, &sessionStreamDesc, sessionFullMethod)
+	stoppedBeforeTimeout := stopOpenCancel()
+	openCancel()
+	if err != nil || !stoppedBeforeTimeout {
+		streamCancel()
+		_ = conn.Close()
+		if err == nil {
+			err = openCtx.Err()
+		}
 		return nil, nil, err
 	}
 
@@ -357,6 +378,7 @@ func (c *client) connectWithContext(baseCtx context.Context) error {
 		oldSess := c.session
 		c.conn = conn
 		c.session = sess
+		c.activeSession.Store(sess)
 		c.connected = true
 		c.mu.Unlock()
 
@@ -388,6 +410,7 @@ func (c *client) closeConn(markClosed bool) error {
 	wasActive := c.connected || sess != nil || conn != nil
 	c.connected = false
 	c.session = nil
+	c.activeSession.Store(nil)
 	c.conn = nil
 	c.mu.Unlock()
 
@@ -410,6 +433,30 @@ func (c *client) closeConn(markClosed bool) error {
 		return conn.Close()
 	}
 	return nil
+}
+
+func (c *client) closeIfSameSession(target *bidiSession) {
+	c.mu.Lock()
+	if c.session != target {
+		c.mu.Unlock()
+		if target != nil {
+			target.closeWithNotify(errSessionClosed)
+		}
+		return
+	}
+	conn := c.conn
+	c.connected = false
+	c.session = nil
+	c.activeSession.Store(nil)
+	c.conn = nil
+	c.mu.Unlock()
+
+	if target != nil {
+		target.closeWithNotify(errSessionClosed)
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 func (c *client) Close() error {
@@ -464,7 +511,7 @@ func (c *client) callOnceContext(baseCtx context.Context, reqFactory func() *ses
 	resp, err := sess.request(ctx, reqFactory(), opName)
 	if err != nil {
 		if errors.Is(err, errRPCTimeout) {
-			_ = c.closeConn(false)
+			c.closeIfSameSession(sess)
 			return fmt.Errorf("%w: %s after %s", errRPCTimeout, opName, timeout)
 		}
 		return err

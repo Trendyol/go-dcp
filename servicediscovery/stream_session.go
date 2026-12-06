@@ -12,7 +12,10 @@ import (
 	"google.golang.org/grpc"
 )
 
-const closeNotifyTimeout = 100 * time.Millisecond
+const (
+	closeNotifyTimeout       = 100 * time.Millisecond
+	maxConcurrentSessionReqs = 32
+)
 
 var errSessionClosed = errors.New("grpc bidi session is closed")
 
@@ -29,6 +32,7 @@ type bidiSession struct {
 	onRequest     func(s *bidiSession, req *sessionMessage) *sessionMessage
 	onClose       func(s *bidiSession)
 	pending       map[uint64]chan *sessionMessage
+	handlerSem    chan struct{}
 	closedCh      chan struct{}
 	readDoneCh    chan struct{}
 	closeErr      error
@@ -55,6 +59,7 @@ func newBidiSession(
 		onRequest:  onRequest,
 		onClose:    onClose,
 		pending:    make(map[uint64]chan *sessionMessage),
+		handlerSem: make(chan struct{}, maxConcurrentSessionReqs),
 		closedCh:   make(chan struct{}),
 		readDoneCh: make(chan struct{}),
 	}
@@ -284,9 +289,17 @@ func (s *bidiSession) readLoop() {
 			continue
 		}
 
+		select {
+		case s.handlerSem <- struct{}{}:
+		case <-s.closedCh:
+			return
+		}
 		s.handlerWg.Add(1)
 		go func(req *sessionMessage) {
-			defer s.handlerWg.Done()
+			defer func() {
+				<-s.handlerSem
+				s.handlerWg.Done()
+			}()
 			resp := s.onRequest(s, req)
 			if resp == nil {
 				return

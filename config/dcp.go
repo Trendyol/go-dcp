@@ -447,6 +447,9 @@ func (c *Dcp) validateRPCTLS() error {
 	if strings.TrimSpace(tlsCfg.CertPath) == "" || strings.TrimSpace(tlsCfg.KeyPath) == "" {
 		return errors.New("leaderElection.rpc.tls.certPath and leaderElection.rpc.tls.keyPath are required when tls is enabled")
 	}
+	if tlsCfg.ClientAuth && strings.TrimSpace(tlsCfg.CAPath) == "" {
+		return errors.New("leaderElection.rpc.tls.caPath is required when leaderElection.rpc.tls.clientAuth is enabled")
+	}
 	return nil
 }
 
@@ -796,7 +799,8 @@ func (c *Dcp) parseKubernetesLeaderElector() (*KubernetesLeaderElector, error) {
 		kubernetesLeaderElector.RetryPeriod = d
 	}
 
-	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline+kubernetesLeaderElector.RetryPeriod ||
+	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline ||
+		kubernetesLeaderElector.LeaseDuration-kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod ||
 		kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod {
 		return nil, errors.New("leader election requires leaseDuration > renewDeadline + retryPeriod and renewDeadline > retryPeriod")
 	}

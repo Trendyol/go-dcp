@@ -567,8 +567,8 @@ func TestCollectionRegistry_CoverageEdgeBranches(t *testing.T) {
 			ManifestUID: 10000, ScopeID: 0, CollectionID: 99999,
 		},
 	})
-	if colReg.evictedTombstoneMaxUID != 10 {
-		t.Fatalf("evictedTombstoneMaxUID = %d, want evicted entry UID 10", colReg.evictedTombstoneMaxUID)
+	if colReg.evictedCollectionTombstoneMaxUID != 10 {
+		t.Fatalf("evictedCollectionTombstoneMaxUID = %d, want evicted entry UID 10", colReg.evictedCollectionTombstoneMaxUID)
 	}
 	// Live collection created at UID 9999 arriving after UID 10000 drop must stay live, not tombstoned.
 	colReg.RegisterCollectionMeta(0, 77777, "fresh-col", 0, 9999)
@@ -675,7 +675,7 @@ func TestCollectionRegistry_SyncManifestRaceScopeHealingMinTombstoneAndScopeDele
 		id := uint32(100 + i)
 		tombReg.putDeletedCollectionLocked(id, CollectionMeta{ID: id, Name: "old"}, uint64(10+i))
 	}
-	evictedMax := tombReg.evictedTombstoneMaxUID
+	evictedMax := tombReg.evictedCollectionTombstoneMaxUID
 	_, fastStillPresent := tombReg.deletedCollections[999999]
 	tombReg.mu.Unlock()
 	if evictedMax != 10 {
@@ -811,5 +811,54 @@ func TestCollectionRegistry_MultiScopeSubscriptionsAndDynamicEvents(t *testing.T
 		},
 	}, manifest, nil); err == nil {
 		t.Fatal("expected error for missing collection in multi-scope strict load")
+	}
+}
+
+func TestCollectionRegistry_OutOfOrderScopeActivationSplitWatermarksAndTTL(t *testing.T) {
+	// 1. ApplyScopeCreated activates live collections registered before CreateScope arrived.
+	manifest := &gocbcore.Manifest{
+		UID: 10,
+		Scopes: []gocbcore.ManifestScope{
+			{UID: 8, Name: "shop", Collections: []gocbcore.ManifestCollection{{UID: 19, Name: "orders"}}},
+		},
+	}
+	reg, err := NewCollectionRegistry(&config.Dcp{ScopeName: "shop", CollectionNames: []string{"orders"}}, manifest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.ApplyScopeDeleted(models.DcpScopeDeletion{DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 11, ScopeID: 8}})
+	reg.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 13, ScopeID: 9, CollectionID: 20, Key: []byte("orders")},
+	})
+	reg.ApplyScopeCreated(models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 12, ScopeID: 9, Key: []byte("shop")},
+	})
+	if !reg.HasActiveTargets() {
+		t.Fatal("expected ApplyScopeCreated to activate pre-registered live collection 20")
+	}
+
+	// 2. Older ModifyCollection must not regress MaxTTL.
+	reg.ApplyCollectionModified(models.DcpCollectionModification{
+		DcpCollectionModification: &gocbcore.DcpCollectionModification{ManifestUID: 16, CollectionID: 20, Ttl: 300},
+	})
+	reg.ApplyCollectionModified(models.DcpCollectionModification{
+		DcpCollectionModification: &gocbcore.DcpCollectionModification{ManifestUID: 15, CollectionID: 20, Ttl: 60},
+	})
+	reg.mu.RLock()
+	ttl := reg.collections[20].MaxTTL
+	reg.mu.RUnlock()
+	if ttl != 300 {
+		t.Fatalf("expected MaxTTL=300 preserved against lagging UID 15 modify, got %d", ttl)
+	}
+
+	// 3. Collection tombstone eviction must not tombstone unseen live scopes.
+	reg.mu.Lock()
+	reg.evictedCollectionTombstoneMaxUID = 100
+	reg.mu.Unlock()
+	reg.ApplyScopeCreated(models.DcpScopeCreation{
+		DcpScopeCreation: &gocbcore.DcpScopeCreation{ManifestUID: 50, ScopeID: 33, Key: []byte("analytics")},
+	})
+	if got := reg.ResolveScope(33); got != "analytics" {
+		t.Fatalf("expected scope 33 live despite collection tombstone watermark 100, got %q", got)
 	}
 }

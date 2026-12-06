@@ -1268,3 +1268,35 @@ func TestConfig_WhitespaceNormalizationMetricPathUTF8AndBufferSizes(t *testing.T
 		}
 	}
 }
+
+func TestValidate_RPCTLSClientAuthAndLeaderElectorOverflow(t *testing.T) {
+	c := Dcp{
+		LeaderElection: LeaderElection{
+			RPC: RPC{
+				TLS: RPCTLS{Enabled: true, CertPath: "/cert.pem", KeyPath: "/key.pem", ClientAuth: true},
+			},
+		},
+	}
+	c.ApplyDefaultsWithoutLogging()
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected validateRPCTLS to reject clientAuth=true without caPath")
+	}
+
+	overflow := Dcp{
+		LeaderElection: LeaderElection{
+			Enabled: true,
+			Type:    "kubernetes",
+			Config: map[string]string{
+				"leaseLockName":      "lock",
+				"leaseLockNamespace": "default",
+				"leaseDuration":      "8s",
+				"renewDeadline":      "2562047h",
+				"retryPeriod":        "1h",
+			},
+		},
+	}
+	overflow.ApplyDefaultsWithoutLogging()
+	if err := overflow.Validate(); err == nil {
+		t.Fatal("expected parseKubernetesLeaderElector to reject int64 duration overflow")
+	}
+}

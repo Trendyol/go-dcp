@@ -4510,3 +4510,73 @@ func TestStream_FencingDirtyGenInvalidationBarrierAndEndTime(t *testing.T) {
 		}
 	})
 }
+
+func TestStream_LegacyEndTimeCloseNoDeadlockAndSameUUIDReset(t *testing.T) {
+	// 1. closeEndedStreamWithRetry must pass vbMu into closeStreamLegacySafe on Couchbase < 5.5.0.
+	cli := &fullStreamMockClient{numVBuckets: 2}
+	st := &stream{
+		client:   cli,
+		closedCh: make(chan struct{}),
+		streamEndNotSupportedData: &streamEndNotSupportedData{
+			closeSem: make(chan struct{}, 1),
+		},
+	}
+	lc := newStreamLifecycle()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		st.closeEndedStreamWithRetry(0, lc, 0)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeEndedStreamWithRetry deadlocked on legacy closeSem/vbMu")
+	}
+	if cli.closeCalls.Load() != 1 {
+		t.Fatalf("expected 1 closeStream call, got %d", cli.closeCalls.Load())
+	}
+
+	// 2. Same-VbUUID non-rollback reopen clears prior unacked pendingAcks so replay cannot stall FIFO.
+	pa := newPendingAckState()
+	pa.addUnackedOffset(0, &models.Offset{VbUUID: 100, SeqNo: 10}, false)
+	if pa.count() != 1 {
+		t.Fatalf("expected 1 unacked event, got %d", pa.count())
+	}
+	obs := couchbase.NewObserver(
+		&config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}},
+		0, 100,
+		func(models.ListenerArgs) {},
+		func(models.DcpStreamEndContext) {},
+		map[uint32]string{},
+		tracing.NewTracerComponent(),
+	)
+	offsets := wrapper.CreateConcurrentSwissMap[uint16, *models.Offset](2)
+	offsets.Store(0, &models.Offset{VbUUID: 100, SeqNo: 9, SnapshotMarker: &models.SnapshotMarker{StartSeqNo: 0, EndSeqNo: 9}})
+	dirty := wrapper.CreateConcurrentSwissMap[uint16, bool](2)
+	observers := wrapper.CreateConcurrentSwissMap[uint16, couchbase.Observer](2)
+	observers.Store(0, obs)
+	st2 := &stream{
+		lifecycle:    lc,
+		offsets:      offsets,
+		dirtyOffsets: dirty,
+		observers:    observers,
+		assignedVBs:  []bool{true, false},
+		pendingAcks:  pa,
+		closedCh:     make(chan struct{}),
+	}
+	st2.onStreamOpenAt(couchbase.StreamOpenResult{VbID: 0, VbUUID: 100, SeqNo: 9, RolledBack: false}, lc, 0, obs)
+	if pa.count() != 0 {
+		t.Fatalf("expected pendingAcks reset on same-VbUUID reopen, got count=%d", pa.count())
+	}
+
+	// 3. cancelPendingRebalance clears rebalancing gauge when stopping an armed timer.
+	st3 := &stream{closedCh: make(chan struct{})}
+	st3.rebalanceWg.Add(1)
+	st3.balancing = true
+	st3.rebalancing.Store(true)
+	st3.rebalanceTimer = time.AfterFunc(time.Hour, func() {})
+	st3.cancelPendingRebalance()
+	if st3.rebalancing.Load() {
+		t.Fatal("expected rebalancing=false after cancelPendingRebalance stopped armed timer")
+	}
+}

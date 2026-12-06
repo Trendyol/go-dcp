@@ -166,8 +166,8 @@ func (s *checkpoint) applyResetStateOnLoad(
 		}
 		targetEpoch := resetState.TargetEpochForVB(vbID)
 		clearEpoch := resetState.ClearEpochForVB(vbID)
-		if clearEpoch > 0 && doc.ResetEpoch < clearEpoch &&
-			(doc.Corrupted || doc.Checkpoint == nil || doc.Checkpoint.SeqNo != 0 || doc.Checkpoint.VbUUID != 0) {
+		if clearEpoch > 0 && doc.ResetEpoch < clearEpoch && !doc.Corrupted &&
+			(doc.Checkpoint == nil || doc.Checkpoint.SeqNo != 0 || doc.Checkpoint.VbUUID != 0) {
 			logger.Log.Info(
 				"discarding stale pre-clear checkpoint document",
 				"vbID", vbID,
@@ -267,8 +267,15 @@ func (s *checkpoint) shareSaveLockWith(parent *checkpoint) {
 
 func (s *checkpoint) currentBucketUUID() string {
 	if s.client != nil {
-		if snapshot, err := s.client.GetDcpAgentConfigSnapshot(); err == nil && snapshot != nil {
-			if uuid := snapshot.BucketUUID(); uuid != "" {
+		snapshot, err := s.client.GetDcpAgentConfigSnapshot()
+		if err == nil {
+			if snapshot != nil {
+				if uuid := snapshot.BucketUUID(); uuid != "" {
+					return uuid
+				}
+			}
+		} else if kvSnap, kvErr := s.client.GetAgentConfigSnapshot(); kvErr == nil && kvSnap != nil {
+			if uuid := kvSnap.BucketUUID(); uuid != "" {
 				return uuid
 			}
 		}
@@ -770,14 +777,25 @@ func (s *checkpoint) initExplicitOffset(ctx context.Context, vbID uint16, curren
 func (s *checkpoint) loadResetStateBeforeLoad(loadCtx context.Context) *models.CheckpointResetState {
 	var resetState *models.CheckpointResetState
 	if reader, ok := s.metadata.(metadata.ResetStateReader); ok {
+		const maxAttempts = 3
 		var rErr error
-		resetState, rErr = reader.LoadResetState(loadCtx)
-		if rErr != nil {
-			if loadCtx.Err() != nil {
+		for attempt := range maxAttempts {
+			resetState, rErr = reader.LoadResetState(loadCtx)
+			if rErr == nil {
+				break
+			}
+			if loadCtx.Err() != nil || attempt == maxAttempts-1 {
 				logger.Log.Error("error while loading checkpoint reset state", "error", rErr)
 				panic(rErr)
 			}
-			logger.Log.Warn("failed to load checkpoint reset state, proceeding with epoch 0", "error", rErr)
+			timer := time.NewTimer(time.Duration(attempt+1) * 100 * time.Millisecond)
+			select {
+			case <-loadCtx.Done():
+				timer.Stop()
+				logger.Log.Error("error while loading checkpoint reset state", "error", loadCtx.Err())
+				panic(loadCtx.Err())
+			case <-timer.C:
+			}
 		}
 	}
 	if resetState != nil {

@@ -95,19 +95,32 @@ func (s *cbMetadata) checkpointTimeout() time.Duration {
 }
 
 func (s *cbMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, _ string) error {
-	return s.saveInternal(state, dirtyOffsets, false)
+	return s.saveInternal(context.Background(), state, dirtyOffsets, false)
 }
 
 func (s *cbMetadata) SaveReset(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, _ string) error {
-	return s.saveInternal(state, dirtyOffsets, true)
+	return s.saveInternal(context.Background(), state, dirtyOffsets, true)
+}
+
+func (s *cbMetadata) SaveResetContext(
+	ctx context.Context,
+	state map[uint16]*models.CheckpointDocument,
+	dirtyOffsets map[uint16]bool,
+	_ string,
+) error {
+	return s.saveInternal(ctx, state, dirtyOffsets, true)
 }
 
 func (s *cbMetadata) saveInternal(
+	parent context.Context,
 	state map[uint16]*models.CheckpointDocument,
 	dirtyOffsets map[uint16]bool,
 	forceUnconditional bool,
 ) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, s.checkpointTimeout())
 	defer cancel()
 
 	var (
@@ -343,7 +356,14 @@ func (s *cbMetadata) Load(
 }
 
 func (s *cbMetadata) Clear(vbIds []uint16) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s.checkpointTimeout())
+	return s.ClearContext(context.Background(), vbIds)
+}
+
+func (s *cbMetadata) ClearContext(parent context.Context, vbIds []uint16) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, s.checkpointTimeout())
 	defer cancel()
 
 	var (
@@ -372,7 +392,7 @@ func (s *cbMetadata) Clear(vbIds []uint16) error {
 
 			err := deleteDocumentFn(ctx, s.client.GetMetaAgent(), s.scopeName, s.collectionName, id)
 			if err == nil || isCheckpointNotFoundErr(err) {
-				s.clearTrackedCas(vb)
+				s.setTrackedAbsent(vb)
 			} else {
 				mu.Lock()
 				errs = append(errs, err)
@@ -416,6 +436,35 @@ func (s *cbMetadata) ReserveResetEpoch(ctx context.Context) (uint64, error) {
 	})
 }
 
+func isResetSupersededByClear(
+	state *models.CheckpointResetState,
+	reservedEpoch uint64,
+	mode string,
+	vbIDs []uint16,
+	allVBuckets bool,
+) bool {
+	if state == nil || mode == models.CheckpointResetModeClear {
+		return false
+	}
+	if state.ClearAllEpoch > reservedEpoch {
+		return true
+	}
+	if allVBuckets {
+		for _, ep := range state.ClearVBuckets {
+			if ep > reservedEpoch {
+				return true
+			}
+		}
+		return false
+	}
+	for _, vb := range vbIDs {
+		if state.ClearEpochForVB(vb) > reservedEpoch {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *cbMetadata) PublishResetEpoch(
 	ctx context.Context,
 	reservedEpoch uint64,
@@ -423,9 +472,21 @@ func (s *cbMetadata) PublishResetEpoch(
 	vbIDs []uint16,
 	allVBuckets bool,
 ) (uint64, error) {
-	return s.mutateResetState(ctx, func(state *models.CheckpointResetState) uint64 {
+	superseded := false
+	published, err := s.mutateResetState(ctx, func(state *models.CheckpointResetState) uint64 {
+		superseded = isResetSupersededByClear(state, reservedEpoch, mode, vbIDs, allVBuckets)
 		return applyPublishedResetState(state, reservedEpoch, mode, vbIDs, allVBuckets)
 	})
+	if err != nil {
+		return 0, err
+	}
+	if superseded {
+		return published, fmt.Errorf(
+			"%w: checkpoint reset epoch %d superseded by newer clear reset",
+			metadata.ErrCheckpointFenced, reservedEpoch,
+		)
+	}
+	return published, nil
 }
 
 func (s *cbMetadata) mutateResetState(

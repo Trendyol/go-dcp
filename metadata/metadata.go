@@ -18,6 +18,18 @@ var ErrCorruptedCheckpoint = errors.New("corrupted checkpoint")
 // creation, or deletion), such as during a cluster-wide reset or split-brain handoff.
 var ErrCheckpointFenced = errors.New("checkpoint save fenced by concurrent update")
 
+// ContextResetMetadata may be implemented by shared Metadata backends to honor
+// caller context cancellation during reset SaveReset and Clear operations.
+type ContextResetMetadata interface {
+	SaveResetContext(
+		ctx context.Context,
+		state map[uint16]*models.CheckpointDocument,
+		dirtyOffsets map[uint16]bool,
+		bucketUUID string,
+	) error
+	ClearContext(ctx context.Context, vbIds []uint16) error
+}
+
 type Metadata interface {
 	Save(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, bucketUUID string) error
 	Load(vbIds []uint16, bucketUUID string) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error)

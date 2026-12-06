@@ -1330,3 +1330,77 @@ type hookOrderEventHandler struct {
 }
 
 func (h *hookOrderEventHandler) BeforeRebalanceStart() { h.onRebal() }
+
+type resetOrderClient struct {
+	fakeDcpClient
+	connected    bool
+	dcpConnected bool
+	dcpClosed    bool
+	closed       bool
+	numVBuckets  int
+}
+
+func (c *resetOrderClient) Connect() error {
+	c.connected = true
+	return nil
+}
+
+func (c *resetOrderClient) DcpConnect(_, _ bool) error {
+	c.dcpConnected = true
+	return nil
+}
+
+func (c *resetOrderClient) DcpClose() {
+	c.dcpClosed = true
+}
+
+func (c *resetOrderClient) Close() {
+	c.closed = true
+}
+
+func (c *resetOrderClient) GetNumVBuckets() int {
+	if !c.dcpConnected {
+		panic("GetNumVBuckets called before DcpConnect")
+	}
+	return c.numVBuckets
+}
+
+func (c *resetOrderClient) GetVBucketSeqNosWithContext(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	m := wrapper.CreateConcurrentSwissMap[uint16, uint64](uint64(c.numVBuckets))
+	for i := range c.numVBuckets {
+		m.Store(uint16(i), uint64(10+i))
+	}
+	return m, nil
+}
+
+func (c *resetOrderClient) GetFailOverLogsWithContext(_ context.Context, _ uint16) ([]gocbcore.FailoverEntry, error) {
+	return []gocbcore.FailoverEntry{{VbUUID: 42, SeqNo: 0}}, nil
+}
+
+func TestOfflineResetCheckpoints_ConnectsAndClosesDCPBeforeNumVBuckets(t *testing.T) {
+	origFactory := newCouchbaseClient
+	cli := &resetOrderClient{numVBuckets: 2}
+	newCouchbaseClient = func(_ *config.Dcp) couchbase.Client { return cli }
+	defer func() { newCouchbaseClient = origFactory }()
+
+	cpFile := filepath.Join(t.TempDir(), "reset-latest.json")
+	cfg := &config.Dcp{
+		Hosts:      []string{"127.0.0.1:8091"},
+		Username:   "user",
+		Password:   "pass",
+		BucketName: "bucket",
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: cpFile},
+		},
+	}
+	res, err := ResetCheckpoints(context.Background(), cfg, models.CheckpointResetRequest{
+		Mode: models.CheckpointResetModeLatest,
+	})
+	if err != nil || res.ResetCount != 2 {
+		t.Fatalf("ResetCheckpoints(latest) = (%+v, %v), want count=2", res, err)
+	}
+	if !cli.dcpConnected || !cli.dcpClosed || !cli.closed {
+		t.Fatalf("expected dcpConnected/dcpClosed/closed all true, got (%v, %v, %v)", cli.dcpConnected, cli.dcpClosed, cli.closed)
+	}
+}

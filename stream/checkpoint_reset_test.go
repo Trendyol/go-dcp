@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -649,5 +650,102 @@ func TestClusterWideReset_MultiPodConvergenceFencingAndZombieClear(t *testing.T)
 	shared.mu.Unlock()
 	if savedDoc2 == nil || savedDoc2.Checkpoint.SeqNo != 5 || savedDoc2.ResetEpoch != 3 {
 		t.Fatalf("expected post-clear save stamped with resetEpoch=3, got %+v", savedDoc2)
+	}
+}
+
+type errLoadAllMetadata struct {
+	metadata.Metadata
+	loadErr error
+}
+
+func (e *errLoadAllMetadata) LoadAll() (map[uint16]*models.CheckpointDocument, bool, error) {
+	return nil, false, e.loadErr
+}
+
+func TestResetCheckpoints_ValidationCorruptionContextAndWatchGuards(t *testing.T) {
+	// 1. Combining vBuckets and allVBuckets is rejected.
+	err := ValidateCheckpointResetRequest(models.CheckpointResetRequest{
+		Mode:        models.CheckpointResetModeClear,
+		VBuckets:    []uint16{0},
+		AllVBuckets: true,
+	}, 4)
+	if !errors.Is(err, ErrInvalidCheckpointReset) {
+		t.Fatalf("expected ErrInvalidCheckpointReset for vBuckets+allVBuckets, got %v", err)
+	}
+
+	// 2. Canceled context aborts before touching metadata.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cpFile := filepath.Join(t.TempDir(), "cp.json")
+	cfg := &config.Dcp{
+		Metadata: config.Metadata{
+			Type:   config.MetadataTypeFile,
+			Config: map[string]string{config.FileMetadataFileNameConfig: cpFile},
+		},
+		Checkpoint: config.Checkpoint{AutoReset: config.CheckpointAutoResetEarliest},
+	}
+	fsMeta := metadata.NewFSMetadata(cfg, 2)
+	if _, err := ResetCheckpoints(canceledCtx, nil, fsMeta, cfg, models.CheckpointResetRequest{
+		Mode:     models.CheckpointResetModeEarliest,
+		VBuckets: []uint16{0},
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, statErr := os.Stat(cpFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected checkpoint file untouched on canceled ctx, statErr=%v", statErr)
+	}
+
+	// 3. Partial fileMetadata reset returns LoadAll errors instead of wiping untouched vBuckets.
+	wantErr := errors.New("disk read failed")
+	wrappedMeta := &errLoadAllMetadata{Metadata: fsMeta, loadErr: wantErr}
+	if err := clearResetDocs(context.Background(), wrappedMeta, []uint16{0}, true, ""); !errors.Is(err, wantErr) {
+		t.Fatalf("clearResetDocs expected %v, got %v", wantErr, err)
+	}
+	docs := map[uint16]*models.CheckpointDocument{0: models.NewEmptyCheckpointDocument("")}
+	if err := saveResetDocs(context.Background(), wrappedMeta, docs, []uint16{0}, 2, ""); !errors.Is(err, wantErr) {
+		t.Fatalf("saveResetDocs expected %v, got %v", wantErr, err)
+	}
+
+	// 4. buildResetDocsEarliest requires client & active vbUUID when autoReset=latest.
+	latestCfg := &config.Dcp{Checkpoint: config.Checkpoint{AutoReset: config.CheckpointAutoResetLatest}}
+	if _, err := buildResetDocsEarliest(context.Background(), &checkpoint{config: latestCfg}, []uint16{0}, ""); !errors.Is(err, ErrInvalidCheckpointReset) {
+		t.Fatalf("expected ErrInvalidCheckpointReset without client for autoReset=latest, got %v", err)
+	}
+	failClient := &fakeCheckpointClient{numVBuckets: 2, failoverErr: errors.New("kv down")}
+	if _, err := buildResetDocsEarliest(context.Background(), &checkpoint{client: failClient, config: latestCfg}, []uint16{0}, ""); err == nil {
+		t.Fatal("expected failover log error when autoReset=latest")
+	}
+
+	// 5. applyResetStateOnLoad preserves doc.Corrupted even after ClearAllEpoch > 0.
+	cp := &checkpoint{}
+	dump := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](2)
+	corruptDoc := models.NewEmptyCheckpointDocument("")
+	corruptDoc.Corrupted = true
+	dump.Store(0, corruptDoc)
+	cp.applyResetStateOnLoad(dump, []uint16{0}, "", &models.CheckpointResetState{Epoch: 2, AllEpoch: 2, ClearAllEpoch: 2}, true)
+	gotDoc, _ := dump.Load(0)
+	if !gotDoc.Corrupted {
+		t.Fatal("applyResetStateOnLoad cleared Corrupted flag after clear reset")
+	}
+
+	// 6. Empty assigned vBuckets on live stream does NOT escalate to full cluster reset.
+	st := &stream{
+		config:   cfg,
+		metadata: fsMeta,
+	}
+	st.numVBuckets.Store(4)
+	if _, err := st.ResetCheckpoints(context.Background(), models.CheckpointResetRequest{
+		Mode: models.CheckpointResetModeClear,
+	}); !errors.Is(err, ErrInvalidCheckpointReset) {
+		t.Fatalf("expected ErrInvalidCheckpointReset for empty assigned vBuckets, got %v", err)
+	}
+
+	// 7. reopenAfterResetLocked defers while balancing is active.
+	st.balancing = true
+	if reopened := st.reopenAfterResetLocked(); reopened {
+		t.Fatal("expected reopenAfterResetLocked to defer while balancing")
+	}
+	if !st.rebalancePending {
+		t.Fatal("expected rebalancePending=true when no timer/barrier cancel is active")
 	}
 }

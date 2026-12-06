@@ -2050,3 +2050,58 @@ func TestServiceDiscovery_HeartbeatCancelParallelPingDepartureAndConnCancel(t *t
 		}
 	})
 }
+
+func TestServiceDiscovery_IdentityRenameLengthMTLSAndStaleSessionGuards(t *testing.T) {
+	// 1. BuildServerTLSConfig fails closed when ClientAuth=true without CAPath.
+	if _, err := BuildServerTLSConfig(config.RPCTLS{Enabled: true, CertPath: "nonexistent", KeyPath: "nonexistent", ClientAuth: true}); err == nil {
+		t.Fatal("expected BuildServerTLSConfig to fail with missing cert/caPath")
+	}
+
+	// 2. Identity Name bounds & null byte rejection.
+	longName := string(make([]byte, maxRegisterIdentityLen+1))
+	if err := isValidRegisterIdentity(nil, &models.Identity{IP: "10.0.0.2", Name: longName}); err == nil {
+		t.Fatal("expected oversized identity Name rejected")
+	}
+	if err := isValidRegisterIdentity(nil, &models.Identity{IP: "10.0.0.2", Name: "pod\x00evil"}); err == nil {
+		t.Fatal("expected null byte in identity Name rejected")
+	}
+
+	// 3. Re-registering a different Identity.Name on the same session is rejected without orphaning prior entry.
+	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	sd.BeLeader()
+	srv := &server{handler: &Handler{myIdentity: &models.Identity{IP: "10.0.0.1", Name: "leader"}, serviceDiscovery: sd}}
+	sess := newBidiSession(nil, nil, nil, nil)
+	var stateMu sync.Mutex
+	var regSvc *Service
+	r1 := srv.handleRegisterRequest(sess, &sessionMessage{
+		Kind:     messageKindRegisterRequest,
+		Identity: &models.Identity{IP: "10.0.0.2", Name: "f-1"},
+	}, &stateMu, &regSvc)
+	if !r1.OK {
+		t.Fatalf("first register failed: %+v", r1)
+	}
+	r2 := srv.handleRegisterRequest(sess, &sessionMessage{
+		Kind:     messageKindRegisterRequest,
+		Identity: &models.Identity{IP: "10.0.0.2", Name: "f-2"},
+	}, &stateMu, &regSvc)
+	if r2.OK {
+		t.Fatal("expected rename on existing session rejected")
+	}
+	if len(sd.GetAll()) != 1 {
+		t.Fatalf("expected exactly 1 registered service, got %d", len(sd.GetAll()))
+	}
+
+	// 4. Stale pre-reconnect session predicate blocks delayed setFollowerSessionTopologyInfo.
+	fSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+	cli := &mockRPCClient{connected: true}
+	fSD.AssignLeader(NewService(cli, "leader", 1))
+	fSD.setFollowerSessionTopologyInfo(cli, func() bool { return false }, &membership.Model{
+		MemberNumber: 1, TotalMembers: 2, MemberID: "f-1", Epoch: 55,
+	})
+	fSD.infoMu.Lock()
+	gotInfo := fSD.info
+	fSD.infoMu.Unlock()
+	if gotInfo != nil {
+		t.Fatalf("expected stale session topology ignored, got %+v", gotInfo)
+	}
+}

@@ -65,7 +65,7 @@ func (g *labeledGatherer) Gather() ([]*dto.MetricFamily, error) {
 					continue
 				}
 				mCopy := proto.CloneOf(m)
-				mCopy.Label = mergeMetricLabels(m.Label, g.labels)
+				mCopy.Label = mergeMetricLabels(mCopy.Label, g.labels)
 				metrics = append(metrics, mCopy)
 			}
 			mfCopy.Metric = metrics

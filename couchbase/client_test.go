@@ -714,10 +714,10 @@ func TestClient_RollbackFailoverSeqNoAndNilAgentBranches(t *testing.T) {
 	if got := extractPipelineQueues(nil, true); got != nil {
 		t.Fatalf("extractPipelineQueues(nil) = %v", got)
 	}
-	if _, _, err := c.resolveSeqNoCollectionIDs(nil, true); err != nil {
+	if _, _, err := c.resolveSeqNoCollectionIDs(context.Background(), nil, true); err != nil {
 		t.Fatalf("resolveSeqNoCollectionIDs(nil) = %v", err)
 	}
-	if err := c.fetchNodeVBucketSeqNos(context.Background(), nil, 0, gocbcore.GetVbucketSeqnoOptions{}, nil); !errors.Is(err, errNilAgent) {
+	if err := c.fetchNodeVBucketSeqNos(context.Background(), nil, 0, gocbcore.GetVbucketSeqnoOptions{}, nil, nil); !errors.Is(err, errNilAgent) {
 		t.Fatalf("fetchNodeVBucketSeqNos(nil) = %v", err)
 	}
 	if _, err := c.getVBucketSeqNosOnce(context.Background(), false); !errors.Is(err, errNilAgent) {
@@ -1092,5 +1092,24 @@ func TestClient_ConnectDcpConnectAndDocOpHelpers(t *testing.T) {
 	}
 	if _, err := buildPingResult(kvOnlyRes, []gocbcore.ServiceType{gocbcore.MemdService, gocbcore.MgmtService}, nil); err == nil {
 		t.Fatal("expected KV+Mgmt ping to fail when Mgmt is down")
+	}
+
+	// resolveSeedConfigWithTLS upgrades synthesized 8091 -> 18091 and preserves explicit multi-port entries.
+	seed1, useTLS := resolveSeedConfigWithTLS([]string{"couchbase://cb1:11210"}, true)
+	if !useTLS || len(seed1.HTTPAddrs) != 1 || seed1.HTTPAddrs[0] != "cb1:18091" {
+		t.Fatalf("expected synthesized HTTP port upgraded to cb1:18091, got useTLS=%v seed=%+v", useTLS, seed1)
+	}
+	seed2, _ := resolveSeedConfigWithTLS([]string{"couchbase://127.0.0.1:11210,127.0.0.1:11211"}, true)
+	if len(seed2.MemdAddrs) != 2 || seed2.MemdAddrs[0] != "127.0.0.1:11210" || seed2.MemdAddrs[1] != "127.0.0.1:11211" {
+		t.Fatalf("expected explicit multi-port localhost preserved, got %+v", seed2.MemdAddrs)
+	}
+
+	// httpClient.GetBucketInfo rejects empty and dot-segment bucket names.
+	for _, bad := range []string{"", ".", ".."} {
+		hc := NewHTTPClient(&config.Dcp{BucketName: bad}, nil).(*httpClient)
+		hc.baseURL = "http://127.0.0.1:8091"
+		if _, bErr := hc.GetBucketInfo(); bErr == nil {
+			t.Fatalf("expected GetBucketInfo(%q) to fail", bad)
+		}
 	}
 }

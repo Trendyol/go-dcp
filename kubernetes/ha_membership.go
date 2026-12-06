@@ -41,11 +41,10 @@ func (h *haMembership) GetInfo() *membership.Model {
 }
 
 func (h *haMembership) Close() {
-	err := h.bus.Unsubscribe(helpers.MembershipChangedBusEventName, h.membershipChangedListener)
-	if err != nil {
-		logger.Log.Error("error while unsubscribe", "error", err)
-	}
 	h.stopOnce.Do(func() {
+		if err := h.bus.Unsubscribe(helpers.MembershipChangedBusEventName, h.membershipChangedListener); err != nil {
+			logger.Log.Debug("ha membership unsubscribe skipped", "error", err)
+		}
 		close(h.stopCh)
 	})
 }

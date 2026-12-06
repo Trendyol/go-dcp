@@ -220,7 +220,9 @@ func (s *api) storePingResult(err error) {
 
 func (s *api) executePingWithTimeout(fn func(ctx context.Context) (*models.PingResult, error)) error {
 	ctx, cancel := context.WithTimeout(context.Background(), s.statusPingTimeout())
+	defer cancel()
 	done := make(chan struct{})
+	defer close(done)
 	if s.doneCh != nil {
 		go func() {
 			select {
@@ -231,8 +233,6 @@ func (s *api) executePingWithTimeout(fn func(ctx context.Context) (*models.PingR
 		}()
 	}
 	_, err := fn(ctx)
-	close(done)
-	cancel()
 	return err
 }
 
@@ -375,7 +375,7 @@ func (s *api) readyz(c *fiber.Ctx) error {
 }
 
 func (s *api) offset(c *fiber.Ctx) error {
-	if !s.stream.IsOpen() {
+	if s.stream == nil || !s.stream.IsOpen() {
 		return c.SendString("offset could not get, stream is not open")
 	}
 	offsets, _, _ := s.stream.GetOffsets()
@@ -480,6 +480,9 @@ func (s *api) lag(c *fiber.Ctx) error {
 }
 
 func (s *api) resetCheckpoints(c *fiber.Ctx) error {
+	if s.isShuttingDown() {
+		return c.Status(fiber.StatusServiceUnavailable).SendString("server is shutting down")
+	}
 	var req models.CheckpointResetRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).SendString("invalid request body")
@@ -488,7 +491,20 @@ func (s *api) resetCheckpoints(c *fiber.Ctx) error {
 	if !ok || resetter == nil {
 		return c.Status(fiber.StatusNotImplemented).SendString("checkpoint reset not supported")
 	}
-	res, err := resetter.ResetCheckpoints(c.UserContext(), req)
+	ctx, cancel := context.WithCancel(c.UserContext())
+	defer cancel()
+	if s.doneCh != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-s.doneCh:
+				cancel()
+			case <-done:
+			}
+		}()
+	}
+	res, err := resetter.ResetCheckpoints(ctx, req)
 	if err != nil {
 		if errors.Is(err, stream.ErrInvalidCheckpointReset) || errors.Is(err, stream.ErrReadOnlyMetadata) {
 			return c.Status(fiber.StatusBadRequest).SendString(err.Error())
@@ -500,7 +516,7 @@ func (s *api) resetCheckpoints(c *fiber.Ctx) error {
 }
 
 func (s *api) rebalance(c *fiber.Ctx) error {
-	if !s.stream.IsOpen() {
+	if s.stream == nil || !s.stream.IsOpen() {
 		return c.SendString("rebalance skipped, stream is not open")
 	}
 	s.stream.Rebalance()

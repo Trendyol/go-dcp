@@ -295,8 +295,11 @@ func (r *rollbackMitigation) getRevEpochAndID(snapshot *gocbcore.ConfigSnapshot)
 	}
 
 	state := rv.Elem().FieldByName("state")
-	if !state.IsValid() || state.Kind() != reflect.Pointer || state.IsNil() {
+	if !state.IsValid() || state.Kind() != reflect.Pointer {
 		return 0, snapshot.RevID()
+	}
+	if state.IsNil() {
+		return 0, 0
 	}
 
 	routeCfg := state.Elem().FieldByName("routeCfg")
@@ -665,8 +668,7 @@ func (r *rollbackMitigation) startObserveWithRefresh(
 	// ObserveVb can still observe and self-heal vBuckets even if a transient
 	// GetFailOverLogs call fails during failover or rebalance.
 	if r.vbUUIDMap.Load() == nil {
-		vBuckets := r.client.GetNumVBuckets()
-		r.vbUUIDMap.Store(wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(vBuckets)))
+		r.vbUUIDMap.Store(wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(len(r.vbIds))))
 	}
 
 	vbUUIDLoaded := r.loadVbUUIDsFor(ctx, refreshVBs, false) == nil
@@ -799,8 +801,7 @@ func (r *rollbackMitigation) loadVbUUIDsFor(ctx context.Context, refreshVBs []ui
 
 	vbUUIDMap := r.vbUUIDMap.Load()
 	if vbUUIDMap == nil {
-		vBuckets := r.client.GetNumVBuckets()
-		vbUUIDMap = wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(vBuckets))
+		vbUUIDMap = wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](uint64(len(r.vbIds)))
 		r.vbUUIDMap.Store(vbUUIDMap)
 	}
 
@@ -1005,9 +1006,8 @@ func (r *rollbackMitigation) isTopologyUnchanged(topo *vbTopology) bool {
 }
 
 func (r *rollbackMitigation) applyTopology(topo *vbTopology, exact bool) []uint16 {
-	vBuckets := r.client.GetNumVBuckets()
 	oldPersisted := r.persistedSeqNos.Load()
-	newPersisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](uint64(vBuckets))
+	newPersisted := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](uint64(len(r.vbIds)))
 
 	var (
 		observeCount int

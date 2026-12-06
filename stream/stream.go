@@ -427,27 +427,29 @@ func (p *pendingAckState) reset() {
 	for i := range p.slots {
 		s := &p.slots[i]
 		s.mu.Lock()
-		resetPendingSlotLocked(s)
+		if dropped := resetPendingSlotLocked(s); dropped > 0 {
+			p.totalUnacked.Add(-int64(dropped))
+		}
 		s.mu.Unlock()
 	}
 	p.overflowMu.Lock()
 	for _, s := range p.overflow {
 		s.mu.Lock()
-		resetPendingSlotLocked(s)
+		if dropped := resetPendingSlotLocked(s); dropped > 0 {
+			p.totalUnacked.Add(-int64(dropped))
+		}
 		s.mu.Unlock()
 	}
 	p.overflowMu.Unlock()
-	p.totalUnacked.Store(0)
 }
 
 func (p *pendingAckState) resetVB(vbID uint16) {
 	slot := p.slotFor(vbID)
 	slot.mu.Lock()
-	dropped := resetPendingSlotLocked(slot)
-	slot.mu.Unlock()
-	if dropped > 0 {
+	if dropped := resetPendingSlotLocked(slot); dropped > 0 {
 		p.totalUnacked.Add(-int64(dropped))
 	}
+	slot.mu.Unlock()
 }
 
 func (p *pendingAckState) count() int64 {
@@ -469,7 +471,7 @@ func oldestUnackedNanoInSlot(s *vbPendingSlot) int64 {
 }
 
 func (p *pendingAckState) oldestUnackedAge(now time.Time) time.Duration {
-	if p == nil || p.totalUnacked.Load() == 0 {
+	if p == nil || p.totalUnacked.Load() <= 0 {
 		return 0
 	}
 	var oldest int64
@@ -563,6 +565,8 @@ type stream struct {
 	resetWatchMu                 sync.Mutex
 	resetWatchWg                 sync.WaitGroup
 	resetEpoch                   atomic.Uint64
+	saveFencedPending            atomic.Bool
+	resetReopenPending           atomic.Bool
 	resetWatchStarted            bool
 	resetWatchStopped            bool
 	rebalanceStateMu             sync.Mutex
@@ -1135,17 +1139,6 @@ func (s *stream) isStreamOpenTargetValidLocked(
 	return s.offsets != nil && s.dirtyOffsets != nil && s.isVBAssignedLocked(vbID)
 }
 
-func (s *stream) resetPendingAcksOnOpen(res couchbase.StreamOpenResult, prevVbUUID gocbcore.VbUUID) {
-	if s.pendingAcks == nil {
-		return
-	}
-	if !res.RolledBack && res.VbUUID != 0 && prevVbUUID != 0 && prevVbUUID != res.VbUUID {
-		// Non-rollback failover switched this vBucket to a new branch; invalidate
-		// pre-failover pending acks so late acks on the retired branch cannot stall FIFO.
-		s.pendingAcks.resetVB(res.VbID)
-	}
-}
-
 func (s *stream) onStreamOpenAt(
 	res couchbase.StreamOpenResult,
 	lifecycle *streamLifecycle,
@@ -1165,14 +1158,13 @@ func (s *stream) onStreamOpenAt(
 	}
 	offsets, dirtyOffsets, table := s.offsets, s.dirtyOffsets, s.offsetTable
 
-	if res.RolledBack && s.pendingAcks != nil {
-		// Invalidate and clear any pre-rollback unacked or deferred offsets so stale
-		// consumer acks cannot overwrite the rolled-back offset or stall FIFO draining.
+	if s.pendingAcks != nil {
+		// Clear any prior unacked/deferred entries on every valid (re)open so replayed,
+		// compacted, or interrupted OSO events cannot stall FIFO checkpoint advancement.
 		s.pendingAcks.resetVB(res.VbID)
 	}
 
-	updatedOffset, markDirty, prevVbUUID := applyOpenedOffset(offsets, table, res, needsNonZeroVbUUID)
-	s.resetPendingAcksOnOpen(res, prevVbUUID)
+	updatedOffset, markDirty, _ := applyOpenedOffset(offsets, table, res, needsNonZeroVbUUID)
 
 	if updatedOffset != nil && markDirty {
 		s.markDirtyOffset(res.VbID, dirtyOffsets)
@@ -1303,6 +1295,9 @@ func (s *stream) setOffsetChecked(vbID uint16, offset *models.Offset, dirty bool
 		)
 	} else {
 		updated, shouldMarkDirty = s.storeOffsetMapLocked(vbID, offset, dirty, checkEpoch, expectedEpoch, offsets, observers)
+		if updated && offset != nil {
+			candVal = models.EventOffsetFromOffset(offset)
+		}
 	}
 
 	if shouldMarkDirty {
@@ -1912,7 +1907,7 @@ func (s *stream) closeEndedStreamWithRetry(vbID uint16, lifecycle *streamLifecyc
 			return
 		}
 		closeCtx, closeCancel := context.WithTimeout(ctx, resyncCloseTimeout)
-		err := s.closeStreamLegacySafe(closeCtx, vbID, lifecycle, nil)
+		err := s.closeStreamLegacySafe(closeCtx, vbID, lifecycle, vbMu)
 		closeCancel()
 		if err == nil || isBenignCloseStreamError(err) {
 			return
@@ -3080,6 +3075,20 @@ func (s *stream) openLocked(waitBarrier bool) {
 	_ = s.openLockedForEpoch(waitBarrier, 0)
 }
 
+func (s *stream) reopenAfterResetLocked() bool {
+	s.rebalanceStateMu.Lock()
+	balancing := s.balancing
+	if balancing && s.rebalanceTimer == nil && s.rebalanceBarrierCancel == nil {
+		s.rebalancePending = true
+	}
+	s.rebalanceStateMu.Unlock()
+	if balancing {
+		return false
+	}
+	_ = s.openLockedForEpoch(true, 0)
+	return s.IsOpen()
+}
+
 func (s *stream) resolveOpenVBucketsLocked(waitBarrier bool, approvedEpoch uint64) ([]uint16, bool, bool) {
 	for {
 		vbIDs := s.vBucketDiscovery.Get()
@@ -3143,7 +3152,7 @@ func (s *stream) openLockedForEpoch(waitBarrier bool, approvedEpoch uint64) bool
 	if rawCP, ok := cp.(*checkpoint); ok {
 		rawCP.bindSharedSaveLock(&s.checkpointSaveLock, &s.checkpointSaveSeq)
 		rawCP.bindCloseChannel(s.closedCh)
-		rawCP.bindSaveFencedCallback(s.notifyResetWatch)
+		rawCP.bindSaveFencedCallback(s.onCheckpointSaveFenced)
 	}
 	offsets, dirtyOffsets, anyDirtyOffset := cp.Load()
 	if rawCP, ok := cp.(*checkpoint); ok {
@@ -3172,6 +3181,9 @@ func (s *stream) openLockedForEpoch(waitBarrier bool, approvedEpoch uint64) bool
 		cp, offsets, offsetTable, dirtyOffsets, anyDirtyOffset,
 		observers, newSystemEventDispatcher(), eventDisp,
 	)
+	if s.pendingForceFullRebalance.Load() {
+		invalidateCheckpointIfRaw(cp)
+	}
 
 	s.startRollbackMitigationLocked(vbIDs, rollbackDisabled)
 	s.openAssignedStreamsLocked(vbIDs, lifecycle, openNow)
@@ -3572,7 +3584,7 @@ func (s *stream) acquireAddedVBucketsLocked(added, desired []uint16) {
 	if hasAddedRawCP {
 		addedRawCP.bindSharedSaveLock(&s.checkpointSaveLock, &s.checkpointSaveSeq)
 		addedRawCP.bindCloseChannel(s.closedCh)
-		addedRawCP.bindSaveFencedCallback(s.notifyResetWatch)
+		addedRawCP.bindSaveFencedCallback(s.onCheckpointSaveFenced)
 	}
 	if hasParentCP && hasAddedRawCP {
 		addedRawCP.shareSaveLockWith(parentCP)
@@ -3730,6 +3742,16 @@ func (s *stream) coordinateInitialOpen(epoch uint64, totalMembers int) bool {
 		logger.Log.Info("initial rebalance barrier satisfied", "epoch", epoch)
 		return true
 	}
+	// Guard against ABA epoch return (E2 -> E3 -> E2) interrupting WaitAllReleased before delay expires.
+	if waitCtx.Err() == nil && !s.closed.Load() && !s.isDiscoveryClosed() && s.currentMembershipEpoch() == epoch {
+		if coord.WaitAllReleased(waitCtx, epoch) {
+			logger.Log.Info("initial rebalance barrier satisfied", "epoch", epoch)
+			return true
+		}
+		if waitCtx.Err() == nil && !s.closed.Load() && !s.isDiscoveryClosed() && s.currentMembershipEpoch() == epoch {
+			<-waitCtx.Done()
+		}
+	}
 	return false
 }
 
@@ -3841,6 +3863,15 @@ func (s *stream) reconcileForRebalance(approvedEpoch uint64) bool {
 		}
 	}
 	if !s.canIncrementalRebalanceLocked() {
+		if s.IsOpen() {
+			s.stateMu.RLock()
+			lifecycle := s.lifecycle
+			s.stateMu.RUnlock()
+			if lifecycle != nil {
+				lifecycle.markClosing()
+			}
+			s.closeLocked(false)
+		}
 		return s.openLockedForEpoch(false, approvedEpoch)
 	}
 
@@ -3998,6 +4029,13 @@ func (s *stream) waitForRebalanceBarrier(
 	s.rebalanceStateMu.Unlock()
 
 	satisfied := coord.WaitAllReleased(waitCtx, epoch)
+	if !satisfied && waitCtx.Err() == nil && !s.closed.Load() && !s.hasPendingRebalance() && s.currentMembershipEpoch() == epoch {
+		// Re-wait once on ABA epoch return (E2 -> E3 -> E2) before treating delay as elapsed.
+		satisfied = coord.WaitAllReleased(waitCtx, epoch)
+		if !satisfied && waitCtx.Err() == nil && !s.closed.Load() && !s.hasPendingRebalance() && s.currentMembershipEpoch() == epoch {
+			<-waitCtx.Done()
+		}
+	}
 
 	s.rebalanceStateMu.Lock()
 	s.rebalanceBarrierCancel = nil
@@ -4471,6 +4509,7 @@ func (s *stream) cancelPendingRebalance() {
 	if stoppedPendingTimer {
 		s.balancing = false
 		s.rebalancePending = false
+		s.rebalancing.Store(false)
 	}
 	s.rebalanceStateMu.Unlock()
 
@@ -4581,7 +4620,7 @@ func (s *stream) closeLockedWithOptionsAndTerminal(closeWithCancel bool, skipChe
 	if vBuckets <= 0 {
 		vBuckets = defaultPendingAckSlots
 	}
-	if s.pendingForceFullRebalance.Swap(false) {
+	if !nonTerminal && s.pendingForceFullRebalance.Swap(false) {
 		skipCheckpointSave = true
 	}
 	s.closeWithCancel.Store(closeWithCancel)
@@ -4797,7 +4836,7 @@ func savedOffsetMatches(vbUUID gocbcore.VbUUID, seqNo uint64, dirtyGen uint64, c
 
 func (s *stream) canUnmarkOffsetLocked(vbID uint16, sv savedOffset) bool {
 	if current, ok := s.offsets.Load(vbID); ok && current != nil {
-		checkGen := s.offsetTable == nil
+		checkGen := s.offsetTable == nil || int(vbID) >= len(s.offsetTable)
 		var gen uint64
 		if checkGen && sv.hasDirtyGen {
 			gen = s.dirtyGenCounter(vbID).Load()

@@ -252,3 +252,56 @@ type countingEventHandler struct {
 
 func (c *countingEventHandler) BeforeRebalanceStart() { c.onRebal() }
 func (c *countingEventHandler) BeforeStreamStop()     { c.onStop() }
+
+func TestBatchConsumer_DeletionValueAndAfterStreamStopLifecycle(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		flushed [][]BatchItem
+	)
+	bc := NewBatchConsumer(BatchConfig{MaxEvents: 10, FlushInterval: 15 * time.Millisecond}, func(b *Batch) error {
+		cp := make([]BatchItem, len(b.Items))
+		copy(cp, b.Items)
+		mu.Lock()
+		flushed = append(flushed, cp)
+		mu.Unlock()
+		return nil
+	})
+
+	// OnDeletion preserves deletion Value (e.g. delete_with_value tombstone).
+	bc.OnDeletion(&DeletionEvent{
+		DcpDeletion: gocbcore.DcpDeletion{Key: []byte("del-k"), Value: []byte(`{"tombstone":true}`)},
+		Offset:      EventOffset{SeqNo: 1},
+	})
+	if err := bc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(flushed) != 1 || len(flushed[0]) != 1 || string(flushed[0][0].Value) != `{"tombstone":true}` {
+		mu.Unlock()
+		t.Fatalf("expected deletion value preserved, got %+v", flushed)
+	}
+	mu.Unlock()
+
+	// Late item arriving between BeforeStreamStop and AfterStreamStop has its ticker stopped and is discarded.
+	bc.BeforeStreamStop()
+	bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("late")}, Offset: EventOffset{SeqNo: 2}})
+	bc.AfterStreamStop()
+	bc.tickerMu.Lock()
+	tickerAfterStop := bc.tickerStopCh
+	bc.tickerMu.Unlock()
+	if tickerAfterStop != nil {
+		t.Fatal("expected ticker stopped by AfterStreamStop")
+	}
+
+	// Close prevents subsequent ensureTicker from spawning a leaked goroutine.
+	if err := bc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bc.OnMutation(&MutationEvent{DcpMutation: gocbcore.DcpMutation{Key: []byte("post-close")}, Offset: EventOffset{SeqNo: 3}})
+	bc.tickerMu.Lock()
+	tickerAfterClose := bc.tickerStopCh
+	bc.tickerMu.Unlock()
+	if tickerAfterClose != nil {
+		t.Fatal("expected Close to prevent spawning a new ticker goroutine")
+	}
+}

@@ -40,11 +40,10 @@ func (d *dynamicMembership) GetInfo() *Model {
 }
 
 func (d *dynamicMembership) Close() {
-	err := d.bus.Unsubscribe(helpers.MembershipChangedBusEventName, d.membershipChangedListener)
-	if err != nil {
-		logger.Log.Error("error while unsubscribe", "error", err)
-	}
 	d.stopOnce.Do(func() {
+		if err := d.bus.Unsubscribe(helpers.MembershipChangedBusEventName, d.membershipChangedListener); err != nil {
+			logger.Log.Debug("dynamic membership unsubscribe skipped", "error", err)
+		}
 		close(d.stopCh)
 	})
 }

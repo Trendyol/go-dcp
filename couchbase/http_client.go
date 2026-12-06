@@ -59,7 +59,7 @@ func (h *httpClient) Connect() error {
 		return errors.New("couchbase ping returned empty management endpoint")
 	}
 
-	h.baseURL = pingResult.MgmtEndpoint
+	h.baseURL = strings.TrimRight(pingResult.MgmtEndpoint, "/")
 
 	return nil
 }
@@ -108,7 +108,8 @@ func (h *httpClient) GetVersion() (*Version, error) {
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 
-	req.SetRequestURI(fmt.Sprintf("%v/pools", h.baseURL))
+	baseURL := strings.TrimRight(h.baseURL, "/")
+	req.SetRequestURI(fmt.Sprintf("%v/pools", baseURL))
 	req.Header.SetMethod("GET")
 
 	var result PoolsResult
@@ -126,10 +127,16 @@ func (h *httpClient) GetVersion() (*Version, error) {
 }
 
 func (h *httpClient) GetBucketInfo() (*BucketInfo, error) {
+	bucket := h.config.BucketName
+	if bucket == "" || bucket == "." || bucket == ".." {
+		return nil, fmt.Errorf("invalid bucket name %q", bucket)
+	}
+
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 
-	req.SetRequestURI(fmt.Sprintf("%v/pools/default/buckets/%s", h.baseURL, url.PathEscape(h.config.BucketName)))
+	baseURL := strings.TrimRight(h.baseURL, "/")
+	req.SetRequestURI(fmt.Sprintf("%v/pools/default/buckets/%s", baseURL, url.PathEscape(bucket)))
 	req.Header.SetMethod("GET")
 
 	var result BucketInfo
@@ -152,8 +159,10 @@ func NewHTTPClient(config *config.Dcp, client Client) HTTPClient {
 		timeout = time.Minute
 	}
 
+	const maxHTTPResponseBodySize = 16 * 1024 * 1024
 	fc := &fasthttp.Client{
 		MaxIdemponentCallAttempts: maxAttempts,
+		MaxResponseBodySize:       maxHTTPResponseBodySize,
 		ReadTimeout:               timeout,
 		WriteTimeout:              timeout,
 		DialDualStack:             true,

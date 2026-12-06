@@ -170,27 +170,21 @@ func BuildServerTLSConfig(cfg config.RPCTLS) (*tls.Config, error) {
 	}
 
 	if cfg.ClientAuth {
-		if cfg.CAPath != "" {
-			caPool, poolErr := newReloadingCertPool(cfg.CAPath)
-			if poolErr != nil {
-				return nil, poolErr
-			}
-			tlsCfg.ClientCAs = caPool.current()
-			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
-			tlsCfg.NextProtos = []string{"h2"}
-			baseCfg := tlsCfg.Clone()
-			tlsCfg.GetConfigForClient = func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
-				cloned := baseCfg.Clone()
-				cloned.ClientCAs = caPool.current()
-				return cloned, nil
-			}
-		} else {
-			clientCAs, sysErr := x509.SystemCertPool()
-			if sysErr != nil {
-				return nil, fmt.Errorf("load system cert pool for rpc tls clientAuth: %w", sysErr)
-			}
-			tlsCfg.ClientCAs = clientCAs
-			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		if cfg.CAPath == "" {
+			return nil, errors.New("rpc server tls clientAuth requires caPath")
+		}
+		caPool, poolErr := newReloadingCertPool(cfg.CAPath)
+		if poolErr != nil {
+			return nil, poolErr
+		}
+		tlsCfg.ClientCAs = caPool.current()
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		tlsCfg.NextProtos = []string{"h2"}
+		baseCfg := tlsCfg.Clone()
+		tlsCfg.GetConfigForClient = func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+			cloned := baseCfg.Clone()
+			cloned.ClientCAs = caPool.current()
+			return cloned, nil
 		}
 	}
 

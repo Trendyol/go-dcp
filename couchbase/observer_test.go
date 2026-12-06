@@ -1486,3 +1486,49 @@ func TestObserver_PostEndTimeControlEventsDroppedAndAttemptIsolation(t *testing.
 		t.Fatalf("expected clean non-OSO SeqNoAdvanced on reopened attempt 2, got %+v", attempt2Events)
 	}
 }
+
+func TestObserver_EndAtFencesSupersededSnapshotAndListener(t *testing.T) {
+	var endCalls atomic.Int32
+	obs := NewObserver(&config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}, 0, 100,
+		func(models.ListenerArgs) {},
+		func(models.DcpStreamEndContext) { endCalls.Add(1) },
+		map[uint32]string{}, tracing.NewTracerComponent(),
+	).(*observer)
+
+	_, g1 := obs.bindStreamAttempt()
+	// Hold eventMu so endAt(g1) increments streamGen (g1 -> g1+1), releases persistMu,
+	// and blocks before clearing currentSnapshot.
+	obs.eventMu.Lock()
+	endDone := make(chan struct{})
+	go func() {
+		defer close(endDone)
+		obs.endAt(models.DcpStreamEnd{VbID: 0}, nil, g1)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for obs.streamGenAtomic.Load() == g1 {
+		if time.Now().After(deadline) {
+			obs.eventMu.Unlock()
+			t.Fatal("timed out waiting for endAt to advance streamGen")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Simulate attempt 2 opening and installing its SnapshotMarker while endAt(g1) is queued.
+	_, g2 := obs.bindStreamAttempt()
+	obs.lastEventGen = g2
+	obs.currentSnapshot = &models.SnapshotMarker{StartSeqNo: 10, EndSeqNo: 20}
+	obs.eventMu.Unlock()
+
+	<-endDone
+
+	obs.eventMu.Lock()
+	snap := obs.currentSnapshot
+	obs.eventMu.Unlock()
+	if snap == nil || snap.StartSeqNo != 10 || snap.EndSeqNo != 20 {
+		t.Fatalf("superseded endAt wiped attempt 2 snapshot: got %+v", snap)
+	}
+	if endCalls.Load() != 0 {
+		t.Fatalf("superseded endAt invoked endListener %d times, want 0", endCalls.Load())
+	}
+}

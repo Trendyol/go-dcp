@@ -1028,18 +1028,21 @@ func (so *observer) endAt(event models.DcpStreamEnd, err error, expectedGen uint
 		return
 	}
 	so.streamGen++
-	so.streamGenAtomic.Store(so.streamGen)
+	endedGen := so.streamGen
+	so.streamGenAtomic.Store(endedGen)
 	so.branchInvalidated = true
 	so.branchInvalidatedAtomic.Store(true)
 	so.persistMu.Unlock()
 	so.notifyPersist()
 
 	so.eventMu.Lock()
-	so.resetOSOStateLocked()
-	so.currentSnapshot = nil
+	if so.streamGenAtomic.Load() == endedGen {
+		so.resetOSOStateLocked()
+		so.currentSnapshot = nil
+	}
 	so.eventMu.Unlock()
 
-	if so.endClosed.Load() {
+	if so.endClosed.Load() || so.streamGenAtomic.Load() != endedGen {
 		return
 	}
 

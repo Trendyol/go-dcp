@@ -331,7 +331,13 @@ func inspectListenerArgs(args models.ListenerArgs) (uint16, int64, bool) {
 		return v.VbID, size, true
 	default:
 		vbID, ok := inspectControlEvent(args.Event)
-		return vbID, 0, ok
+		if !ok {
+			return 0, 0, false
+		}
+		if _, isSeqAdv := args.Event.(models.DcpSeqNoAdvanced); isSeqAdv {
+			return vbID, minPrefetchEventBytes, true
+		}
+		return vbID, 0, true
 	}
 }
 

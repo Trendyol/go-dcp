@@ -145,7 +145,8 @@ func (le *leaderElector) buildCallbacksForIteration(
 			seq := le.roleSeq.Add(1)
 			wasLeading := le.leading
 			le.leading = false
-			if wasLeading && runCtx.Err() != nil {
+			heldLease := wasLeading || (getLeader != nil && le.myIdentity != nil && getLeader() == le.myIdentity.String())
+			if heldLease && runCtx.Err() != nil {
 				le.releaseLeaseOnClose = true
 			}
 			logger.Log.Debug("revoked from leader")
@@ -272,7 +273,7 @@ func (le *leaderElector) runElectionLoop(runCtx context.Context) {
 
 func (le *leaderElector) Run(ctx context.Context) {
 	le.mu.Lock()
-	if le.closed {
+	if le.closed || le.cancel != nil {
 		le.mu.Unlock()
 		return
 	}
@@ -285,12 +286,8 @@ func (le *leaderElector) Run(ctx context.Context) {
 }
 
 func (le *leaderElector) Close() {
-	err := le.bus.Unsubscribe(helpers.MembershipChangedBusEventName, le.membershipChangedListener)
-	if err != nil {
-		logger.Log.Error("error while unsubscribe", "error", err)
-	}
-
 	le.mu.Lock()
+	wasClosed := le.closed
 	le.closed = true
 	cancel := le.cancel
 	le.cancel = nil
@@ -301,6 +298,12 @@ func (le *leaderElector) Close() {
 	le.labelStopCh = nil
 	le.labelDoneCh = nil
 	le.mu.Unlock()
+
+	if !wasClosed {
+		if err := le.bus.Unsubscribe(helpers.MembershipChangedBusEventName, le.membershipChangedListener); err != nil {
+			logger.Log.Debug("leader elector unsubscribe skipped", "error", err)
+		}
+	}
 
 	if cancel != nil {
 		cancel()

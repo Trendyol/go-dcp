@@ -28,6 +28,7 @@ type Rebalance struct {
 type Service struct {
 	Client             Client
 	Name               string
+	IP                 string
 	AssignmentStrategy string
 	ClusterJoinTime    int64
 	RegistrationSeq    uint64

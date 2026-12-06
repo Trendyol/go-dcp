@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -129,7 +130,7 @@ func TestRPCServerAndClient(t *testing.T) {
 	followerID := &models.Identity{IP: "127.0.0.1", Name: "follower", ClusterJoinTime: 2}
 
 	leaderSD.BeLeader()
-	srv := NewServer(port, leaderID, leaderSD)
+	srv := NewServer(port, leaderID, leaderSD, WithAllowInboundRebalance(true))
 	srv.Listen()
 	defer srv.Shutdown()
 
@@ -173,8 +174,12 @@ func TestRPCServerAndClient(t *testing.T) {
 		t.Fatal("expected follower MembershipChanged event over bidi stream")
 	}
 
-	// Step down leader before verifying server-side RebalanceRequest handling (leaders ignore RebalanceRequest).
+	// Step down leader and assign follower as the new leader before verifying opt-in
+	// legacy server-side RebalanceRequest handling (requires matching assigned leader).
 	leaderSD.DontBeLeader()
+	newLeaderSvc := NewService(&mockRPCClient{connected: true}, followerID.Name, followerID.ClusterJoinTime)
+	newLeaderSvc.IP = followerID.IP
+	leaderSD.AssignLeader(newLeaderSvc)
 	assertRPCRebalanceAndClose(t, leaderBus, c)
 	leaderSD.RemoveAll()
 }
@@ -838,9 +843,9 @@ func TestServiceDiscovery_RoleFencingAndSelfNameValidation(t *testing.T) {
 		t.Fatalf("Register after BeLeader failed: %v", err)
 	}
 
-	// 3. Leader must ignore incoming RebalanceRequest from peers.
-	if err := c.Rebalance(2, 5); err != nil {
-		t.Fatalf("Rebalance RPC returned error: %v", err)
+	// 3. Leader must reject incoming RebalanceRequest from peers.
+	if err := c.Rebalance(2, 5); err == nil {
+		t.Fatal("expected leader to reject incoming RebalanceRequest")
 	}
 	select {
 	case m := <-leaderModels:
@@ -1096,7 +1101,7 @@ func TestServiceDiscovery_StaleLeaderAndDeposedMonitorFencing(t *testing.T) {
 	oldTerm := sd.leaderTerm.Load()
 	sd.DontBeLeader()
 	sd.AssignLeader(NewService(cli2, "leader-2", 2))
-	if _, applied := sd.updateLeaderTopology(oldTerm, 999, []string{"pod-f1"}, nil, false); applied {
+	if _, applied := sd.updateLeaderTopology(oldTerm, 999, []string{"pod-f1"}, nil); applied {
 		t.Fatal("deposed leader updateLeaderTopology must be rejected")
 	}
 	if sd.setLeaderTopologyInfo(oldTerm, 1, 1, "pod-f1", []string{"pod-f1"}, 999, config.VBucketAssignmentConsistent) {
@@ -1366,9 +1371,15 @@ func TestServiceDiscovery_CodecSessionRPCAndTLSConfigBranches(t *testing.T) {
 	leaderID := &models.Identity{IP: "127.0.0.1", Name: "tls-leader", ClusterJoinTime: 1}
 	followerID := &models.Identity{IP: "127.0.0.1", Name: "tls-follower", ClusterJoinTime: 2}
 
-	srv := NewServer(tlsPort, leaderID, leaderSD, WithServerTLSConfig(&tls.Config{
-		Certificates: []tls.Certificate{srvCert},
-	}))
+	srv := NewServer(tlsPort, leaderID, leaderSD,
+		WithServerTLSConfig(&tls.Config{
+			Certificates: []tls.Certificate{srvCert},
+		}),
+		WithAllowInboundRebalance(true),
+	)
+	assigned := NewService(&mockRPCClient{connected: true}, followerID.Name, followerID.ClusterJoinTime)
+	assigned.IP = followerID.IP
+	leaderSD.AssignLeader(assigned)
 	srv.Listen()
 	defer srv.Shutdown()
 
@@ -1421,42 +1432,42 @@ func TestRPCServerAndClient_EdgeHandlerAndGuardBranches(t *testing.T) {
 	var regSvc *Service
 	sess := newBidiSession(nil, nil, nil, nil)
 
-	if resp := s.handleStreamRequest(sess, &sessionMessage{Kind: messageKindPingRequest}, &stateMu, &regSvc); resp == nil || !resp.OK {
+	if resp := s.handleStreamRequest(context.Background(), sess, &sessionMessage{Kind: messageKindPingRequest}, &stateMu, &regSvc, nil); resp == nil || !resp.OK {
 		t.Fatalf("expected OK ping response, got %+v", resp)
 	}
 	if resp := s.handleStreamRequest(
-		sess, &sessionMessage{Kind: messageKindRebalanceRequest, MemberNumber: 0, TotalMembers: 0}, &stateMu, &regSvc,
+		context.Background(), sess, &sessionMessage{Kind: messageKindRebalanceRequest, MemberNumber: 0, TotalMembers: 0}, &stateMu, &regSvc, nil,
 	); resp == nil || resp.OK {
 		t.Fatalf("expected invalid rebalance error response, got %+v", resp)
 	}
 	if resp := s.handleStreamRequest(
-		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+		context.Background(), sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc, nil,
 	); resp == nil || resp.OK || resp.Error != errNotLeaderMsg {
 		t.Fatalf("expected not leader error when not leader, got %+v", resp)
 	}
-	if resp := s.handleStreamRequest(sess, &sessionMessage{Kind: messageKindPingResponse}, &stateMu, &regSvc); resp != nil {
+	if resp := s.handleStreamRequest(context.Background(), sess, &sessionMessage{Kind: messageKindPingResponse}, &stateMu, &regSvc, nil); resp != nil {
 		t.Fatalf("expected nil response for non-request kind, got %+v", resp)
 	}
-	if resp := s.handleStreamRequest(sess, &sessionMessage{Kind: 99}, &stateMu, &regSvc); resp != nil {
+	if resp := s.handleStreamRequest(context.Background(), sess, &sessionMessage{Kind: 99}, &stateMu, &regSvc, nil); resp != nil {
 		t.Fatalf("expected nil response for unknown kind, got %+v", resp)
 	}
 
 	// Register when leader, then re-register same identity while leader, then closed session rejection.
 	sd.BeLeader()
 	if resp := s.handleStreamRequest(
-		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+		context.Background(), sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc, nil,
 	); resp == nil || !resp.OK {
 		t.Fatalf("expected OK register while leader, got %+v", resp)
 	}
 	// Duplicate identical register while still leader keeps existing registration.
 	if resp := s.handleStreamRequest(
-		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+		context.Background(), sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc, nil,
 	); resp == nil || !resp.OK {
 		t.Fatalf("expected OK idempotent register while leader, got %+v", resp)
 	}
 	sess.close(errors.New("closed"))
 	if resp := s.handleStreamRequest(
-		sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc,
+		context.Background(), sess, &sessionMessage{Kind: messageKindRegisterRequest, Identity: otherID}, &stateMu, &regSvc, nil,
 	); resp == nil || resp.OK {
 		t.Fatalf("expected closed session register failure, got %+v", resp)
 	}
@@ -1787,7 +1798,7 @@ func TestServiceDiscovery_ServerFencingInstanceEpochAndCodecValidation(t *testin
 	sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
 	sd.SetSelfIdentity("leader-0")
 	sd.BeLeader()
-	sd.updateLeaderTopology(sd.leaderTerm.Load(), 100, []string{"f1", "leader-0"}, []string{"f1"}, false)
+	sd.updateLeaderTopology(sd.leaderTerm.Load(), 100, []string{"f1", "leader-0"}, []string{"f1"})
 
 	s := &server{handler: &Handler{myIdentity: &models.Identity{Name: "leader-0"}, serviceDiscovery: sd}}
 	var stateMu sync.Mutex
@@ -1813,18 +1824,22 @@ func TestServiceDiscovery_ServerFencingInstanceEpochAndCodecValidation(t *testin
 	fSD.AssignLeader(NewService(&mockRPCClient{connected: true}, "leader-1", 1))
 	fSD.RemoveLeader()
 
-	fs := &server{handler: &Handler{myIdentity: &models.Identity{Name: "f1"}, serviceDiscovery: fSD}}
-	_ = fs.handleRebalanceRequest(&sessionMessage{
+	fs := &server{allowInboundRebalance: true, handler: &Handler{myIdentity: &models.Identity{Name: "f1"}, serviceDiscovery: fSD}}
+	if resp := fs.handleRebalanceRequest(&sessionMessage{
 		Kind:         messageKindRebalanceRequest,
 		From:         &models.Identity{Name: "leader-1"},
 		MemberNumber: 1,
 		TotalMembers: 2,
-	})
-	_ = fs.handleRebalanceRequest(&sessionMessage{
+	}); resp.OK {
+		t.Fatalf("expected post-RemoveLeader rebalance rejected, got %+v", resp)
+	}
+	if resp := fs.handleRebalanceRequest(&sessionMessage{
 		Kind:         messageKindRebalanceRequest,
 		MemberNumber: 1,
 		TotalMembers: 2,
-	})
+	}); resp.OK {
+		t.Fatalf("expected empty-From rebalance rejected, got %+v", resp)
+	}
 	select {
 	case m := <-fModels:
 		t.Fatalf("expected post-RemoveLeader/empty-From rebalance requests to be ignored, got %+v", m)
@@ -2104,4 +2119,231 @@ func TestServiceDiscovery_IdentityRenameLengthMTLSAndStaleSessionGuards(t *testi
 	if gotInfo != nil {
 		t.Fatalf("expected stale session topology ignored, got %+v", gotInfo)
 	}
+}
+
+type slowCloseClient struct {
+	mockRPCClient
+	delay time.Duration
+}
+
+func (s *slowCloseClient) Close() error {
+	time.Sleep(s.delay)
+	return nil
+}
+
+type ctxRecordingBarrierClient struct {
+	mockRPCClient
+	entered  chan struct{}
+	canceled chan struct{}
+}
+
+func (c *ctxRecordingBarrierClient) NotifyBarrierReadyContext(ctx context.Context, _ uint64) error {
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case c.canceled <- struct{}{}:
+	default:
+	}
+	return ctx.Err()
+}
+
+func TestServiceDiscovery_Iteration3Hardening(t *testing.T) {
+	t.Run("inbound rebalance fails closed by default and verifies leader IP when opted in", func(t *testing.T) {
+		bus := EventBus.New()
+		fSD := NewServiceDiscovery(&config.Dcp{}, bus).(*serviceDiscovery)
+		leaderSvc := NewService(&mockRPCClient{connected: true}, "leader-1", 1)
+		leaderSvc.IP = "10.0.0.10"
+		fSD.AssignLeader(leaderSvc)
+
+		srvDefault := NewServer(0, &models.Identity{IP: "10.0.0.11", Name: "f1"}, fSD).(*server)
+		resp := srvDefault.handleRebalanceRequest(&sessionMessage{
+			Kind:         messageKindRebalanceRequest,
+			From:         &models.Identity{Name: "leader-1"},
+			MemberNumber: 1,
+			TotalMembers: 2,
+		})
+		if resp.OK || !strings.Contains(resp.Error, "disabled") {
+			t.Fatalf("expected default-deny inbound rebalance, got %+v", resp)
+		}
+
+		// Opted in, no leader ever assigned -> MUST fail closed (no !everAssigned bypass).
+		unassignedSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		srvOptIn := NewServer(0, &models.Identity{IP: "10.0.0.11", Name: "f1"}, unassignedSD, WithAllowInboundRebalance(true)).(*server)
+		if r := srvOptIn.handleRebalanceRequest(&sessionMessage{
+			Kind:         messageKindRebalanceRequest,
+			From:         &models.Identity{Name: "spoofed"},
+			MemberNumber: 1,
+			TotalMembers: 2,
+		}); r.OK {
+			t.Fatalf("expected unassigned follower to reject inbound rebalance, got %+v", r)
+		}
+
+		// Opted in, matching leader name but wrong TCP peer IP -> rejected.
+		srvIP := NewServer(0, &models.Identity{IP: "10.0.0.11", Name: "f1"}, fSD, WithAllowInboundRebalance(true)).(*server)
+		if r := srvIP.handleRebalanceRequestWithContext(context.Background(), &sessionMessage{
+			Kind:         messageKindRebalanceRequest,
+			From:         &models.Identity{Name: "leader-1"},
+			MemberNumber: 1,
+			TotalMembers: 2,
+		}); r.OK {
+			t.Fatalf("expected missing peer IP mismatch rejected, got %+v", r)
+		}
+		if !ipMatches("10.0.0.10", "10.0.0.10") || ipMatches("10.0.0.10", "10.0.0.99") {
+			t.Fatal("ipMatches check failed")
+		}
+	})
+
+	t.Run("invalid assignmentStrategy rejected in register and rebalance", func(t *testing.T) {
+		sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		sd.BeLeader()
+		srv := NewServer(0, &models.Identity{IP: "10.0.0.1", Name: "leader"}, sd, WithAllowInboundRebalance(true)).(*server)
+		var stateMu sync.Mutex
+		var regSvc *Service
+		sess := newBidiSession(nil, nil, nil, nil)
+		r := srv.handleRegisterRequest(sess, &sessionMessage{
+			Kind:               messageKindRegisterRequest,
+			Identity:           &models.Identity{IP: "10.0.0.2", Name: "f1"},
+			AssignmentStrategy: "bogus",
+		}, &stateMu, &regSvc)
+		if r.OK {
+			t.Fatalf("expected invalid register assignmentStrategy rejected, got %+v", r)
+		}
+		if err := validateRebalanceMessage(&sessionMessage{
+			MemberNumber:       1,
+			TotalMembers:       2,
+			AssignmentStrategy: "bogus",
+		}); err == nil {
+			t.Fatal("expected invalid rebalance assignmentStrategy rejected")
+		}
+	})
+
+	t.Run("unregistered idle session closed after registerDeadline", func(t *testing.T) {
+		port := getFreePort(t)
+		leaderSD := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		leaderSD.BeLeader()
+		leaderID := &models.Identity{IP: "127.0.0.1", Name: "leader-dl", ClusterJoinTime: 1}
+		followerID := &models.Identity{IP: "127.0.0.1", Name: "follower-dl", ClusterJoinTime: 2}
+		srv := NewServer(port, leaderID, leaderSD, WithServerRegisterDeadline(80*time.Millisecond))
+		srv.Listen()
+		defer srv.Shutdown()
+
+		cli, err := NewClient(port, followerID, leaderID)
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for cli.IsConnected() && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if cli.IsConnected() {
+			t.Fatal("expected idle unregistered session to be closed after registerDeadline")
+		}
+	})
+
+	t.Run("connTrackingListener enforces maxRPCConnections cap", func(t *testing.T) {
+		s := &server{conns: make(map[string]net.Conn, maxRPCConnections)}
+		for i := range maxRPCConnections {
+			s.conns[fmt.Sprintf("peer-%d", i)] = nil
+		}
+		if s.trackConn("overflow-peer", nil) {
+			t.Fatal("expected trackConn to reject connection beyond maxRPCConnections")
+		}
+	})
+
+	t.Run("TLS MinVersion clamped to TLS 1.2 for custom configs", func(t *testing.T) {
+		srv := &server{tlsConfig: &tls.Config{MinVersion: tls.VersionTLS10}}
+		got, err := srv.resolveTLSConfig()
+		if err != nil || got.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("expected server MinVersion TLS 1.2, got %v err=%v", got.MinVersion, err)
+		}
+		cli := &client{tlsConfig: &tls.Config{MinVersion: tls.VersionTLS11}}
+		if _, err := cli.resolveTransportCredentials(); err != nil {
+			t.Fatalf("resolveTransportCredentials failed: %v", err)
+		}
+	})
+
+	t.Run("DontBeLeader and sustained leader health failure publish fence event", func(t *testing.T) {
+		bus := EventBus.New()
+		var fenced atomic.Int32
+		_ = bus.Subscribe(helpers.MembershipFenceBusEventName, func() {
+			fenced.Add(1)
+		})
+		cfg := &config.Dcp{}
+		cfg.Dcp.Group.Membership.RebalanceDelay = 100 * time.Millisecond
+		sd := NewServiceDiscovery(cfg, bus).(*serviceDiscovery)
+		sd.monitorInterval = 100 * time.Millisecond
+		curTime := time.Now()
+		sd.nowFn = func() time.Time { return curTime }
+
+		sd.BeLeader()
+		sd.DontBeLeader()
+		if got := fenced.Load(); got != 1 {
+			t.Fatalf("expected 1 fence event on leader resignation, got %d", got)
+		}
+
+		// Follower losing leader beyond monitorInterval+RebalanceDelay fences once until recovery.
+		badCli := &mockRPCClient{connected: true, pingErr: errors.New("down"), reconnectErr: errors.New("still down")}
+		sd.AssignLeader(NewService(badCli, "leader-x", 1))
+		sd.checkLeaderHealthCtx(context.Background())
+		if got := fenced.Load(); got != 1 {
+			t.Fatalf("should not fence on first failure before threshold, got %d", got)
+		}
+		curTime = curTime.Add(250 * time.Millisecond)
+		sd.checkLeaderHealthCtx(context.Background())
+		sd.checkLeaderHealthCtx(context.Background())
+		if got := fenced.Load(); got != 2 {
+			t.Fatalf("expected single fence event once threshold exceeded, got %d", got)
+		}
+	})
+
+	t.Run("RemoveAll closes clients concurrently", func(t *testing.T) {
+		sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		for i := range 8 {
+			sd.Add(NewService(&slowCloseClient{delay: 50 * time.Millisecond}, fmt.Sprintf("f-%d", i), int64(i)))
+		}
+		start := time.Now()
+		sd.RemoveAll()
+		if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+			t.Fatalf("expected concurrent RemoveAll (<250ms), took %v", elapsed)
+		}
+		if len(sd.GetAll()) != 0 {
+			t.Fatalf("expected empty services after RemoveAll, got %v", sd.GetAll())
+		}
+	})
+
+	t.Run("MarkReleased honors caller ctx and onPeerReleased broadcasts asynchronously", func(t *testing.T) {
+		sd := NewServiceDiscovery(&config.Dcp{}, EventBus.New()).(*serviceDiscovery)
+		sd.BeLeader()
+		bc := &ctxRecordingBarrierClient{
+			entered:  make(chan struct{}, 1),
+			canceled: make(chan struct{}, 1),
+		}
+		sd.Add(NewService(bc, "f-1", 1))
+		term := sd.leaderTerm.Load()
+		sd.updateLeaderTopology(term, 42, []string{"leader", "f-1"}, []string{"f-1"})
+		sd.peerReleasedEpochs = map[string]uint64{"f-1": 42}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_ = sd.MarkReleased(ctx, 42)
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected MarkReleased to abort on caller ctx, took %v", elapsed)
+		}
+
+		// Async broadcast in onPeerReleased must return immediately even when peer blocks.
+		sd.updateLeaderTopology(term, 43, []string{"leader", "f-1"}, []string{"f-1"})
+		sd.selfReleasedEpoch = 43
+		start = time.Now()
+		sd.onPeerReleased("f-1", 43)
+		if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+			t.Fatalf("expected onPeerReleased to dispatch broadcast async, took %v", elapsed)
+		}
+		sd.DontBeLeader() // cancel termCtx to terminate async goroutine cleanly
+	})
 }

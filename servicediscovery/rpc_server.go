@@ -23,16 +23,24 @@ import (
 )
 
 const (
-	maxRPCConnections         = 1024
-	maxRegisterIdentityLen    = 253
-	serverKeepaliveTime       = 30 * time.Second
-	serverKeepaliveTimeout    = 10 * time.Second
-	serverKeepaliveMinTime    = 5 * time.Second
-	defaultStreamClientTimout = 5 * time.Second
-	errNotLeaderMsg           = "not leader"
+	maxRPCConnections              = 1024
+	maxRPCConcurrentStreamsPerConn = 8
+	maxRPCMessageBytes             = 1 << 20
+	rpcConnectionTimeout           = 10 * time.Second
+	defaultRPCRegisterDeadline     = 15 * time.Second
+	maxRegisterIdentityLen         = 253
+	serverKeepaliveTime            = 30 * time.Second
+	serverKeepaliveTimeout         = 10 * time.Second
+	serverKeepaliveMinTime         = 5 * time.Second
+	defaultStreamClientTimout      = 5 * time.Second
+	errNotLeaderMsg                = "not leader"
 )
 
-var errServerShutdown = errors.New("grpc rpc server shutting down")
+var (
+	errServerShutdown       = errors.New("grpc rpc server shutting down")
+	errRegisterDeadline     = errors.New("rpc session registration deadline exceeded")
+	errInboundRebalanceDeny = "inbound rebalance requests are disabled"
+)
 
 type Server interface {
 	Listen()
@@ -53,19 +61,39 @@ func WithServerTLSConfig(tlsCfg *tls.Config) ServerOption {
 	}
 }
 
+// WithAllowInboundRebalance opts in to legacy client-initiated RebalanceRequest
+// frames sent to the RPC server. Disabled by default (fail-closed) because
+// followers receive topology updates over their outbound bi-directional stream.
+func WithAllowInboundRebalance(allow bool) ServerOption {
+	return func(s *server) {
+		s.allowInboundRebalance = allow
+	}
+}
+
+// WithServerRegisterDeadline overrides how long a newly opened RPC Session may
+// remain unregistered before the server closes it.
+func WithServerRegisterDeadline(d time.Duration) ServerOption {
+	return func(s *server) {
+		s.registerDeadline = d
+	}
+}
+
 type server struct {
-	listener   net.Listener
-	grpcServer *grpc.Server
-	handler    *Handler
-	sessions   map[*bidiSession]struct{}
-	conns      map[string]net.Conn
-	tlsConfig  *tls.Config
-	tlsOpts    config.RPCTLS
-	port       int
-	mu         sync.Mutex
-	connsMu    sync.Mutex
-	wg         sync.WaitGroup
-	stopping   atomic.Bool
+	listener              net.Listener
+	grpcServer            *grpc.Server
+	handler               *Handler
+	sessions              map[*bidiSession]struct{}
+	conns                 map[string]net.Conn
+	tlsConfig             *tls.Config
+	tlsOpts               config.RPCTLS
+	registerDeadline      time.Duration
+	port                  int
+	allowInboundRebalance bool
+	mu                    sync.Mutex
+	connsMu               sync.Mutex
+	connSeq               atomic.Uint64
+	wg                    sync.WaitGroup
+	stopping              atomic.Bool
 }
 
 type connTrackingListener struct {
@@ -90,26 +118,42 @@ func (c *trackedConn) Close() error {
 }
 
 func (l *connTrackingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	if addr := c.RemoteAddr(); addr != nil {
-		key := addr.String()
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		key := fmt.Sprintf("anon-%d", l.srv.connSeq.Add(1))
+		if addr := c.RemoteAddr(); addr != nil {
+			key = addr.String()
+		}
 		tc := &trackedConn{Conn: c, srv: l.srv, key: key}
-		l.srv.trackConn(key, tc)
+		if !l.srv.trackConn(key, tc) {
+			_ = c.Close()
+			if l.srv.stopping.Load() {
+				return nil, net.ErrClosed
+			}
+			logger.Log.Warn("rpc server connection limit reached, rejecting connection", "remote", key, "limit", maxRPCConnections)
+			continue
+		}
 		return tc, nil
 	}
-	return c, nil
 }
 
-func (s *server) trackConn(key string, c net.Conn) {
+func (s *server) trackConn(key string, c net.Conn) bool {
 	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.stopping.Load() {
+		return false
+	}
 	if s.conns == nil {
 		s.conns = make(map[string]net.Conn)
 	}
+	if _, exists := s.conns[key]; !exists && len(s.conns) >= maxRPCConnections {
+		return false
+	}
 	s.conns[key] = c
-	s.connsMu.Unlock()
+	return true
 }
 
 func (s *server) untrackConn(key string, c net.Conn) {
@@ -192,6 +236,33 @@ func validateRebalancePayload(memberNumber int, totalMembers int) error {
 	return nil
 }
 
+func validateAssignmentStrategy(strategy string) error {
+	switch strategy {
+	case "", config.VBucketAssignmentRange, config.VBucketAssignmentConsistent:
+		return nil
+	default:
+		return fmt.Errorf("invalid assignment strategy %q", strategy)
+	}
+}
+
+func peerIPFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.Addr == nil {
+		return ""
+	}
+	if tcpAddr, ok := p.Addr.(*net.TCPAddr); ok && tcpAddr.IP != nil {
+		return tcpAddr.IP.String()
+	}
+	host, _, err := net.SplitHostPort(p.Addr.String())
+	if err == nil {
+		return host
+	}
+	return p.Addr.String()
+}
+
 func validateRebalanceMessage(req *sessionMessage) error {
 	if req == nil {
 		return errors.New("invalid rebalance payload: nil request")
@@ -201,6 +272,9 @@ func validateRebalanceMessage(req *sessionMessage) error {
 	}
 	if len(req.MemberIDs) > config.MaxTotalMembers {
 		return fmt.Errorf("invalid rebalance payload: memberIDs count=%d exceeds max %d", len(req.MemberIDs), config.MaxTotalMembers)
+	}
+	if err := validateAssignmentStrategy(req.AssignmentStrategy); err != nil {
+		return fmt.Errorf("invalid rebalance payload: %w", err)
 	}
 	return nil
 }
@@ -266,7 +340,7 @@ func (s *server) untrackSession(sess *bidiSession) {
 func (s *server) resolveTLSConfig() (*tls.Config, error) {
 	if s.tlsConfig != nil {
 		cfg := s.tlsConfig.Clone()
-		if cfg.MinVersion == 0 {
+		if cfg.MinVersion < tls.VersionTLS12 {
 			cfg.MinVersion = tls.VersionTLS12
 		}
 		return cfg, nil
@@ -275,10 +349,12 @@ func (s *server) resolveTLSConfig() (*tls.Config, error) {
 }
 
 func (s *server) handleStreamRequest(
+	streamCtx context.Context,
 	sess *bidiSession,
 	req *sessionMessage,
 	stateMu *sync.Mutex,
 	registeredService **Service,
+	onRegistered func(),
 ) *sessionMessage {
 	switch req.Kind {
 	case messageKindPingRequest:
@@ -288,9 +364,13 @@ func (s *server) handleStreamRequest(
 			OK:   true,
 		}
 	case messageKindRegisterRequest:
-		return s.handleRegisterRequest(sess, req, stateMu, registeredService)
+		resp := s.handleRegisterRequest(sess, req, stateMu, registeredService)
+		if resp != nil && resp.OK && onRegistered != nil {
+			onRegistered()
+		}
+		return resp
 	case messageKindRebalanceRequest:
-		return s.handleRebalanceRequest(req)
+		return s.handleRebalanceRequestWithContext(streamCtx, req)
 	case messageKindReleasedReport:
 		s.handleReleasedReport(sess, req, stateMu, registeredService)
 		return nil
@@ -314,6 +394,14 @@ func (s *server) handleRegisterRequest(
 			From:  s.handler.myIdentity,
 			OK:    false,
 			Error: err.Error(),
+		}
+	}
+	if err := validateAssignmentStrategy(req.AssignmentStrategy); err != nil {
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: "invalid register payload: " + err.Error(),
 		}
 	}
 
@@ -396,6 +484,18 @@ func (s *server) handleRegisterRequest(
 }
 
 func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
+	return s.handleRebalanceRequestWithContext(context.Background(), req)
+}
+
+func (s *server) handleRebalanceRequestWithContext(streamCtx context.Context, req *sessionMessage) *sessionMessage {
+	if !s.allowInboundRebalance {
+		return &sessionMessage{
+			Kind:  messageKindRebalanceResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: errInboundRebalanceDeny,
+		}
+	}
 	if err := validateRebalanceMessage(req); err != nil {
 		return &sessionMessage{
 			Kind:  messageKindRebalanceResponse,
@@ -406,17 +506,30 @@ func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
 	}
 	if s.handler.serviceDiscovery != nil {
 		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
-			if req.From != nil && req.From.Name != "" {
-				strategy, selfID := resolveRebalanceStrategyAndSelf(s.handler.myIdentity, req)
-				newInfo, _ := buildTopologyModel(
-					int(req.MemberNumber),
-					int(req.TotalMembers),
-					selfID,
-					req.MemberIDs,
-					req.Epoch,
-					strategy,
-				)
-				sd.setFollowerTopologyInfoFromLeaderName(req.From.Name, newInfo)
+			if req.From == nil || req.From.Name == "" {
+				return &sessionMessage{
+					Kind:  messageKindRebalanceResponse,
+					From:  s.handler.myIdentity,
+					OK:    false,
+					Error: "unauthorized rebalance sender: missing sender identity",
+				}
+			}
+			strategy, selfID := resolveRebalanceStrategyAndSelf(s.handler.myIdentity, req)
+			newInfo, _ := buildTopologyModel(
+				int(req.MemberNumber),
+				int(req.TotalMembers),
+				selfID,
+				req.MemberIDs,
+				req.Epoch,
+				strategy,
+			)
+			if !sd.setFollowerTopologyInfoFromLeader(req.From.Name, peerIPFromContext(streamCtx), newInfo) {
+				return &sessionMessage{
+					Kind:  messageKindRebalanceResponse,
+					From:  s.handler.myIdentity,
+					OK:    false,
+					Error: "unauthorized rebalance sender",
+				}
 			}
 		} else {
 			applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
@@ -458,15 +571,27 @@ func (s *server) Session(stream grpc.ServerStream) error {
 	var (
 		stateMu           sync.Mutex
 		registeredService *Service
+		regTimer          *time.Timer
+		regTimerMu        sync.Mutex
 	)
+	stopRegTimer := func() {
+		regTimerMu.Lock()
+		if regTimer != nil {
+			regTimer.Stop()
+			regTimer = nil
+		}
+		regTimerMu.Unlock()
+	}
 
+	streamCtx := stream.Context()
 	sess := newBidiSession(
 		stream,
-		s.lookupConnCancel(stream.Context()),
+		s.lookupConnCancel(streamCtx),
 		func(cur *bidiSession, req *sessionMessage) *sessionMessage {
-			return s.handleStreamRequest(cur, req, &stateMu, &registeredService)
+			return s.handleStreamRequest(streamCtx, cur, req, &stateMu, &registeredService, stopRegTimer)
 		},
 		func(_ *bidiSession) {
+			stopRegTimer()
 			var removed *Service
 			stateMu.Lock()
 			svc := registeredService
@@ -489,6 +614,22 @@ func (s *server) Session(stream grpc.ServerStream) error {
 	}
 	defer s.untrackSession(sess)
 
+	deadline := s.registerDeadline
+	if deadline <= 0 {
+		deadline = defaultRPCRegisterDeadline
+	}
+	regTimerMu.Lock()
+	regTimer = time.AfterFunc(deadline, func() {
+		stateMu.Lock()
+		registered := registeredService != nil
+		stateMu.Unlock()
+		if !registered {
+			sess.close(errRegisterDeadline)
+		}
+	})
+	regTimerMu.Unlock()
+	defer stopRegTimer()
+
 	sess.runReadLoop()
 	return nil
 }
@@ -502,7 +643,10 @@ func (s *server) Listen() {
 
 	grpcOpts := []grpc.ServerOption{
 		grpc.ForceServerCodecV2(sessionCodec{}),
-		grpc.MaxConcurrentStreams(maxRPCConnections),
+		grpc.MaxConcurrentStreams(maxRPCConcurrentStreamsPerConn),
+		grpc.MaxRecvMsgSize(maxRPCMessageBytes),
+		grpc.MaxSendMsgSize(maxRPCMessageBytes),
+		grpc.ConnectionTimeout(rpcConnectionTimeout),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:    serverKeepaliveTime,
 			Timeout: serverKeepaliveTimeout,

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -362,6 +363,22 @@ func isReservedAPIPath(path string) bool {
 	}
 }
 
+func (c *Dcp) validateMembershipCompatibility(membershipType string) error {
+	if membershipType == "kubernetesHa" && !c.LeaderElection.Enabled {
+		return errors.New("dcp.group.membership.type \"kubernetesHa\" requires leaderElection.enabled=true")
+	}
+	if c.LeaderElection.Enabled && membershipType == MembershipTypeCouchbase {
+		return errors.New("leaderElection.enabled=true cannot be combined with dcp.group.membership.type \"couchbase\"")
+	}
+	if membershipType == "dynamic" && c.API.Disabled {
+		return errors.New("dcp.group.membership.type \"dynamic\" requires api.disabled=false")
+	}
+	if !c.API.Disabled && c.LeaderElection.Enabled && c.API.Port > 0 && c.API.Port == c.LeaderElection.RPC.Port {
+		return fmt.Errorf("api.port (%d) must not equal leaderElection.rpc.port (%d)", c.API.Port, c.LeaderElection.RPC.Port)
+	}
+	return nil
+}
+
 func (c *Dcp) validateMetadataMembershipAndLeader() error {
 	switch strings.TrimSpace(c.Metadata.Type) {
 	case "", MetadataTypeCouchbase, MetadataTypeFile, MetadataTypeNoop:
@@ -376,10 +393,14 @@ func (c *Dcp) validateMetadataMembershipAndLeader() error {
 			return err
 		}
 	}
-	switch strings.TrimSpace(c.Dcp.Group.Membership.Type) {
+	membershipType := strings.TrimSpace(c.Dcp.Group.Membership.Type)
+	switch membershipType {
 	case "", MembershipTypeCouchbase, "static", "dynamic", "kubernetesStatefulSet", "kubernetesHa":
 	default:
 		return fmt.Errorf("invalid dcp.group.membership.type %q", c.Dcp.Group.Membership.Type)
+	}
+	if err := c.validateMembershipCompatibility(membershipType); err != nil {
+		return err
 	}
 	if c.IsCouchbaseMetadata() || c.IsCouchbaseMembership() {
 		if _, err := c.parseCouchbaseMetadata(); err != nil {
@@ -734,6 +755,10 @@ func (c *Dcp) parseCouchbaseMembership() (*CouchbaseMembership, error) {
 		couchbaseMembership.Timeout = d
 	}
 
+	if couchbaseMembership.HeartbeatInterval > time.Duration(math.MaxInt64)-couchbaseMembership.HeartbeatToleranceDuration {
+		return nil, errors.New("membership heartbeatInterval + heartbeatToleranceDuration overflows duration")
+	}
+
 	return &couchbaseMembership, nil
 }
 
@@ -799,10 +824,11 @@ func (c *Dcp) parseKubernetesLeaderElector() (*KubernetesLeaderElector, error) {
 		kubernetesLeaderElector.RetryPeriod = d
 	}
 
+	const leaderElectionJitterFactor = 1.2
 	if kubernetesLeaderElector.LeaseDuration <= kubernetesLeaderElector.RenewDeadline ||
 		kubernetesLeaderElector.LeaseDuration-kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod ||
-		kubernetesLeaderElector.RenewDeadline <= kubernetesLeaderElector.RetryPeriod {
-		return nil, errors.New("leader election requires leaseDuration > renewDeadline + retryPeriod and renewDeadline > retryPeriod")
+		float64(kubernetesLeaderElector.RenewDeadline) <= leaderElectionJitterFactor*float64(kubernetesLeaderElector.RetryPeriod) {
+		return nil, errors.New("leader election requires leaseDuration > renewDeadline + retryPeriod and renewDeadline > 1.2*retryPeriod")
 	}
 
 	return &kubernetesLeaderElector, nil

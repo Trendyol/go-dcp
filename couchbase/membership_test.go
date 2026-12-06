@@ -147,25 +147,22 @@ func TestCBMembership_LifecycleAndRebalance(t *testing.T) {
 	cfg := newFastMembershipConfig()
 	m := NewCBMembership(cfg, &mockClient{}, bus)
 
-	infoCh := make(chan *membership.Model, 1)
-	go func() {
-		infoCh <- m.GetInfo()
-	}()
-
-	select {
-	case info := <-infoCh:
-		if info.MemberNumber != 1 || info.TotalMembers != 1 {
-			t.Fatalf("unexpected info: %+v", info)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		info := m.GetInfo()
+		if info != nil && info.MemberNumber == 1 && info.TotalMembers == 1 {
+			break
 		}
-	case <-time.After(2 * time.Second):
-		m.Close()
-		t.Fatal("timed out waiting for GetInfo")
+		if time.Now().After(deadline) {
+			m.Close()
+			t.Fatalf("timed out waiting for dead peer prune and 1/1 topology, got %+v", info)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	if got := m.GetInfo(); got.MemberNumber != 1 {
 		t.Fatalf("cached GetInfo = %+v", got)
 	}
-	time.Sleep(30 * time.Millisecond)
 	m.Close()
 	m.Close()
 
@@ -305,6 +302,10 @@ func TestCBMembership_LockFreePruning(t *testing.T) {
 		return cas + 1, nil
 	}
 
+	curTime := time.Now()
+	cbm.nowFn = func() time.Time { return curTime }
+	cbm.monitor() // seed observation window for peers
+	curTime = curTime.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
 	cbm.monitor()
 	if _, ok := deletedPaths.Load("dead-1"); !ok {
 		t.Fatal("expected dead-1 to be pruned via deletePathsWithCasFn")
@@ -320,6 +321,8 @@ func TestCBMembership_LockFreePruning(t *testing.T) {
 	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
 		return 0, errors.New("transient kv timeout")
 	}
+	cbm.monitor() // re-seed since previous prune cleared peerSeen while mock doc still contains dead peers
+	curTime = curTime.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
 	cbm.lastIndexCas = 99
 	cbm.monitor()
 	if cbm.lastIndexCas != 99 {
@@ -510,6 +513,10 @@ func TestCBMembership_MonitorMetrics(t *testing.T) {
 	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
 		return 0, errors.New("delete fail")
 	}
+	curTime := time.Now()
+	cbm.nowFn = func() time.Time { return curTime }
+	cbm.monitor() // first observation seeds monotonic peerSeen
+	curTime = curTime.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
 	cbm.monitor()
 	if m := cbm.GetMetric(); m.ErrorPrune != 1 || m.DeadPruned != 0 {
 		t.Fatalf("unexpected metric after prune fail: %+v", m)
@@ -719,14 +726,16 @@ func TestCBMembership_NeverPrunesSelfAndForcesRebalanceAfterEviction(t *testing.
 	cbm := newTestCBMembership(cfg, bus)
 	_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
 
-	// 1. partitionInstances must NEVER mark selfID as dead even with stale heartbeat timestamp.
-	now := time.Now().UnixNano()
+	// 1. partitionInstances must NEVER mark selfID as dead even after monotonic expiry window.
+	t0 := time.Now()
+	now := t0.UnixNano()
 	staleTs := now - int64(time.Hour)
 	all := map[string]Instance{
 		string(cbm.id): {Type: _type, HeartbeatTime: staleTs, ClusterJoinTime: staleTs, AssignmentStrategy: config.VBucketAssignmentConsistent},
 		"dead-peer":    {Type: _type, HeartbeatTime: staleTs, ClusterJoinTime: staleTs, AssignmentStrategy: config.VBucketAssignmentConsistent},
 	}
-	active, deadIDs, _ := cbm.partitionInstances(all, now)
+	cbm.partitionInstances(all, t0)
+	active, deadIDs, _ := cbm.partitionInstances(all, t0.Add(upperWaitLimitDuration(cbm.membershipConfig)+time.Millisecond))
 	for _, id := range deadIDs {
 		if id == string(cbm.id) {
 			t.Fatal("partitionInstances must never mark selfID for deletion")
@@ -906,6 +915,10 @@ func TestCBMembership_CasGuardedPruneAbortsOnCasMismatchChunksAndForceFullRebala
 		}
 		return 0, gocbcore.ErrCasMismatch
 	}
+	curTime := time.Now()
+	cbm.nowFn = func() time.Time { return curTime }
+	cbm.monitor() // seed observation window
+	curTime = curTime.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
 	cbm.monitor()
 	if m := cbm.GetMetric(); m.ErrorPrune != 0 || m.DeadPruned != 0 {
 		t.Fatalf("CAS mismatch must not count as prune error or pruned peer: %+v", m)
@@ -933,6 +946,11 @@ func TestCBMembership_CasGuardedPruneAbortsOnCasMismatchChunksAndForceFullRebala
 	}
 	if len(chunkSizes) != 2 || chunkSizes[0] != 16 || chunkSizes[1] != 4 || seenCases[0] != 100 || seenCases[1] != 110 {
 		t.Fatalf("unexpected chunking/CAS chain: sizes=%v cas=%v", chunkSizes, seenCases)
+	}
+
+	// Drain seeding model before asserting ForceFullRebalance=true.
+	for len(modelsCh) > 0 {
+		<-modelsCh
 	}
 
 	// 3. Self re-registration publishes ForceFullRebalance=true on the next model.
@@ -1013,7 +1031,7 @@ func TestCBMembership_ForceRebalanceOrderingJoinTimeChangeAndCasBackoff(t *testi
 	}
 	cbm.setInfo(&membership.Model{MemberNumber: 1, TotalMembers: 1, MemberID: id, MemberIDs: []string{id}, AssignmentStrategy: config.VBucketAssignmentConsistent})
 	cbm.lastIndexCas = 77
-	cbm.earliestExpiryNano = now + int64(time.Hour)
+	cbm.earliestExpiry = time.Now().Add(time.Hour)
 	cbm.lastFullCheck = time.Now()
 	cbm.forceRebalance.Store(true)
 
@@ -1056,6 +1074,10 @@ func TestCBMembership_ForceRebalanceOrderingJoinTimeChangeAndCasBackoff(t *testi
 	deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, _ gocbcore.Cas) (gocbcore.Cas, error) {
 		return 0, gocbcore.ErrCasMismatch
 	}
+	curTime := time.Now()
+	cbm.nowFn = func() time.Time { return curTime }
+	cbm.monitor() // seed peer observation
+	curTime = curTime.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
 	start := time.Now()
 	cbm.monitor()
 	if elapsed := time.Since(start); elapsed < pruneCasBackoffBase {
@@ -1129,4 +1151,142 @@ func TestCBMembership_UnpublishedBarrierAndReregisterDedup(t *testing.T) {
 	if !errors.Is(err, gocbcore.ErrCasMismatch) || deleted != maxSubdocDeleteOps {
 		t.Fatalf("expected partial deleted=%d with ErrCasMismatch, got (%d, %v)", maxSubdocDeleteOps, deleted, err)
 	}
+}
+
+func TestCBMembership_Iteration3Hardening(t *testing.T) {
+	restoreDocOps(t)
+
+	t.Run("monotonic peer liveness tolerates lagging clock and prunes stalled future clock", func(t *testing.T) {
+		cfg := newFastMembershipConfig()
+		bus := EventBus.New()
+		cbm := newTestCBMembership(cfg, bus)
+		limit := upperWaitLimitDuration(cbm.membershipConfig)
+		base := time.Now()
+		cur := base
+		cbm.nowFn = func() time.Time { return cur }
+
+		lagHB := base.Add(-25 * time.Second).UnixNano()
+		futureHB := base.Add(time.Hour).UnixNano()
+		all := map[string]Instance{
+			"self":        {Type: _type, HeartbeatTime: base.UnixNano(), ClusterJoinTime: 1},
+			"lagging":     {Type: _type, HeartbeatTime: lagHB, ClusterJoinTime: 2},
+			"future-dead": {Type: _type, HeartbeatTime: futureHB, ClusterJoinTime: 3},
+		}
+
+		// Pass 1: seed observations.
+		active, dead, _ := cbm.partitionInstances(all, cur)
+		if len(active) != 3 || len(dead) != 0 {
+			t.Fatalf("pass 1: active=%d dead=%v", len(active), dead)
+		}
+
+		// Advance past upperWaitLimit in two steps; lagging peer advances its skewed heartbeat once, future-dead stops.
+		cur = base.Add(limit / 2)
+		lagInst := all["lagging"]
+		lagInst.HeartbeatTime += int64(time.Millisecond)
+		all["lagging"] = lagInst
+		active, dead, _ = cbm.partitionInstances(all, cur)
+		if len(active) != 3 || len(dead) != 0 {
+			t.Fatalf("pass 2: active=%d dead=%v", len(active), dead)
+		}
+
+		cur = base.Add(limit + time.Millisecond)
+		active, dead, _ = cbm.partitionInstances(all, cur)
+		if len(dead) != 1 || dead[0] != "future-dead" {
+			t.Fatalf("pass 3: expected only future-dead pruned, got dead=%v active=%d", dead, len(active))
+		}
+		if len(active) != 2 {
+			t.Fatalf("pass 3: expected self + lagging alive, got %d", len(active))
+		}
+	})
+
+	t.Run("heartbeat writer stays strictly monotonic across backward NTP step", func(t *testing.T) {
+		cbm := newTestCBMembership(newFastMembershipConfig(), EventBus.New())
+		cur := time.Now()
+		cbm.nowFn = func() time.Time { return cur }
+
+		var written []int64
+		createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _, value []byte, _ memd.SubdocDocFlag) error {
+			var v int64
+			_ = sonic.Unmarshal(value, &v)
+			written = append(written, v)
+			return nil
+		}
+		cbm.heartbeat()
+		cur = cur.Add(-time.Hour) // backward NTP jump
+		cbm.heartbeat()
+		cbm.heartbeat()
+		if len(written) != 3 || written[1] <= written[0] || written[2] <= written[1] {
+			t.Fatalf("expected strictly monotonic heartbeats across NTP step, got %v", written)
+		}
+	})
+
+	t.Run("heartbeat failures beyond upperWaitLimit and eviction publish fence", func(t *testing.T) {
+		bus := EventBus.New()
+		var fences atomic.Int32
+		_ = bus.Subscribe(helpers.MembershipFenceBusEventName, func() {
+			fences.Add(1)
+		})
+		cbm := newTestCBMembership(newFastMembershipConfig(), bus)
+		cur := time.Now()
+		cbm.nowFn = func() time.Time { return cur }
+		cbm.recordHeartbeatSuccess(cur)
+
+		createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _, _ []byte, _ memd.SubdocDocFlag) error {
+			return errors.New("kv partitioned")
+		}
+		cbm.heartbeat()
+		if fences.Load() != 0 {
+			t.Fatalf("should not fence before upperWaitLimit, got %d", fences.Load())
+		}
+		cur = cur.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
+		cbm.heartbeat()
+		cbm.heartbeat()
+		if fences.Load() != 1 || !cbm.forceRebalance.Load() {
+			t.Fatalf("expected single fence event and forceRebalance=true, got fences=%d force=%v", fences.Load(), cbm.forceRebalance.Load())
+		}
+
+		// Recovery resets heartbeatFenced.
+		createPathFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _, _ []byte, _ memd.SubdocDocFlag) error {
+			return nil
+		}
+		cbm.heartbeat()
+		if cbm.heartbeatFenced.Load() {
+			t.Fatal("expected heartbeatFenced cleared after successful heartbeat")
+		}
+	})
+
+	t.Run("fresh pod pruning dead peer sets barrierHasDeparture", func(t *testing.T) {
+		cfg := newFastMembershipConfig()
+		cfg.Dcp.Group.Membership.RebalanceDelay = 5 * time.Second
+		bus := EventBus.New()
+		cbm := newTestCBMembership(cfg, bus)
+		_ = bus.Subscribe(helpers.MembershipChangedBusEventName, cbm.membershipChangedListener)
+		cur := time.Now()
+		cbm.nowFn = func() time.Time { return cur }
+
+		raw, _ := sonic.Marshal(map[string]Instance{
+			"self":      {Type: _type, HeartbeatTime: cur.UnixNano(), ClusterJoinTime: 2, AssignmentStrategy: config.VBucketAssignmentConsistent},
+			"dead-peer": {Type: _type, HeartbeatTime: 1, ClusterJoinTime: 1, AssignmentStrategy: config.VBucketAssignmentConsistent},
+		})
+		getDocumentFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte) (*gocbcore.GetResult, error) {
+			return &gocbcore.GetResult{Value: raw, Cas: 1}, nil
+		}
+		deletePathsWithCasFn = func(_ context.Context, _ *gocbcore.Agent, _, _ string, _ []byte, _ []string, cas gocbcore.Cas) (gocbcore.Cas, error) {
+			return cas + 1, nil
+		}
+		cbm.monitor()
+		cur = cur.Add(upperWaitLimitDuration(cbm.membershipConfig) + time.Millisecond)
+		// Reset barrierMemberIDs to simulate first-time topology view where peer is pruned immediately.
+		cbm.barrierMu.Lock()
+		cbm.barrierMemberIDs = nil
+		cbm.barrierHasDeparture = false
+		cbm.barrierMu.Unlock()
+		cbm.monitor()
+		cbm.barrierMu.Lock()
+		hasDep := cbm.barrierHasDeparture
+		cbm.barrierMu.Unlock()
+		if !hasDep {
+			t.Fatal("expected barrierHasDeparture=true when fresh pod prunes dead peer")
+		}
+	})
 }

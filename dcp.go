@@ -140,10 +140,7 @@ type forceFullRebalanceMarker interface {
 	MarkForceFullRebalance()
 }
 
-func (s *dcp) membershipForceFullListener(model *membership.Model) {
-	if model == nil || !model.ForceFullRebalance {
-		return
-	}
+func (s *dcp) membershipFenceListener() {
 	s.mu.RLock()
 	st := s.stream
 	subscribed := s.membershipSubscribed
@@ -160,6 +157,13 @@ func (s *dcp) membershipForceFullListener(model *membership.Model) {
 			marker.MarkForceFullRebalance()
 		}
 	}
+}
+
+func (s *dcp) membershipForceFullListener(model *membership.Model) {
+	if model == nil || !model.ForceFullRebalance {
+		return
+	}
+	s.membershipFenceListener()
 }
 
 func (s *dcp) membershipChangedListener(model *membership.Model) {
@@ -417,13 +421,7 @@ func (s *dcp) Start() {
 		return
 	}
 
-	// Subscribe synchronously before optional services and st.Open() start so
-	// ForceFullRebalance flags are recorded in exact publication order and cannot
-	// be missed during st.Open() or overtaken by a subsequent non-forced async event.
-	if err := s.bus.Subscribe(helpers.MembershipChangedBusEventName, s.membershipForceFullListener); err != nil {
-		logger.Log.Error("error while subscribe to force full rebalance event", "error", err)
-		panic(err)
-	}
+	s.subscribeMembershipPreOpen()
 
 	s.startOptionalServices(st, vbd)
 
@@ -539,9 +537,26 @@ func (s *dcp) Close() {
 	<-closedCh
 }
 
+func (s *dcp) subscribeMembershipPreOpen() {
+	// Subscribe synchronously before optional services and st.Open() start so
+	// ForceFullRebalance flags and fence signals are recorded in exact publication order
+	// and cannot be missed during st.Open() or overtaken by a subsequent async event.
+	if err := s.bus.Subscribe(helpers.MembershipChangedBusEventName, s.membershipForceFullListener); err != nil {
+		logger.Log.Error("error while subscribe to force full rebalance event", "error", err)
+		panic(err)
+	}
+	if err := s.bus.Subscribe(helpers.MembershipFenceBusEventName, s.membershipFenceListener); err != nil {
+		logger.Log.Error("error while subscribe to membership fence event", "error", err)
+		panic(err)
+	}
+}
+
 func (s *dcp) unsubscribeMembershipListeners() {
 	if s.bus == nil {
 		return
+	}
+	if err := s.bus.Unsubscribe(helpers.MembershipFenceBusEventName, s.membershipFenceListener); err != nil {
+		logger.Log.Debug("membership fence unsubscribe skipped", "error", err)
 	}
 	if err := s.bus.Unsubscribe(helpers.MembershipChangedBusEventName, s.membershipForceFullListener); err != nil {
 		logger.Log.Debug("force rebalance unsubscribe skipped", "error", err)

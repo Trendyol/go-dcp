@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"sync"
@@ -236,6 +237,9 @@ type serviceDiscovery struct {
 	barrierReadyEpoch    uint64
 	selfReleasedEpoch    uint64
 	barrierDepartureAt   time.Time
+	nowFn                func() time.Time
+	leaderUnhealthySince time.Time
+	leaderFenced         bool
 	leaderEverAssigned   bool
 	barrierHasLegacy     bool
 	barrierHasDeparture  bool
@@ -413,16 +417,87 @@ func (s *serviceDiscovery) removeIfSame(name string, target *Service) {
 }
 
 func (s *serviceDiscovery) RemoveAll() {
-	var needToBeRemove []string
+	var names []string
 
 	s.services.Range(func(name string, _ *Service) bool {
-		needToBeRemove = append(needToBeRemove, name)
-
+		names = append(names, name)
 		return true
 	})
 
-	for _, name := range needToBeRemove {
-		s.Remove(name)
+	var toClose []*Service
+	for _, name := range names {
+		if svc, ok := s.services.DeleteIf(name, func(*Service) bool { return true }); ok && svc != nil && svc.Client != nil {
+			toClose = append(toClose, svc)
+		}
+	}
+	if len(toClose) == 0 {
+		return
+	}
+
+	sem := make(chan struct{}, min(len(toClose), maxBroadcastConcurrency))
+	var wg sync.WaitGroup
+	for _, svc := range toClose {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(target *Service) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			_ = target.Client.Close()
+		}(svc)
+	}
+	wg.Wait()
+}
+
+func (s *serviceDiscovery) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *serviceDiscovery) publishFence() {
+	if s.bus != nil {
+		s.bus.Publish(helpers.MembershipFenceBusEventName)
+	}
+}
+
+func (s *serviceDiscovery) leaderFenceThreshold() time.Duration {
+	threshold := s.monitorInterval
+	if s.config != nil && s.config.Dcp.Group.Membership.RebalanceDelay > 0 {
+		threshold += s.config.Dcp.Group.Membership.RebalanceDelay
+	}
+	return threshold
+}
+
+func (s *serviceDiscovery) resetLeaderHealthState() {
+	s.mu.Lock()
+	s.leaderUnhealthySince = time.Time{}
+	s.leaderFenced = false
+	s.mu.Unlock()
+}
+
+func (s *serviceDiscovery) recordLeaderHealthFailure(expectedLeader *Service) {
+	now := s.now()
+	threshold := s.leaderFenceThreshold()
+	shouldFence := false
+	s.mu.Lock()
+	if s.leaderService == expectedLeader && !s.amILeader.Load() {
+		if s.leaderUnhealthySince.IsZero() {
+			s.leaderUnhealthySince = now
+		}
+		if threshold > 0 && now.Sub(s.leaderUnhealthySince) >= threshold && !s.leaderFenced {
+			s.leaderFenced = true
+			shouldFence = true
+		}
+	}
+	s.mu.Unlock()
+	if shouldFence {
+		s.forceFullRebalance.Store(true)
+		logger.Log.Warn("leader unreachable beyond fence threshold, fencing checkpoints",
+			"leader", expectedLeader.Name,
+			"threshold", threshold,
+		)
+		s.publishFence()
 	}
 }
 
@@ -498,6 +573,11 @@ func (s *serviceDiscovery) BeLeader() {
 	s.leaderTerm.Add(1)
 	s.amILeader.Store(true)
 	s.regMu.Unlock()
+	s.mu.Lock()
+	s.leaderEverAssigned = true
+	s.leaderUnhealthySince = time.Time{}
+	s.leaderFenced = false
+	s.mu.Unlock()
 	s.rotateTermCtx()
 	s.rotateLeaderOpCtx()
 	// Give existing followers a brief window to reconnect/register after failover
@@ -521,6 +601,7 @@ func (s *serviceDiscovery) DontBeLeader() {
 	s.leaderGraceUntil.Store(nil)
 	if wasLeader {
 		s.forceFullRebalance.Store(true)
+		s.publishFence()
 	}
 	s.barrierMu.Lock()
 	s.barrierMemberKeys = nil
@@ -536,13 +617,17 @@ func (s *serviceDiscovery) AssignLeader(leaderService *Service) {
 	if leaderService != nil {
 		s.leaderEverAssigned = true
 	}
+	if oldLeader != leaderService {
+		s.leaderUnhealthySince = time.Time{}
+		s.leaderFenced = false
+	}
 	s.mu.Unlock()
 
 	if oldLeader != leaderService {
 		s.rotateLeaderOpCtx()
 	}
 	if leaderService != nil && oldLeader != leaderService {
-		s.resetFollowerSessionState(oldLeader != nil || hadLeaderBefore)
+		s.resetFollowerSessionStateIfLeader(leaderService, oldLeader != nil || hadLeaderBefore)
 	}
 	if oldLeader != nil && oldLeader != leaderService && oldLeader.Client != nil {
 		_ = oldLeader.Client.Close()
@@ -690,7 +775,11 @@ func (s *serviceDiscovery) checkLeaderHealthCtx(hbCtx context.Context) {
 	pingCtx, cancelPing := combineContexts(s.currentLeaderOpCtx(), hbCtx)
 	err := pingClient(pingCtx, leader.Client)
 	cancelPing()
-	if hbCtx.Err() != nil || err == nil {
+	if hbCtx.Err() != nil {
+		return
+	}
+	if err == nil {
+		s.resetLeaderHealthState()
 		return
 	}
 	// Skip reconnect if leadership already changed while Ping was in flight.
@@ -702,12 +791,15 @@ func (s *serviceDiscovery) checkLeaderHealthCtx(hbCtx context.Context) {
 		if hbCtx.Err() != nil {
 			return
 		}
+		s.recordLeaderHealthFailure(leader)
 		// Retain s.leaderService while still following this leader so subsequent
 		// heartbeat ticks keep retrying instead of permanently orphaning the follower.
 		logger.Log.Warn("failed to reconnect to leader, will retry on next heartbeat", "leader", leader.Name, "error", err)
 	} else if s.getLeader() != leader || s.amILeader.Load() {
 		// Leadership changed while Reconnect/Register was in flight; close stale client.
 		_ = leader.Client.Close()
+	} else {
+		s.resetLeaderHealthState()
 	}
 }
 
@@ -872,19 +964,32 @@ func (s *serviceDiscovery) maybeSatisfyLeaderBarrierLocked(epoch uint64) bool {
 }
 
 func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
+	s.broadcastBarrierReadyCtx(context.Background(), epoch)
+}
+
+func (s *serviceDiscovery) broadcastBarrierReadyCtx(ctx context.Context, epoch uint64) {
 	svcs := s.snapshotSortedServices()
 	if len(svcs) == 0 {
 		return
 	}
-	baseCtx := s.currentTermCtx()
+	baseCtx, cancelBase := combineContexts(s.currentTermCtx(), ctx)
+	defer cancelBase()
+	if baseCtx.Err() != nil {
+		return
+	}
 	sem := make(chan struct{}, min(len(svcs), maxBroadcastConcurrency))
 	var wg sync.WaitGroup
 	for _, svc := range svcs {
 		if svc == nil || svc.Client == nil {
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-baseCtx.Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(target *Service) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -912,9 +1017,8 @@ func (s *serviceDiscovery) updateLeaderTopology(
 	epoch uint64,
 	memberIDs []string,
 	expectedFollowers []string,
-	hasLegacy bool,
 ) (satisfied bool, applied bool) {
-	return s.updateLeaderTopologyWithKeys(term, epoch, memberIDs, nil, expectedFollowers, hasLegacy)
+	return s.updateLeaderTopologyWithKeys(term, epoch, memberIDs, nil, expectedFollowers, false)
 }
 
 func (s *serviceDiscovery) updateLeaderTopologyWithKeys(
@@ -980,7 +1084,8 @@ func (s *serviceDiscovery) onPeerReleased(peerName string, epoch uint64) {
 	s.barrierMu.Unlock()
 
 	if satisfied {
-		s.broadcastBarrierReady(epoch)
+		termCtx := s.currentTermCtx()
+		go s.broadcastBarrierReadyCtx(termCtx, epoch)
 	}
 }
 
@@ -1030,7 +1135,7 @@ func (s *serviceDiscovery) MarkReleased(ctx context.Context, epoch uint64) error
 		satisfied := s.maybeSatisfyLeaderBarrierLocked(epoch)
 		s.barrierMu.Unlock()
 		if satisfied {
-			s.broadcastBarrierReady(epoch)
+			s.broadcastBarrierReadyCtx(ctx, epoch)
 		}
 		return nil
 	}
@@ -1388,7 +1493,22 @@ func (s *serviceDiscovery) setFollowerSessionTopologyInfo(src Client, isSessionA
 	})
 }
 
-func (s *serviceDiscovery) setFollowerTopologyInfoFromLeaderName(senderName string, newInfo *membership.Model) bool {
+func ipMatches(expected, actual string) bool {
+	if expected == "" {
+		return true
+	}
+	if actual == "" {
+		return false
+	}
+	expIP := net.ParseIP(expected)
+	actIP := net.ParseIP(actual)
+	if expIP != nil && actIP != nil {
+		return expIP.Equal(actIP)
+	}
+	return expected == actual
+}
+
+func (s *serviceDiscovery) setFollowerTopologyInfoFromLeader(senderName, peerIP string, newInfo *membership.Model) bool {
 	if senderName == "" {
 		return false
 	}
@@ -1396,11 +1516,11 @@ func (s *serviceDiscovery) setFollowerTopologyInfoFromLeaderName(senderName stri
 		if s.amILeader.Load() {
 			return false
 		}
-		leader, everAssigned := s.getLeaderState()
-		if leader != nil {
-			return leader.Name == senderName
+		leader, _ := s.getLeaderState()
+		if leader == nil {
+			return false
 		}
-		return !everAssigned
+		return leader.Name == senderName && ipMatches(leader.IP, peerIP)
 	})
 }
 

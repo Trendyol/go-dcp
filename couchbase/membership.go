@@ -3,6 +3,7 @@ package couchbase
 import (
 	"context"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -49,6 +50,12 @@ type MembershipMetricProvider interface {
 	GetMetric() *MembershipMetric
 }
 
+type peerObservation struct {
+	observedAt      time.Time
+	heartbeatTime   int64
+	clusterJoinTime int64
+}
+
 type cbMembership struct {
 	client                 Client
 	bus                    EventBus.Bus
@@ -60,7 +67,13 @@ type cbMembership struct {
 	cancel                 context.CancelFunc
 	config                 *config.Dcp
 	info                   *membership.Model
+	nowFn                  func() time.Time
+	peerSeen               map[string]peerObservation
 	lastFullCheck          time.Time
+	earliestExpiry         time.Time
+	hbMu                   sync.Mutex
+	lastHeartbeatOK        time.Time
+	heartbeatFenced        atomic.Bool
 	scopeName              string
 	collectionName         string
 	lastActiveInstances    []Instance
@@ -69,7 +82,6 @@ type cbMembership struct {
 	heartbeatPath          []byte
 	releasedEpochPath      []byte
 	lastIndexCas           gocbcore.Cas
-	earliestExpiryNano     int64
 	lastPublishedJoinTime  int64
 	consecutiveSelfMissing int
 	pruneCasRetries        int
@@ -88,6 +100,7 @@ type cbMembership struct {
 	metricErrorPrune       atomic.Int64
 	metricErrorRegister    atomic.Int64
 	lastJoinTime           atomic.Int64
+	lastHeartbeatNano      atomic.Int64
 	registerGen            atomic.Uint64
 	registerMu             sync.Mutex
 	forceRebalance         atomic.Bool
@@ -194,12 +207,66 @@ func effectiveStartupDelay(rebalanceDelay, watchInterval time.Duration, hasPeers
 	return rebalanceDelay
 }
 
-func upperWaitLimitNanos(cfg *config.CouchbaseMembership) int64 {
-	return cfg.HeartbeatInterval.Nanoseconds() + cfg.HeartbeatToleranceDuration.Nanoseconds()
+func upperWaitLimitDuration(cfg *config.CouchbaseMembership) time.Duration {
+	if cfg == nil {
+		return defaultHeartbeatInterval
+	}
+	if cfg.HeartbeatInterval > time.Duration(math.MaxInt64)-cfg.HeartbeatToleranceDuration {
+		return time.Duration(math.MaxInt64)
+	}
+	return cfg.HeartbeatInterval + cfg.HeartbeatToleranceDuration
 }
 
-func isHeartbeatAliveAt(heartbeatTime, nowNano, upperWaitLimit int64) bool {
-	return nowNano-heartbeatTime < upperWaitLimit
+func nextMonotonicNano(counter *atomic.Int64, candidate int64) int64 {
+	for {
+		prev := counter.Load()
+		next := candidate
+		if next <= prev {
+			next = prev + 1
+		}
+		if counter.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func (h *cbMembership) now() time.Time {
+	if h.nowFn != nil {
+		return h.nowFn()
+	}
+	return time.Now()
+}
+
+func (h *cbMembership) recordHeartbeatSuccess(ts time.Time) {
+	h.hbMu.Lock()
+	h.lastHeartbeatOK = ts
+	h.hbMu.Unlock()
+	h.heartbeatFenced.Store(false)
+}
+
+func (h *cbMembership) publishFence() {
+	if h.bus != nil {
+		h.bus.Publish(helpers.MembershipFenceBusEventName)
+	}
+}
+
+func (h *cbMembership) maybeFenceOnHeartbeatFailure(now time.Time) {
+	h.hbMu.Lock()
+	lastOK := h.lastHeartbeatOK
+	h.hbMu.Unlock()
+	if lastOK.IsZero() {
+		return
+	}
+	if now.Sub(lastOK) >= upperWaitLimitDuration(h.membershipConfig) {
+		h.forceRebalance.Store(true)
+		if h.heartbeatFenced.CompareAndSwap(false, true) {
+			logger.Log.Warn("couchbase membership heartbeat elapsed beyond tolerance, fencing checkpoints",
+				"elapsed", now.Sub(lastOK),
+				"limit", upperWaitLimitDuration(h.membershipConfig),
+			)
+			h.publishFence()
+		}
+	}
 }
 
 func isBenignDeleteErr(err error) bool {
@@ -355,22 +422,17 @@ func (h *cbMembership) registerSelfLocked() error {
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
 
-	now := time.Now().UnixNano()
-	for {
-		prev := h.lastJoinTime.Load()
-		if now <= prev {
-			now = prev + 1
-		}
-		if h.lastJoinTime.CompareAndSwap(prev, now) {
-			break
-		}
-	}
+	nowTime := h.now()
+	floor := max(nowTime.UnixNano(), h.lastHeartbeatNano.Load())
+	now := nextMonotonicNano(&h.lastJoinTime, floor)
+	nextMonotonicNano(&h.lastHeartbeatNano, now-1)
 
 	if err := h.createIndex(ctx, now); err != nil {
 		h.incErrorIfActive(&h.metricErrorRegister)
 		logger.Log.Error("error register while create index", "error", err)
 		return err
 	}
+	h.recordHeartbeatSuccess(nowTime)
 	h.registerGen.Add(1)
 	return nil
 }
@@ -427,13 +489,25 @@ func (h *cbMembership) stageBarrierState(
 	markPublished bool,
 	wake bool,
 ) {
+	h.stageBarrierStateWithDeparture(instances, memberIDs, epoch, markPublished, wake, false)
+}
+
+func (h *cbMembership) stageBarrierStateWithDeparture(
+	instances []Instance,
+	memberIDs []string,
+	epoch uint64,
+	markPublished bool,
+	wake bool,
+	forceDeparture bool,
+) {
 	copied := slices.Clone(instances)
+	now := h.now()
 	h.barrierMu.Lock()
-	if h.barrierEpoch != epoch {
-		departed := membership.HasDepartedMember(h.barrierMemberIDs, memberIDs)
+	if h.barrierEpoch != epoch || forceDeparture {
+		departed := forceDeparture || membership.HasDepartedMember(h.barrierMemberIDs, memberIDs)
 		if departed {
 			h.barrierHasDeparture = true
-			h.barrierDepartureAt = time.Now()
+			h.barrierDepartureAt = now
 		} else if h.barrierHasDeparture {
 			// Preserve an active departure safety window across rapid replacement
 			// joins until RebalanceDelay has elapsed.
@@ -441,7 +515,7 @@ func (h *cbMembership) stageBarrierState(
 			if h.config != nil {
 				depWindow = h.config.Dcp.Group.Membership.RebalanceDelay
 			}
-			if depWindow <= 0 || time.Since(h.barrierDepartureAt) >= depWindow {
+			if depWindow <= 0 || now.Sub(h.barrierDepartureAt) >= depWindow {
 				h.barrierHasDeparture = false
 			}
 		}
@@ -626,10 +700,8 @@ func (h *cbMembership) heartbeat() {
 	defer cancel()
 
 	regGen := h.registerGen.Load()
-	nowNano := time.Now().UnixNano()
-	if prev := h.lastJoinTime.Load(); nowNano < prev {
-		nowNano = prev
-	}
+	nowTime := h.now()
+	nowNano := nextMonotonicNano(&h.lastHeartbeatNano, max(nowTime.UnixNano(), h.lastJoinTime.Load()))
 	var buf [24]byte
 	payload := strconv.AppendInt(buf[:0], nowNano, 10)
 
@@ -644,9 +716,10 @@ func (h *cbMembership) heartbeat() {
 	)
 	if err != nil {
 		if isCheckpointNotFoundErr(err) {
-			// Mark forced full rebalance BEFORE re-registering so a concurrent monitor()
-			// pass cannot observe our re-inserted entry without ForceFullRebalance set.
+			// Mark forced full rebalance and fence checkpoints BEFORE re-registering so a
+			// concurrent monitor() pass or periodic save cannot use stale pre-eviction offsets.
 			h.forceRebalance.Store(true)
+			h.publishFence()
 			registered, regErr := h.reregisterSelfIfGen(regGen)
 			if regErr != nil {
 				logger.Log.Error("error while re-registering couchbase membership", "error", regErr)
@@ -658,8 +731,10 @@ func (h *cbMembership) heartbeat() {
 		}
 		h.incErrorIfActive(&h.metricErrorHeartbeat)
 		logger.Log.Error("error while heartbeat", "error", err)
+		h.maybeFenceOnHeartbeatFailure(nowTime)
 		return
 	}
+	h.recordHeartbeatSuccess(nowTime)
 }
 
 func (h *cbMembership) hasOtherLivePeers() bool {
@@ -675,14 +750,23 @@ func (h *cbMembership) hasOtherLivePeers() bool {
 		return true
 	}
 	selfID := string(h.id)
-	nowNano := time.Now().UnixNano()
-	upperWaitLimit := upperWaitLimitNanos(h.membershipConfig)
+	now := h.now()
+	if h.peerSeen == nil {
+		h.peerSeen = make(map[string]peerObservation, len(all))
+	}
+	hasOther := false
 	for id, inst := range all {
-		if id != selfID && isHeartbeatAliveAt(inst.HeartbeatTime, nowNano, upperWaitLimit) {
-			return true
+		if id == selfID {
+			continue
+		}
+		hasOther = true
+		h.peerSeen[id] = peerObservation{
+			observedAt:      now,
+			heartbeatTime:   inst.HeartbeatTime,
+			clusterJoinTime: inst.ClusterJoinTime,
 		}
 	}
-	return false
+	return hasOther
 }
 
 func (h *cbMembership) startMonitor() {
@@ -734,7 +818,7 @@ func (h *cbMembership) startMonitor() {
 	}()
 }
 
-func (h *cbMembership) partitionInstances(all map[string]Instance, nowNano int64) ([]Instance, []string, int64) {
+func (h *cbMembership) partitionInstances(all map[string]Instance, now time.Time) ([]Instance, []string, time.Time) {
 	ids := make([]string, 0, len(all))
 	for k := range all {
 		ids = append(ids, k)
@@ -746,10 +830,19 @@ func (h *cbMembership) partitionInstances(all map[string]Instance, nowNano int64
 		return all[ids[i]].ClusterJoinTime < all[ids[j]].ClusterJoinTime
 	})
 
-	upperWaitLimit := upperWaitLimitNanos(h.membershipConfig)
+	if h.peerSeen == nil {
+		h.peerSeen = make(map[string]peerObservation, len(all))
+	}
+	for id := range h.peerSeen {
+		if _, ok := all[id]; !ok {
+			delete(h.peerSeen, id)
+		}
+	}
+
+	upperWaitLimit := upperWaitLimitDuration(h.membershipConfig)
 	filteredInstances := make([]Instance, 0, len(ids))
 	var deadIDs []string
-	var earliestExpiry int64
+	var earliestExpiry time.Time
 	selfID := string(h.id)
 
 	for _, id := range ids {
@@ -757,18 +850,30 @@ func (h *cbMembership) partitionInstances(all map[string]Instance, nowNano int64
 		copyID := id
 		instance.ID = &copyID
 
-		switch {
-		case isHeartbeatAliveAt(instance.HeartbeatTime, nowNano, upperWaitLimit):
-			filteredInstances = append(filteredInstances, instance)
-			exp := instance.HeartbeatTime + upperWaitLimit
-			if earliestExpiry == 0 || exp < earliestExpiry {
-				earliestExpiry = exp
-			}
-		case id == selfID:
+		if id == selfID {
 			// Never prune self on a local GC/scheduler pause; treat self as alive locally
 			// while heartbeat refreshes our timestamp in Couchbase.
 			filteredInstances = append(filteredInstances, instance)
-		default:
+			continue
+		}
+
+		obs, seen := h.peerSeen[id]
+		if !seen || obs.heartbeatTime != instance.HeartbeatTime || obs.clusterJoinTime != instance.ClusterJoinTime {
+			obs = peerObservation{
+				observedAt:      now,
+				heartbeatTime:   instance.HeartbeatTime,
+				clusterJoinTime: instance.ClusterJoinTime,
+			}
+			h.peerSeen[id] = obs
+		}
+
+		if now.Sub(obs.observedAt) < upperWaitLimit {
+			filteredInstances = append(filteredInstances, instance)
+			exp := obs.observedAt.Add(upperWaitLimit)
+			if earliestExpiry.IsZero() || exp.Before(earliestExpiry) {
+				earliestExpiry = exp
+			}
+		} else {
 			logger.Log.Info("instance is not alive", "id", id)
 			deadIDs = append(deadIDs, id)
 		}
@@ -804,6 +909,15 @@ func (h *cbMembership) waitPruneCasBackoff() bool {
 	}
 }
 
+func (h *cbMembership) canSkipMonitorFastPath(cas gocbcore.Cas, now time.Time) bool {
+	return h.getInfo() != nil &&
+		!h.forceRebalance.Load() &&
+		cas != 0 &&
+		cas == h.lastIndexCas &&
+		(h.earliestExpiry.IsZero() || now.Before(h.earliestExpiry)) &&
+		now.Sub(h.lastFullCheck) < effectiveMonitorInterval(h.membershipConfig)
+}
+
 func (h *cbMembership) monitor() {
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.membershipConfig.Timeout)
 	defer cancel()
@@ -816,15 +930,8 @@ func (h *cbMembership) monitor() {
 		return
 	}
 
-	now := time.Now()
-	nowNano := now.UnixNano()
-	fullCheckInterval := effectiveMonitorInterval(h.membershipConfig)
-	if h.getInfo() != nil &&
-		!h.forceRebalance.Load() &&
-		data.Cas != 0 &&
-		data.Cas == h.lastIndexCas &&
-		nowNano < h.earliestExpiryNano &&
-		now.Sub(h.lastFullCheck) < fullCheckInterval {
+	now := h.now()
+	if h.canSkipMonitorFastPath(data.Cas, now) {
 		return
 	}
 
@@ -835,23 +942,28 @@ func (h *cbMembership) monitor() {
 		return
 	}
 
-	filteredInstances, deadIDs, earliestExpiry := h.partitionInstances(all, nowNano)
+	filteredInstances, deadIDs, earliestExpiry := h.partitionInstances(all, now)
 
 	pruned, ok := h.pruneDeadInstances(ctx, deadIDs, data.Cas)
 	if !ok {
 		return
 	}
+	if pruned {
+		for _, id := range deadIDs {
+			delete(h.peerSeen, id)
+		}
+	}
 
 	if len(filteredInstances) == 0 {
 		h.lastIndexCas = 0
-		h.earliestExpiryNano = 0
-		h.stageBarrierState(nil, nil, 0, false, false)
-		h.rebalanceAtGen(filteredInstances, regGen)
+		h.earliestExpiry = time.Time{}
+		h.stageBarrierStateWithDeparture(nil, nil, 0, false, false, pruned)
+		h.rebalanceAtGen(filteredInstances, regGen, pruned)
 		return
 	}
 
 	h.lastFullCheck = now
-	h.earliestExpiryNano = earliestExpiry
+	h.earliestExpiry = earliestExpiry
 	if pruned {
 		h.lastIndexCas = 0
 	} else {
@@ -867,16 +979,16 @@ func (h *cbMembership) monitor() {
 	epoch := computeCBTopologyEpoch(effectiveStrategy, filteredInstances)
 
 	if h.isClusterChanged(filteredInstances) || h.getInfo() == nil || h.forceRebalance.Load() {
-		if h.rebalanceAtGen(filteredInstances, regGen) {
+		if h.rebalanceAtGen(filteredInstances, regGen, pruned) {
 			// Record departure timing on self-eviction without marking the unpublished
 			// epoch as published or waking WaitAllReleased(oldEpoch) early.
-			h.stageBarrierState(filteredInstances, memberIDs, epoch, false, false)
+			h.stageBarrierStateWithDeparture(filteredInstances, memberIDs, epoch, false, false, pruned)
 			h.lastIndexCas = 0
 		}
 		return
 	}
 	curInfo := h.getInfo()
-	h.stageBarrierState(filteredInstances, memberIDs, epoch, curInfo != nil && curInfo.Epoch == epoch, true)
+	h.stageBarrierStateWithDeparture(filteredInstances, memberIDs, epoch, curInfo != nil && curInfo.Epoch == epoch, true, pruned)
 }
 
 func (h *cbMembership) pruneDeadInstances(ctx context.Context, deadIDs []string, cas gocbcore.Cas) (bool, bool) {
@@ -910,10 +1022,10 @@ func (h *cbMembership) pruneDeadInstances(ctx context.Context, deadIDs []string,
 }
 
 func (h *cbMembership) rebalance(instances []Instance) {
-	h.rebalanceAtGen(instances, h.registerGen.Load())
+	h.rebalanceAtGen(instances, h.registerGen.Load(), false)
 }
 
-func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64) bool {
+func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64, prunedDead bool) bool {
 	selfOrder := 0
 	selfID := string(h.id)
 	var selfJoinTime int64
@@ -929,6 +1041,7 @@ func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64) bool 
 	if selfOrder == 0 {
 		logger.Log.Warn("cant find self in cluster, attempting re-registration", "self", selfID)
 		h.forceRebalance.Store(true)
+		h.publishFence()
 		registered, err := h.reregisterSelfIfGen(regGen)
 		if err != nil {
 			logger.Log.Error("error while re-registering self after eviction", "self", selfID, "error", err)
@@ -975,7 +1088,7 @@ func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64) bool 
 		// Stage barrier state before publishing so MarkReleased(newEpoch) sees it,
 		// then publish info + EventBus synchronously (delivering ForceFullRebalance)
 		// BEFORE marking publishedEpoch and waking WaitAllReleased(oldEpoch).
-		h.stageBarrierState(instances, memberIDs, epoch, false, false)
+		h.stageBarrierStateWithDeparture(instances, memberIDs, epoch, false, false, prunedDead)
 		h.setInfo(newInfo)
 		logger.Log.Debug(
 			"new info arrived for member",
@@ -987,7 +1100,7 @@ func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64) bool 
 		h.bus.Publish(helpers.MembershipChangedBusEventName, newInfo)
 		h.markBarrierEpochPublished(epoch)
 	} else {
-		h.stageBarrierState(instances, memberIDs, epoch, true, true)
+		h.stageBarrierStateWithDeparture(instances, memberIDs, epoch, true, true, prunedDead)
 	}
 
 	h.lastActiveInstances = instances

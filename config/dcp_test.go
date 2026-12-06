@@ -667,6 +667,11 @@ func TestConfig_ValidateAndHardening(t *testing.T) {
 	}
 
 	validTLS := &Dcp{
+		Dcp: ExternalDcp{
+			Group: DCPGroup{
+				Membership: DCPGroupMembership{Type: "kubernetesHa"},
+			},
+		},
 		LeaderElection: LeaderElection{
 			Enabled: true,
 			Config: map[string]string{
@@ -1298,5 +1303,85 @@ func TestValidate_RPCTLSClientAuthAndLeaderElectorOverflow(t *testing.T) {
 	overflow.ApplyDefaultsWithoutLogging()
 	if err := overflow.Validate(); err == nil {
 		t.Fatal("expected parseKubernetesLeaderElector to reject int64 duration overflow")
+	}
+
+	// RenewDeadline <= 1.2 * RetryPeriod (client-go JitterFactor) must be rejected.
+	jitter := Dcp{
+		Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: "kubernetesHa"}}},
+		LeaderElection: LeaderElection{
+			Enabled: true,
+			Type:    "kubernetes",
+			Config: map[string]string{
+				"leaseLockName":      "lock",
+				"leaseLockNamespace": "default",
+				"leaseDuration":      "10s",
+				"renewDeadline":      "1100ms",
+				"retryPeriod":        "1s",
+			},
+		},
+	}
+	jitter.ApplyDefaultsWithoutLogging()
+	if err := jitter.Validate(); err == nil {
+		t.Fatal("expected RenewDeadline <= 1.2*RetryPeriod to fail Validate")
+	}
+
+	// Membership / leaderElection / API compatibility mismatches.
+	mismatches := []struct {
+		name string
+		cfg  Dcp
+	}{
+		{
+			name: "kubernetesHa without leaderElection",
+			cfg:  Dcp{Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: "kubernetesHa"}}}},
+		},
+		{
+			name: "couchbase membership with leaderElection enabled",
+			cfg: Dcp{
+				Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: MembershipTypeCouchbase}}},
+				LeaderElection: LeaderElection{
+					Enabled: true,
+					Type:    "kubernetes",
+					Config:  map[string]string{"leaseLockName": "l", "leaseLockNamespace": "ns"},
+				},
+			},
+		},
+		{
+			name: "dynamic membership with api disabled",
+			cfg: Dcp{
+				API: API{Disabled: true},
+				Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: "dynamic"}}},
+			},
+		},
+		{
+			name: "api port colliding with rpc port",
+			cfg: Dcp{
+				API: API{Port: 9090},
+				Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{Type: "kubernetesHa"}}},
+				LeaderElection: LeaderElection{
+					Enabled: true,
+					Type:    "kubernetes",
+					RPC:     RPC{Port: 9090},
+					Config:  map[string]string{"leaseLockName": "l", "leaseLockNamespace": "ns"},
+				},
+			},
+		},
+		{
+			name: "couchbase membership heartbeat overflow",
+			cfg: Dcp{
+				Dcp: ExternalDcp{Group: DCPGroup{Membership: DCPGroupMembership{
+					Type: MembershipTypeCouchbase,
+					Config: map[string]string{
+						CouchbaseMembershipHeartbeatIntervalConfig:  "2562047h",
+						CouchbaseMembershipHeartbeatToleranceConfig: "100h",
+					},
+				}}},
+			},
+		},
+	}
+	for _, tc := range mismatches {
+		tc.cfg.ApplyDefaultsWithoutLogging()
+		if err := tc.cfg.Validate(); err == nil {
+			t.Fatalf("%s: expected Validate error", tc.name)
+		}
 	}
 }

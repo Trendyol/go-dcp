@@ -40,6 +40,9 @@ func ParseIdentityFromStr(str string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
+	if identity.IP == "" || identity.Name == "" {
+		return nil, errors.New("identity IP and Name are required")
+	}
 
 	return &identity, nil
 }

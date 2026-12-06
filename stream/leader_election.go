@@ -72,11 +72,14 @@ func (l *leaderElection) OnBecomeLeader() {
 }
 
 func (l *leaderElection) OnResignLeader() {
-	l.generation.Add(1)
+	gen := l.generation.Add(1)
 	l.cancelFollowerRetry()
 
 	l.newLeaderLock.Lock()
 	defer l.newLeaderLock.Unlock()
+	if l.generation.Load() != gen {
+		return
+	}
 
 	l.serviceDiscovery.DontBeLeader()
 	l.serviceDiscovery.RemoveAll()
@@ -140,6 +143,7 @@ func (l *leaderElection) connectAndRegisterFollower(ctx context.Context, leaderI
 	}
 
 	leaderService := servicediscovery.NewService(leaderClient, leaderIdentity.Name, leaderIdentity.ClusterJoinTime)
+	leaderService.IP = leaderIdentity.IP
 
 	l.newLeaderLock.Lock()
 	if l.isFollowerAttemptCanceled(ctx, gen) {

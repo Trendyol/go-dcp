@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -364,6 +365,22 @@ func (le *leaderElector) membershipChangedListener(model *membership.Model) {
 	}
 }
 
+func validateLeaderElectorConfig(cfg *config.KubernetesLeaderElector) error {
+	if cfg == nil {
+		return errors.New("kubernetes leader elector config is nil")
+	}
+	if cfg.LeaseDuration <= cfg.RenewDeadline {
+		return fmt.Errorf("leaseDuration (%s) must be greater than renewDeadline (%s)", cfg.LeaseDuration, cfg.RenewDeadline)
+	}
+	if float64(cfg.RenewDeadline) <= leaderelection.JitterFactor*float64(cfg.RetryPeriod) {
+		return fmt.Errorf(
+			"renewDeadline (%s) must be greater than retryPeriod*%.1f (%s)",
+			cfg.RenewDeadline, leaderelection.JitterFactor, cfg.RetryPeriod,
+		)
+	}
+	return nil
+}
+
 func NewLeaderElector(
 	client Client,
 	config *config.Dcp,
@@ -371,6 +388,11 @@ func NewLeaderElector(
 	handler leaderelector.Handler,
 	bus EventBus.Bus,
 ) leaderelector.LeaderElector {
+	leCfg := config.GetKubernetesLeaderElector()
+	if err := validateLeaderElectorConfig(leCfg); err != nil {
+		logger.Log.Error("invalid kubernetes leader elector config", "error", err)
+		panic(err)
+	}
 	labelCtx, labelCancel := context.WithCancel(context.Background())
 	labelStop := make(chan struct{})
 	labelDone := make(chan struct{})
@@ -378,7 +400,7 @@ func NewLeaderElector(
 		client:              client,
 		myIdentity:          myIdentity,
 		handler:             handler,
-		leaderElectorConfig: config.GetKubernetesLeaderElector(),
+		leaderElectorConfig: leCfg,
 		bus:                 bus,
 		labelCtx:            labelCtx,
 		labelCancel:         labelCancel,

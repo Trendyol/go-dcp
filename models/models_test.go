@@ -57,6 +57,15 @@ func TestIdentity(t *testing.T) {
 	if _, err := ParseIdentityFromStr("{bad"); err == nil {
 		t.Fatal("expected error for malformed identity JSON")
 	}
+	if _, err := ParseIdentityFromStr("null"); err == nil {
+		t.Fatal("expected error for null identity JSON")
+	}
+	if _, err := ParseIdentityFromStr("{}"); err == nil {
+		t.Fatal("expected error for empty object identity JSON")
+	}
+	if _, err := ParseIdentityFromStr(`{"IP":"10.0.0.1"}`); err == nil {
+		t.Fatal("expected error for identity missing Name")
+	}
 }
 
 func TestNewIdentityFromStr_PanicsOnInvalidJSON(t *testing.T) {

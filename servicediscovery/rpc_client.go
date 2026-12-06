@@ -141,7 +141,7 @@ func (c *client) deriveOpContext(baseCtx context.Context) (context.Context, cont
 func (c *client) resolveTransportCredentials() (credentials.TransportCredentials, error) {
 	if c.tlsConfig != nil {
 		cfg := c.tlsConfig.Clone()
-		if cfg.MinVersion == 0 {
+		if cfg.MinVersion < tls.VersionTLS12 {
 			cfg.MinVersion = tls.VersionTLS12
 		}
 		return credentials.NewTLS(cfg), nil
@@ -255,7 +255,11 @@ func (c *client) dialAndOpenStream(
 	conn, err := grpc.NewClient(
 		"passthrough:///"+connectAddress,
 		grpc.WithTransportCredentials(creds),
-		grpc.WithDefaultCallOptions(grpc.ForceCodecV2(sessionCodec{})),
+		grpc.WithDefaultCallOptions(
+			grpc.ForceCodecV2(sessionCodec{}),
+			grpc.MaxCallRecvMsgSize(maxRPCMessageBytes),
+			grpc.MaxCallSendMsgSize(maxRPCMessageBytes),
+		),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                clientKeepaliveTime,
 			Timeout:             clientKeepaliveTimeout,

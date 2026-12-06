@@ -102,7 +102,7 @@ func writeFileAtomic(target string, state map[uint16]*models.CheckpointDocument)
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil { //nolint:gosec // target is configured checkpoint path after symlink resolution
+	if err := os.Rename(tmpName, target); err != nil {
 		return err
 	}
 	cleanup = false

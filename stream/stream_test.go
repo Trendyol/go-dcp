@@ -4715,4 +4715,10 @@ func TestStream_Iteration1HardeningRegressions(t *testing.T) {
 	if offs != nil {
 		t.Fatalf("expected nil offsets on closed checkpoint.Load, got %v", offs)
 	}
+
+	// 9. typedEventPrefetchBytes charges cap(*snappyBuf) so oversized buffers cannot bypass budget.
+	bigBuf := make([]byte, 0, 256*1024)
+	if got := typedEventPrefetchBytes(10, 32, 0, &bigBuf); got < 256*1024 {
+		t.Fatalf("expected typedEventPrefetchBytes >= 256 KiB, got %d", got)
+	}
 }

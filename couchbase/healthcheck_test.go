@@ -284,3 +284,42 @@ func (m *mockClient) GetDcpAgentConfigSnapshot() (*gocbcore.ConfigSnapshot, erro
 func (m *mockClient) GetAgentQueues() []*models.AgentQueue {
 	panic("implement me")
 }
+
+type mockKVContextPinger struct {
+	mockClient
+	kvCalls atomic.Int32
+	kvErr   error
+}
+
+func (m *mockKVContextPinger) PingKVWithContext(_ context.Context) (*models.PingResult, error) {
+	m.kvCalls.Add(1)
+	if m.kvErr != nil {
+		return nil, m.kvErr
+	}
+	return &models.PingResult{}, nil
+}
+
+func TestHealthCheck_PrefersKVPingAndInvokesFailureHandler(t *testing.T) {
+	mc := &mockKVContextPinger{}
+	mc.PingFunc = func() (*models.PingResult, error) {
+		t.Fatal("expected PingKVWithContext to be called instead of full Ping")
+		return nil, nil
+	}
+	hc := NewHealthCheck(&config.HealthCheck{Interval: time.Hour}, mc).(*healthCheck)
+	hc.retryInterval = time.Millisecond
+	hc.performHealthCheck(context.Background())
+	if mc.kvCalls.Load() != 1 {
+		t.Fatalf("expected 1 KV ping, got %d", mc.kvCalls.Load())
+	}
+
+	wantErr := errors.New("kv unreachable")
+	mc.kvErr = wantErr
+	var handledErr error
+	hc.SetFailureHandler(func(err error) {
+		handledErr = err
+	})
+	hc.performHealthCheck(context.Background())
+	if !errors.Is(handledErr, wantErr) {
+		t.Fatalf("expected failure handler called with %v, got %v", wantErr, handledErr)
+	}
+}

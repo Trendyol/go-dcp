@@ -19,6 +19,7 @@ type healthCheck struct {
 	config        *config.HealthCheck
 	client        Client
 	cancelFunc    context.CancelFunc
+	onFailure     func(error)
 	retryInterval time.Duration
 	mu            sync.Mutex
 	wg            sync.WaitGroup
@@ -33,6 +34,14 @@ func NewHealthCheck(config *config.HealthCheck, client Client) HealthCheck {
 		client:        client,
 		retryInterval: time.Second,
 	}
+}
+
+// SetFailureHandler configures a callback invoked instead of panicking when
+// consecutive health checks fail.
+func (h *healthCheck) SetFailureHandler(fn func(error)) {
+	h.mu.Lock()
+	h.onFailure = fn
+	h.mu.Unlock()
 }
 
 func (h *healthCheck) Start() {
@@ -93,11 +102,27 @@ func (h *healthCheck) run(ctx context.Context) {
 	}
 }
 
+type kvContextPinger interface {
+	PingKVWithContext(ctx context.Context) (*models.PingResult, error)
+}
+
+type exportedContextPinger interface {
+	PingWithContext(ctx context.Context) (*models.PingResult, error)
+}
+
 type contextPinger interface {
 	pingWithContext(ctx context.Context) (*models.PingResult, error)
 }
 
 func (h *healthCheck) ping(ctx context.Context) (*models.PingResult, error) {
+	// Prefer KV-only pings so transient management API (:8091) hiccups do not
+	// terminate healthy DCP consumers.
+	if kvp, ok := h.client.(kvContextPinger); ok {
+		return kvp.PingKVWithContext(ctx)
+	}
+	if ep, ok := h.client.(exportedContextPinger); ok {
+		return ep.PingWithContext(ctx)
+	}
 	if cp, ok := h.client.(contextPinger); ok {
 		return cp.pingWithContext(ctx)
 	}
@@ -140,6 +165,13 @@ func (h *healthCheck) performHealthCheck(ctx context.Context) {
 			}
 		} else {
 			logger.Log.Error("health check failed", "attempts", maxRetries, "error", err)
+			h.mu.Lock()
+			handler := h.onFailure
+			h.mu.Unlock()
+			if handler != nil {
+				handler(err)
+				return
+			}
 			panic(err)
 		}
 	}

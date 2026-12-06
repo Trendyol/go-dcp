@@ -861,4 +861,61 @@ func TestCollectionRegistry_OutOfOrderScopeActivationSplitWatermarksAndTTL(t *te
 	if got := reg.ResolveScope(33); got != "analytics" {
 		t.Fatalf("expected scope 33 live despite collection tombstone watermark 100, got %q", got)
 	}
+
+	// 4. Single-scope fallback (manifest=nil) does not mis-match _default (scopeID=0) for non-default scope.
+	regNoMan, err := NewCollectionRegistry(&config.Dcp{ScopeName: "app", CollectionNames: []string{"orders"}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regNoMan.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 2, ScopeID: 0, CollectionID: 8, Key: []byte("orders")},
+	})
+	if len(regNoMan.ActiveFilter().CollectionIDs) != 0 {
+		t.Fatalf("expected _default collection 8 ignored for target scope 'app', got %v", regNoMan.ActiveFilter().CollectionIDs)
+	}
+
+	// 5. Out-of-order ApplyCollectionModified preserves MaxTTL across late ApplyCollectionCreated.
+	regTTL, _ := NewCollectionRegistry(&config.Dcp{ScopeName: config.WildcardScopeName}, nil, nil)
+	regTTL.RegisterCollectionMeta(0, 12, "c", 30, 10)
+	regTTL.ApplyCollectionModified(models.DcpCollectionModification{
+		DcpCollectionModification: &gocbcore.DcpCollectionModification{ManifestUID: 11, CollectionID: 12, Ttl: 300},
+	})
+	regTTL.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 10, ScopeID: 0, CollectionID: 12, Key: []byte("c"), Ttl: 30},
+	})
+	if regTTL.collections[12].MaxTTL != 300 {
+		t.Fatalf("expected MaxTTL=300 preserved across late ApplyCollectionCreated, got %d", regTTL.collections[12].MaxTTL)
+	}
+	// Also when ApplyCollectionModified arrives before RegisterCollectionMeta/ApplyCollectionCreated.
+	regTTL.ApplyCollectionModified(models.DcpCollectionModification{
+		DcpCollectionModification: &gocbcore.DcpCollectionModification{ManifestUID: 15, CollectionID: 13, Ttl: 450},
+	})
+	regTTL.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 14, ScopeID: 0, CollectionID: 13, Key: []byte("d"), Ttl: 15},
+	})
+	if regTTL.collections[13].MaxTTL != 450 {
+		t.Fatalf("expected pending MaxTTL=450 applied on ApplyCollectionCreated, got %d", regTTL.collections[13].MaxTTL)
+	}
+
+	// 6. Tombstone authority UID prevents deleted-scope collection resurrection after scope tombstone eviction.
+	regEv, _ := NewCollectionRegistry(&config.Dcp{ScopeName: config.WildcardScopeName}, nil, nil)
+	regEv.evictedScopeTombstoneMaxUID = 30
+	regEv.RegisterScopeName(5, "app", 20)
+	regEv.ApplyScopeDeleted(models.DcpScopeDeletion{DcpScopeDeletion: &gocbcore.DcpScopeDeletion{ManifestUID: 25, ScopeID: 5}})
+	regEv.ApplyCollectionCreated(models.DcpCollectionCreation{
+		DcpCollectionCreation: &gocbcore.DcpCollectionCreation{ManifestUID: 22, ScopeID: 5, CollectionID: 11, Key: []byte("items")},
+	})
+	if _, live := regEv.collections[11]; live {
+		t.Fatal("expected collection 11 in deleted historical scope 5 not to resurrect")
+	}
+
+	// 7. Single-UID large batch does not advance evictedBelowManifestUID onto active batch UID.
+	regBatch, _ := NewCollectionRegistry(&config.Dcp{ScopeName: config.WildcardScopeName}, nil, nil)
+	for i := uint32(1); i <= maxSeenSystemEvents; i++ {
+		regBatch.recordManifestLocked(50, systemEventKey{manifestUID: 50, collectionID: i, kind: sysEventCollectionCreated})
+	}
+	regBatch.recordManifestLocked(51, systemEventKey{manifestUID: 51, collectionID: 99999, kind: sysEventCollectionCreated})
+	if !regBatch.recordManifestLocked(50, systemEventKey{manifestUID: 50, collectionID: maxSeenSystemEvents + 1, kind: sysEventCollectionCreated}) {
+		t.Fatal("expected unseen event at batch ManifestUID=50 not to be suppressed")
+	}
 }

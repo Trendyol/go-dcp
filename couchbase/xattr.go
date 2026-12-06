@@ -21,12 +21,10 @@ var (
 	errMalformedXattrHeader = errors.New("malformed xattr section header")
 	errMalformedXattrEntry  = errors.New("malformed xattr key-value entry")
 
-	snappyBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, 4096)
-			return &buf
-		},
-	}
+	// snappyBufClassCaps partitions pooled Snappy decode buffers by size class so
+	// small compressed documents do not pin 256 KiB backing arrays in prefetch queues.
+	snappyBufClassCaps = [...]int{512, 4 * 1024, 16 * 1024, 64 * 1024, maxPooledSnappyBufCap}
+	snappyBufPools     [len(snappyBufClassCaps)]sync.Pool
 
 	xattrKeySync     = []byte("_sync")
 	xattrKeyTxn      = []byte("_txn")
@@ -35,24 +33,50 @@ var (
 	xattrKeyDocument = []byte("$document")
 )
 
-// AcquireSnappyBuffer returns a pooled scratch buffer for Snappy decompression.
-func AcquireSnappyBuffer() *[]byte {
-	buf, _ := snappyBufPool.Get().(*[]byte)
-	if buf == nil {
-		b := make([]byte, 0, 4096)
-		return &b
+func snappyPoolIndexForSize(size int) int {
+	for i, classCap := range snappyBufClassCaps {
+		if size <= classCap {
+			return i
+		}
 	}
-	return buf
+	return -1
 }
 
-// ReleaseSnappyBuffer returns a Snappy scratch buffer to the pool if within the
-// maximum pooled capacity.
+// AcquireSnappyBuffer returns a pooled 4 KiB scratch buffer for Snappy decompression.
+func AcquireSnappyBuffer() *[]byte {
+	return AcquireSnappyBufferForSize(4 * 1024)
+}
+
+// AcquireSnappyBufferForSize returns a pooled scratch buffer sized to the smallest
+// bucket fitting decodedSize (or a fresh slice when decodedSize exceeds the max pool cap).
+func AcquireSnappyBufferForSize(decodedSize int) *[]byte {
+	if decodedSize <= 0 {
+		decodedSize = snappyBufClassCaps[0]
+	}
+	idx := snappyPoolIndexForSize(decodedSize)
+	if idx < 0 {
+		b := make([]byte, 0, min(decodedSize, maxDecodedDcpPayloadSize))
+		return &b
+	}
+	if buf, ok := snappyBufPools[idx].Get().(*[]byte); ok && buf != nil {
+		return buf
+	}
+	b := make([]byte, 0, snappyBufClassCaps[idx])
+	return &b
+}
+
+// ReleaseSnappyBuffer returns a Snappy scratch buffer to the matching size-class
+// pool if within the maximum pooled capacity.
 func ReleaseSnappyBuffer(buf *[]byte) {
-	if buf == nil || cap(*buf) > maxPooledSnappyBufCap {
+	if buf == nil || cap(*buf) == 0 || cap(*buf) > maxPooledSnappyBufCap {
+		return
+	}
+	idx := snappyPoolIndexForSize(cap(*buf))
+	if idx < 0 {
 		return
 	}
 	*buf = (*buf)[:0]
-	snappyBufPool.Put(buf)
+	snappyBufPools[idx].Put(buf)
 }
 
 func internXattrKey(b []byte) string {
@@ -108,6 +132,20 @@ func validateSnappyDecodedLen(payload []byte) error {
 	return nil
 }
 
+// isDcpXATTROnly reports whether data is an already-uncompressed XATTR-only DCP
+// payload whose DatatypeFlagCompressed bit was erroneously left set (MB-74199).
+func isDcpXATTROnly(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	totalLen := binary.BigEndian.Uint32(data[:4])
+	if uint64(4)+uint64(totalLen) != uint64(len(data)) {
+		return false
+	}
+	_, rawBody, err := splitAndValidateXattrs(data)
+	return err == nil && len(rawBody) == 0
+}
+
 func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, uint8, error) {
 	isCompressed := (datatype & uint8(memd.DatatypeFlagCompressed)) != 0
 	hasXattrs := (datatype & uint8(memd.DatatypeFlagXattrs)) != 0
@@ -118,17 +156,21 @@ func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, 
 
 	outDatatype := datatype
 	payload := value
+	decompressed := false
 
 	if isCompressed && len(payload) > 0 {
-		if err := validateSnappyDecodedLen(payload); err != nil {
-			return value, nil, datatype, fmt.Errorf("snappy decode dcp payload: %w", err)
-		}
-		decoded, err := snappy.Decode(nil, payload)
+		decoded, err := decompressSnappyPayload(payload)
 		if err != nil {
-			return value, nil, datatype, fmt.Errorf("snappy decode dcp payload: %w", err)
+			if hasXattrs && isDcpXATTROnly(payload) {
+				outDatatype &^= uint8(memd.DatatypeFlagCompressed)
+			} else {
+				return value, nil, datatype, err
+			}
+		} else {
+			payload = decoded
+			decompressed = true
+			outDatatype &^= uint8(memd.DatatypeFlagCompressed)
 		}
-		payload = decoded
-		outDatatype &^= uint8(memd.DatatypeFlagCompressed)
 	}
 
 	if !hasXattrs {
@@ -142,13 +184,35 @@ func decodeDcpPayload(value []byte, datatype uint8) ([]byte, map[string][]byte, 
 
 	// When Snappy already allocated a fresh buffer, sub-slicing avoids a second copy
 	// while still never aliasing the caller's original input slice.
-	xattrs, body, err := parseXattrs(payload, !isCompressed)
+	xattrs, body, err := parseXattrs(payload, !decompressed)
 	if err != nil {
 		return value, nil, datatype, err
 	}
 
 	outDatatype &^= uint8(memd.DatatypeFlagXattrs)
 	return body, xattrs, outDatatype, nil
+}
+
+func decompressSnappyPayload(payload []byte) ([]byte, error) {
+	if err := validateSnappyDecodedLen(payload); err != nil {
+		return nil, fmt.Errorf("snappy decode dcp payload: %w", err)
+	}
+	decoded, err := snappy.Decode(nil, payload)
+	if err != nil {
+		return nil, fmt.Errorf("snappy decode dcp payload: %w", err)
+	}
+	return decoded, nil
+}
+
+func decompressSnappyPayloadInto(dst, payload []byte) ([]byte, error) {
+	if err := validateSnappyDecodedLen(payload); err != nil {
+		return nil, fmt.Errorf("snappy decode dcp payload: %w", err)
+	}
+	decoded, err := snappy.Decode(dst[:cap(dst)], payload)
+	if err != nil {
+		return nil, fmt.Errorf("snappy decode dcp payload: %w", err)
+	}
+	return decoded, nil
 }
 
 // decodeDcpPayloadZeroCopy decodes Snappy compression into dst (reusing its capacity
@@ -172,21 +236,23 @@ func decodeDcpPayloadZeroCopy(
 	usedBuf = dst
 
 	if isCompressed && len(payload) > 0 {
-		if lenErr := validateSnappyDecodedLen(payload); lenErr != nil {
-			return value, nil, datatype, dst, false, fmt.Errorf("snappy decode dcp payload: %w", lenErr)
-		}
-		decoded, decErr := snappy.Decode(dst[:cap(dst)], payload)
+		decoded, decErr := decompressSnappyPayloadInto(dst, payload)
 		if decErr != nil {
-			return value, nil, datatype, dst, false, fmt.Errorf("snappy decode dcp payload: %w", decErr)
+			if hasXattrs && isDcpXATTROnly(payload) {
+				outDatatype &^= uint8(memd.DatatypeFlagCompressed)
+			} else {
+				return value, nil, datatype, dst, false, decErr
+			}
+		} else {
+			payload = decoded
+			usedBuf = decoded
+			usedCompression = true
+			outDatatype &^= uint8(memd.DatatypeFlagCompressed)
 		}
-		payload = decoded
-		usedBuf = decoded
-		usedCompression = true
-		outDatatype &^= uint8(memd.DatatypeFlagCompressed)
 	}
 
 	if !hasXattrs {
-		return payload, nil, outDatatype, usedBuf, usedCompression, nil
+		return payload[:len(payload):len(payload)], nil, outDatatype, usedBuf, usedCompression, nil
 	}
 
 	if len(payload) == 0 {

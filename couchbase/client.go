@@ -27,6 +27,7 @@ import (
 	"github.com/couchbase/gocbcore/v10/memd"
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -154,6 +155,9 @@ type client struct {
 	failoverLogRetryDelay time.Duration
 	agentMu               sync.RWMutex
 	registryMu            sync.RWMutex
+	connectEpoch          uint64
+	dcpConnectEpoch       uint64
+	rollbackSeqNoGroup    singleflight.Group
 	streamRollbacks       atomic.Int64
 }
 
@@ -337,26 +341,39 @@ func (s *client) getDcpAgent() *gocbcore.DCPAgent {
 	return dcpAgent
 }
 
-func CreateTLSRootCaProvider(rootCAPath string) func() *x509.CertPool {
+func createTLSRootCaProviderErr(rootCAPath string) (func() *x509.CertPool, error) {
 	cert, err := os.ReadFile(os.ExpandEnv(rootCAPath))
 	if err != nil {
 		logger.Log.Error("error while reading cert file", "error", err)
-		panic(err)
+		return nil, err
 	}
 
 	certPool := x509.NewCertPool()
 	if !certPool.AppendCertsFromPEM(cert) {
 		err = errors.New("failed to append root CA certificate from PEM")
 		logger.Log.Error("error while parsing cert file", "error", err)
-		panic(err)
+		return nil, err
 	}
 
 	return func() *x509.CertPool {
 		return certPool
-	}
+	}, nil
 }
 
-func CreateSecurityConfig(username string, password string, secureConnection bool, rootCAPath string) gocbcore.SecurityConfig {
+func CreateTLSRootCaProvider(rootCAPath string) func() *x509.CertPool {
+	provider, err := createTLSRootCaProviderErr(rootCAPath)
+	if err != nil {
+		panic(err)
+	}
+	return provider
+}
+
+func createSecurityConfigErr(
+	username, password string,
+	secureConnection bool,
+	rootCAPath string,
+	noTLSSeedNode bool,
+) (gocbcore.SecurityConfig, error) {
 	securityConfig := gocbcore.SecurityConfig{
 		Auth: gocbcore.PasswordAuthProvider{
 			Username: username,
@@ -366,24 +383,44 @@ func CreateSecurityConfig(username string, password string, secureConnection boo
 
 	if secureConnection {
 		securityConfig.UseTLS = true
+		securityConfig.NoTLSSeedNode = noTLSSeedNode
 		if rootCAPath != "" {
-			securityConfig.TLSRootCAProvider = CreateTLSRootCaProvider(rootCAPath)
+			provider, err := createTLSRootCaProviderErr(rootCAPath)
+			if err != nil {
+				return gocbcore.SecurityConfig{}, err
+			}
+			securityConfig.TLSRootCAProvider = provider
 		}
 	}
 
-	return securityConfig
+	return securityConfig, nil
+}
+
+func CreateSecurityConfig(username string, password string, secureConnection bool, rootCAPath string) gocbcore.SecurityConfig {
+	cfg, err := createSecurityConfigErr(username, password, secureConnection, rootCAPath, false)
+	if err != nil {
+		panic(err)
+	}
+	return cfg
 }
 
 func CreateAgent(httpAddresses []string, bucketName string,
 	username string, password string, secureConnection bool, rootCAPath string,
 	maxQueueSize int, poolSize int, connectionBufferSize uint, connectionTimeout time.Duration,
 ) (*gocbcore.Agent, error) {
-	seedCfg, useTLS := resolveSeedConfigWithTLS(httpAddresses, secureConnection)
+	seedCfg, useTLS, noTLSSeedNode, err := resolveSeedConfigWithTLSErr(httpAddresses, secureConnection)
+	if err != nil {
+		return nil, err
+	}
+	securityCfg, err := createSecurityConfigErr(username, password, useTLS, rootCAPath, noTLSSeedNode)
+	if err != nil {
+		return nil, err
+	}
 	agent, err := gocbcore.CreateAgent(
 		&gocbcore.AgentConfig{
 			BucketName:     bucketName,
 			SeedConfig:     seedCfg,
-			SecurityConfig: CreateSecurityConfig(username, password, useTLS, rootCAPath),
+			SecurityConfig: securityCfg,
 			CompressionConfig: gocbcore.CompressionConfig{
 				Enabled: true,
 			},
@@ -473,6 +510,37 @@ func sanitizeHostsForLog(hosts []string) []string {
 	return sanitized
 }
 
+func splitSchemelessHosts(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	if len(parts) == 0 {
+		return []string{raw}
+	}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return []string{raw}
+	}
+	return out
+}
+
+func isTLSPortHost(entry string) (int, bool) {
+	_, portStr, err := net.SplitHostPort(entry)
+	if err != nil {
+		return 0, false
+	}
+	port, pErr := strconv.Atoi(portStr)
+	if pErr != nil {
+		return 0, false
+	}
+	return port, port == connstr.DefaultSslHttpPort || port == connstr.DefaultSslMemdPort
+}
+
 func hostsRequireTLS(hosts []string) bool {
 	for _, h := range hosts {
 		trimmed := strings.TrimSpace(h)
@@ -483,15 +551,37 @@ func hostsRequireTLS(hosts []string) bool {
 			return true
 		}
 		if !strings.Contains(trimmed, "://") {
-			if _, portStr, err := net.SplitHostPort(trimmed); err == nil {
-				if port, pErr := strconv.Atoi(portStr); pErr == nil &&
-					(port == connstr.DefaultSslHttpPort || port == connstr.DefaultSslMemdPort) {
+			for _, part := range splitSchemelessHosts(trimmed) {
+				if _, isTLS := isTLSPortHost(part); isTLS {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+func normalizeSchemelessHost(trimmed string) (string, bool) {
+	parts := splitSchemelessHosts(trimmed)
+	hasSSLHttp := false
+	hasSSLMemd := false
+	for _, part := range parts {
+		if port, isTLS := isTLSPortHost(part); isTLS {
+			switch port {
+			case connstr.DefaultSslHttpPort:
+				hasSSLHttp = true
+			case connstr.DefaultSslMemdPort:
+				hasSSLMemd = true
+			}
+		}
+	}
+	if hasSSLHttp && !hasSSLMemd {
+		return "http://" + trimmed, true
+	}
+	if hasSSLMemd && !hasSSLHttp {
+		return "couchbases://" + trimmed, true
+	}
+	return trimmed, hasSSLHttp || hasSSLMemd
 }
 
 func normalizeHostForSeed(host string, secureConnection bool) (string, bool) {
@@ -504,44 +594,26 @@ func normalizeHostForSeed(host string, secureConnection bool) (string, bool) {
 		// upgrade to DefaultSslHttpPort (18091) instead of MemdHosts.
 		return "http://" + trimmed[len("https://"):], true
 	case secureConnection && strings.HasPrefix(lower, "couchbase://"):
-		if parsed, err := connstr.Parse(trimmed); err == nil {
-			hasExplicitPort := false
-			for _, addr := range parsed.Addresses {
-				if addr.Port != -1 {
-					hasExplicitPort = true
-					break
-				}
-			}
-			if !hasExplicitPort {
-				return "couchbases://" + trimmed[len("couchbase://"):], true
-			}
+		if parsed, err := connstr.Parse(trimmed); err == nil && !hasAnyExplicitPort(parsed.Addresses) {
+			return "couchbases://" + trimmed[len("couchbase://"):], true
 		}
 	case secureConnection && strings.HasPrefix(lower, "http://"):
-		if parsed, err := connstr.Parse(trimmed); err == nil {
-			hasExplicitPort := false
-			for _, addr := range parsed.Addresses {
-				if addr.Port != -1 {
-					hasExplicitPort = true
-					break
-				}
-			}
-			if !hasExplicitPort {
-				return "couchbases://" + trimmed[len("http://"):], true
-			}
+		if parsed, err := connstr.Parse(trimmed); err == nil && !hasAnyExplicitPort(parsed.Addresses) {
+			return "couchbases://" + trimmed[len("http://"):], true
 		}
 	case !strings.Contains(trimmed, "://"):
-		if _, portStr, err := net.SplitHostPort(trimmed); err == nil {
-			if port, pErr := strconv.Atoi(portStr); pErr == nil {
-				if port == connstr.DefaultSslHttpPort {
-					return "http://" + trimmed, true
-				}
-				if port == connstr.DefaultSslMemdPort {
-					return "couchbases://" + trimmed, true
-				}
-			}
-		}
+		return normalizeSchemelessHost(trimmed)
 	}
 	return trimmed, false
+}
+
+func hasAnyExplicitPort(addrs []connstr.Address) bool {
+	for _, addr := range addrs {
+		if addr.Port != -1 {
+			return true
+		}
+	}
+	return false
 }
 
 type seedHostPort struct {
@@ -592,11 +664,12 @@ func appendResolvedSeedAddrs(
 	}
 }
 
-func resolveSeedConfigWithTLS(hosts []string, secureConnection bool) (gocbcore.SeedConfig, bool) {
+func resolveSeedConfigWithTLSErr(hosts []string, secureConnection bool) (gocbcore.SeedConfig, bool, bool, error) {
 	seedCfg := gocbcore.SeedConfig{
 		HTTPAddrs: make([]string, 0, len(hosts)),
 	}
 	effectiveTLS := secureConnection || hostsRequireTLS(hosts)
+	noTLSSeedNode := false
 	for _, rawHost := range hosts {
 		host, hostWantsTLS := normalizeHostForSeed(rawHost, effectiveTLS)
 		if hostWantsTLS {
@@ -606,17 +679,20 @@ func resolveSeedConfigWithTLS(hosts []string, secureConnection bool) (gocbcore.S
 		if err != nil {
 			wrappedErr := fmt.Errorf("%s: %w", sanitizeHostForLog(rawHost), err)
 			logger.Log.Error("error while parsing connection string", "error", wrappedErr)
-			panic(wrappedErr)
+			return gocbcore.SeedConfig{}, false, false, wrappedErr
 		}
 
 		out, err := resolveConnStr(parsedConnStr)
 		if err != nil {
 			wrappedErr := fmt.Errorf("%s: %w", sanitizeHostForLog(parsedConnStr.String()), err)
 			logger.Log.Error("error while resolving connection string", "error", wrappedErr)
-			panic(wrappedErr)
+			return gocbcore.SeedConfig{}, false, false, wrappedErr
 		}
 		if out.UseSsl {
 			effectiveTLS = true
+		}
+		if out.NSServerHost != nil {
+			noTLSSeedNode = true
 		}
 
 		if out.SrvRecord != nil && seedCfg.SRVRecord == nil {
@@ -631,7 +707,15 @@ func resolveSeedConfigWithTLS(hosts []string, secureConnection bool) (gocbcore.S
 		appendResolvedSeedAddrs(&seedCfg, out, explicitPortByHost, effectiveTLS)
 	}
 
-	return seedCfg, effectiveTLS
+	return seedCfg, effectiveTLS, noTLSSeedNode, nil
+}
+
+func resolveSeedConfigWithTLS(hosts []string, secureConnection bool) (gocbcore.SeedConfig, bool) {
+	seedCfg, useTLS, _, err := resolveSeedConfigWithTLSErr(hosts, secureConnection)
+	if err != nil {
+		panic(err)
+	}
+	return seedCfg, useTLS
 }
 
 func resolveSeedConfig(hosts []string, secureConnection bool) gocbcore.SeedConfig {
@@ -662,6 +746,11 @@ func (s *client) canReuseSourceAgentForMetadata(metaCfg *config.CouchbaseMetadat
 }
 
 func (s *client) Connect() error {
+	s.agentMu.Lock()
+	s.connectEpoch++
+	myEpoch := s.connectEpoch
+	s.agentMu.Unlock()
+
 	connectionBufferSize := uint(helpers.ResolveUnionIntOrStringValue(s.config.ConnectionBufferSize))
 	connectionTimeout := s.config.ConnectionTimeout
 
@@ -702,6 +791,11 @@ func (s *client) Connect() error {
 	}
 
 	s.agentMu.Lock()
+	if s.connectEpoch != myEpoch {
+		s.agentMu.Unlock()
+		closeReplacedAgents(agent, metaAgent)
+		return gocbcore.ErrShutdown
+	}
 	oldAgent, oldMetaAgent := s.agent, s.metaAgent
 	s.agent = agent
 	s.metaAgent = metaAgent
@@ -756,6 +850,7 @@ func (s *client) createMetadataAgent(
 
 func (s *client) Close() {
 	s.agentMu.Lock()
+	s.connectEpoch++
 	agent, metaAgent := s.agent, s.metaAgent
 	s.agent = nil
 	s.metaAgent = nil
@@ -794,14 +889,28 @@ func (s *client) DcpConnect(useExpiryOpcode bool, useChangeStreams bool) error {
 }
 
 func (s *client) DcpConnectWithOptions(opts DcpConnectOptions) error {
-	seedCfg, useTLS := resolveSeedConfigWithTLS(s.config.Hosts, s.config.SecureConnection)
+	s.agentMu.Lock()
+	s.dcpConnectEpoch++
+	myEpoch := s.dcpConnectEpoch
+	s.agentMu.Unlock()
+
+	seedCfg, useTLS, noTLSSeedNode, err := resolveSeedConfigWithTLSErr(s.config.Hosts, s.config.SecureConnection)
+	if err != nil {
+		return err
+	}
+	securityCfg, err := createSecurityConfigErr(s.config.Username, s.config.Password, useTLS, s.config.RootCAPath, noTLSSeedNode)
+	if err != nil {
+		return err
+	}
 	agentConfig := &gocbcore.DCPAgentConfig{
 		BucketName:     s.config.BucketName,
 		SeedConfig:     seedCfg,
-		SecurityConfig: CreateSecurityConfig(s.config.Username, s.config.Password, useTLS, s.config.RootCAPath),
+		SecurityConfig: securityCfg,
+		// Keep DisableDecompression=false: gocbcore only force-decompresses GetClusterConfig
+		// and NotMyVBucket when DisableDecompression=true, which leaves GetErrorMap, XERROR,
+		// GetAllVBSeqnos, and failover-log responses compressed under FeatureSnappyEverywhere.
 		CompressionConfig: gocbcore.CompressionConfig{
-			Enabled:              !s.config.Dcp.Config.DisableCompression,
-			DisableDecompression: true,
+			Enabled: !s.config.Dcp.Config.DisableCompression,
 		},
 		DCPConfig: gocbcore.DCPConfig{
 			BufferSize:       helpers.ResolveUnionIntOrStringValue(s.config.Dcp.BufferSize),
@@ -853,6 +962,11 @@ func (s *client) DcpConnectWithOptions(opts DcpConnectOptions) error {
 	}
 
 	s.agentMu.Lock()
+	if s.dcpConnectEpoch != myEpoch {
+		s.agentMu.Unlock()
+		_ = dcpClient.Close()
+		return gocbcore.ErrShutdown
+	}
 	oldDcpAgent := s.dcpAgent
 	s.dcpAgent = dcpClient
 	s.agentMu.Unlock()
@@ -935,6 +1049,7 @@ func extractPipelineQueues(configSnapshot *gocbcore.ConfigSnapshot, isDcp bool) 
 
 func (s *client) DcpClose() {
 	s.agentMu.Lock()
+	s.dcpConnectEpoch++
 	dcpAgent := s.dcpAgent
 	s.dcpAgent = nil
 	s.agentMu.Unlock()
@@ -961,7 +1076,7 @@ func (s *client) resolveSeqNoCollectionIDsWithContext(
 	}
 
 	if reg := s.getCollectionRegistry(); reg != nil {
-		filter := reg.ActiveFilter()
+		filter, activeIDs := reg.ActiveFilterWithCollectionIDs()
 		switch filter.Mode {
 		case StreamFilterModeCollections:
 			return filter.CollectionIDs, true, nil
@@ -971,12 +1086,7 @@ func (s *client) resolveSeqNoCollectionIDsWithContext(
 			}
 			// Scope-wide streams cover all active collections in the target scope;
 			// fall back to bucket-wide seqNos if the scope currently has no collections.
-			activeIDs := reg.ActiveCollectionIDsMap()
-			collectionIDs := make([]uint32, 0, len(activeIDs))
-			for id := range activeIDs {
-				collectionIDs = append(collectionIDs, id)
-			}
-			return collectionIDs, len(collectionIDs) > 0, nil
+			return activeIDs, len(activeIDs) > 0, nil
 		case StreamFilterModeBucket:
 			// Bucket-wide streams measure bucket-level seqNos directly.
 			return nil, false, nil
@@ -1547,16 +1657,17 @@ func (s *client) cleanupAbortedOpenAttempt(
 	// Invalidate attemptGen BEFORE op.Cancel() so any synthetic End emitted by
 	// gocbcore on an already-accepted stream is fenced instead of spawning a
 	// duplicate reopen goroutine while openStreamAttempt returns an error.
+	stillActive := true
 	if hasBinder {
-		binder.invalidateStreamAttempt(attemptGen)
+		stillActive = binder.invalidateStreamAttempt(attemptGen)
 	}
 	if op != nil {
 		op.Cancel()
 	}
-	if closeServerStream {
+	if closeServerStream && stillActive {
 		// gocbcore's op.Cancel() removes the pending open locally without sending
-		// CmdDcpCloseStream; issue a bounded best-effort CloseStream so a late
-		// server-side accept cannot leak the stream and trigger ErrDocumentExists.
+		// CmdDcpCloseStream; issue a bounded best-effort CloseStream only when this
+		// attempt was not already superseded by a newer open attempt on vbID.
 		s.bestEffortCloseStream(vbID)
 	}
 }
@@ -1667,9 +1778,7 @@ func (s *client) openStreamWithRollback(
 		// stream's end seqNo against the server's bucket-level high seqNo so finite mode
 		// terminates promptly instead of waiting indefinitely for future writes.
 		if latestSeqNo != gocbcore.SeqNo(helpers.MaxIntValue) {
-			seqCtx, seqCancel := context.WithTimeout(ctx, 5*time.Second)
-			seqNos, seqErr := s.GetVBucketSeqNosWithContext(seqCtx, false)
-			seqCancel()
+			seqNos, seqErr := s.getRollbackSeqNosCoalesced(ctx)
 			if seqErr != nil {
 				logger.Log.Error("error while getting vBucket seqNos for finite rollback clamp", "vbID", vbID, "error", seqErr)
 				return seqErr
@@ -1698,6 +1807,24 @@ func (s *client) openStreamWithRollback(
 	}
 
 	return fmt.Errorf("exceeded max rollback attempts (%d) for vbID %d", maxRollbackAttempts, vbID)
+}
+
+func (s *client) getRollbackSeqNosCoalesced(ctx context.Context) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+	ch := s.rollbackSeqNoGroup.DoChan("rollback-seqnos", func() (any, error) {
+		seqCtx, seqCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer seqCancel()
+		return s.GetVBucketSeqNosWithContext(seqCtx, false)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		seqNos, _ := res.Val.(*wrapper.ConcurrentSwissMap[uint16, uint64])
+		return seqNos, nil
+	}
 }
 
 func (s *client) openStreamWithOptions(
@@ -1923,13 +2050,16 @@ func (s *client) getCollectionManifestWithContext(parent context.Context) (*gocb
 				opm.Resolve()
 				return
 			}
+			if result == nil {
+				outcomeCh <- manifestOutcome{err: errors.New("empty collection manifest result")}
+				opm.Resolve()
+				return
+			}
 			var manifest gocbcore.Manifest
-			if result != nil {
-				if uErr := json.Unmarshal(result.Manifest, &manifest); uErr != nil {
-					outcomeCh <- manifestOutcome{err: uErr}
-					opm.Resolve()
-					return
-				}
+			if uErr := json.Unmarshal(result.Manifest, &manifest); uErr != nil {
+				outcomeCh <- manifestOutcome{err: uErr}
+				opm.Resolve()
+				return
 			}
 			outcomeCh <- manifestOutcome{manifest: &manifest}
 			opm.Resolve()

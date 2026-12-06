@@ -2,7 +2,6 @@ package couchbase
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/couchbase/gocbcore/v10"
 	"github.com/couchbase/gocbcore/v10/memd"
+	"github.com/golang/snappy"
 )
 
 type Observer interface {
@@ -95,7 +95,7 @@ type streamAttemptBinder interface {
 	bindStreamAttempt() (gocbcore.StreamObserver, uint64)
 	setVbUUIDForAttempt(attemptGen uint64, vbUUID gocbcore.VbUUID) bool
 	applyStreamOpenForAttempt(attemptGen uint64, entries []gocbcore.FailoverEntry, result StreamOpenResult) bool
-	invalidateStreamAttempt(attemptGen uint64)
+	invalidateStreamAttempt(attemptGen uint64) bool
 }
 
 // TypedEventHandlers receives zero-allocation typed data events directly from
@@ -194,7 +194,9 @@ func (so *observer) SetCollectionRegistry(registry *CollectionRegistry) {
 }
 
 func (so *observer) SetStreamOpenHandler(handler func(StreamOpenResult)) {
+	so.persistMu.Lock()
 	so.streamOpenHandler = handler
+	so.persistMu.Unlock()
 }
 
 func (so *observer) SetBranchInvalidatedHandler(handler func(vbID uint16, streamGen uint64)) {
@@ -664,12 +666,22 @@ func (so *observer) IsInSnapshotMarker(seqNo uint64) bool {
 		seqNo >= so.currentSnapshot.StartSeqNo && seqNo <= so.currentSnapshot.EndSeqNo
 
 	if !isIn {
-		err := errors.New("seqNo not in snapshot")
-		logger.Log.Error("seqNo not in snapshot", "seqNo", seqNo, "vbID", so.vbID)
-		panic(err)
+		logger.Log.Error("seqNo not in snapshot, invalidating stream branch for reopen", "seqNo", seqNo, "vbID", so.vbID)
+		so.persistMu.Lock()
+		so.branchInvalidated = true
+		so.branchInvalidatedAtomic.Store(true)
+		so.persistSeqNoAtomic.Store(0)
+		gen := so.streamGen
+		handler := so.branchInvalidatedHandler
+		so.persistMu.Unlock()
+		so.notifyPersist()
+		if handler != nil && !so.closed.Load() {
+			handler(so.vbID, gen)
+		}
+		return false
 	}
 
-	return isIn
+	return true
 }
 
 func (so *observer) decodeEventPayload(seqNo uint64, value []byte, datatype uint8) ([]byte, map[string][]byte, uint8) {
@@ -707,7 +719,11 @@ func (so *observer) decodeTypedPayload(seqNo uint64, value []byte, datatype uint
 		var pooledBuf *[]byte
 		var dst []byte
 		if (datatype&uint8(memd.DatatypeFlagCompressed)) != 0 && len(value) > 0 {
-			pooledBuf = AcquireSnappyBuffer()
+			sizeHint := 4 * 1024
+			if decLen, lErr := snappy.DecodedLen(value); lErr == nil && decLen > 0 && decLen <= maxDecodedDcpPayloadSize {
+				sizeHint = decLen
+			}
+			pooledBuf = AcquireSnappyBufferForSize(sizeHint)
 			dst = *pooledBuf
 		}
 		body, xattrRaw, outDT, usedBuf, usedComp, err := decodeDcpPayloadZeroCopy(value, datatype, dst)
@@ -741,12 +757,8 @@ func (so *observer) decodeTypedPayload(seqNo uint64, value []byte, datatype uint
 		)
 		return value, nil, datatype, nil
 	}
-	if usedComp {
-		if cap(usedBuf) <= maxPooledSnappyBufCap {
-			so.snappyBuf = usedBuf
-		} else {
-			so.snappyBuf = nil
-		}
+	if usedComp && cap(usedBuf) <= maxPooledSnappyBufCap {
+		so.snappyBuf = usedBuf
 	}
 	return body, xattrRaw, outDT, nil
 }
@@ -1334,9 +1346,18 @@ func (so *observer) seqNoAdvancedAt(advanced gocbcore.DcpSeqNoAdvanced, expected
 		return
 	}
 
-	so.currentSnapshot = &models.SnapshotMarker{
-		StartSeqNo: advanced.SeqNo,
-		EndSeqNo:   advanced.SeqNo,
+	if so.currentSnapshot != nil &&
+		advanced.SeqNo >= so.currentSnapshot.StartSeqNo &&
+		advanced.SeqNo < so.currentSnapshot.EndSeqNo {
+		so.currentSnapshot = &models.SnapshotMarker{
+			StartSeqNo: so.currentSnapshot.StartSeqNo,
+			EndSeqNo:   so.currentSnapshot.EndSeqNo,
+		}
+	} else {
+		so.currentSnapshot = &models.SnapshotMarker{
+			StartSeqNo: advanced.SeqNo,
+			EndSeqNo:   advanced.SeqNo,
+		}
 	}
 
 	so.sendOrSkip(models.ListenerArgs{
@@ -1509,9 +1530,10 @@ func (so *observer) bindStreamAttempt() (gocbcore.StreamObserver, uint64) {
 	return &attemptStreamObserver{obs: so, gen: gen}, gen
 }
 
-func (so *observer) invalidateStreamAttempt(attemptGen uint64) {
+func (so *observer) invalidateStreamAttempt(attemptGen uint64) bool {
 	so.persistMu.Lock()
-	if so.streamGen == attemptGen {
+	wasActive := so.streamGen == attemptGen
+	if wasActive {
 		so.streamGen++
 		so.streamGenAtomic.Store(so.streamGen)
 		so.branchInvalidated = true
@@ -1519,6 +1541,7 @@ func (so *observer) invalidateStreamAttempt(attemptGen uint64) {
 	}
 	so.persistMu.Unlock()
 	so.notifyPersist()
+	return wasActive
 }
 
 func (so *observer) setVbUUIDForAttempt(attemptGen uint64, vbUUID gocbcore.VbUUID) bool {

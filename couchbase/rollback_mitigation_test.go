@@ -921,4 +921,81 @@ func TestRollbackMitigation_EdgeAndConfigWatchBranches(t *testing.T) {
 		}()
 		rmNil.Start()
 	}()
+
+	// 4. Stop before Start exits cleanly without panicking; replica=0 failover dispatches (newUUID, 0) while replica=1 lags.
+	rmStopped := NewRollbackMitigation(&mockClient{}, &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Interval: 10 * time.Millisecond},
+	}, []uint16{0}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	rmStopped.Stop()
+	rmStopped.Start()
+
+	var dispatchedUUID gocbcore.VbUUID
+	var dispatchedSeq gocbcore.SeqNo
+	rmFail := NewRollbackMitigation(&mockClient{}, &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Interval: 10 * time.Millisecond},
+	}, []uint16{0}, func(p *models.PersistSeqNo) {
+		dispatchedUUID = p.VbUUID
+		dispatchedSeq = p.SeqNo
+	}).(*rollbackMitigation)
+	pm := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](1)
+	pm.Store(0, []*vbUUIDAndSeqNo{
+		{vbUUID: 100, seqNo: 50},
+		{vbUUID: 100, seqNo: 50},
+	})
+	rmFail.persistedSeqNos.Store(pm)
+	vm := wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](1)
+	vm.Store(0, 100)
+	rmFail.vbUUIDMap.Store(vm)
+	rmFail.handleObserveResult(0, 0, 100, &gocbcore.ObserveVbResult{
+		VbUUID:       200,
+		PersistSeqNo: 90,
+		DidFailover:  true,
+	})
+	if dispatchedUUID != 200 || dispatchedSeq != 0 {
+		t.Fatalf("expected immediate branch invalidation (uuid=200, seq=0), got (uuid=%d, seq=%d)", dispatchedUUID, dispatchedSeq)
+	}
+
+	// 5. launchObserveSweepAsync does not block healthy server behind a blackholed server.
+	var healthyHits atomic.Int32
+	blockB := make(chan struct{})
+	rmAsync := NewRollbackMitigation(&mockClient{}, &config.Dcp{
+		RollbackMitigation: config.RollbackMitigation{Interval: 10 * time.Millisecond},
+	}, []uint16{0, 1}, func(*models.PersistSeqNo) {}).(*rollbackMitigation)
+	pmA := wrapper.CreateConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo](2)
+	pmA.Store(0, []*vbUUIDAndSeqNo{{vbUUID: 1, seqNo: 1}})
+	pmA.Store(1, []*vbUUIDAndSeqNo{{vbUUID: 2, seqNo: 1}})
+	rmAsync.persistedSeqNos.Store(pmA)
+	vmA := wrapper.CreateConcurrentSwissMap[uint16, gocbcore.VbUUID](2)
+	vmA.Store(0, 1)
+	vmA.Store(1, 2)
+	rmAsync.vbUUIDMap.Store(vmA)
+	chains := map[uint16][]string{0: {"nodeA"}, 1: {"nodeB"}}
+	rmAsync.topologyChainsAtomic.Store(&chains)
+	rmAsync.observeVbFn = func(vbID uint16, _ int, vbUUID gocbcore.VbUUID, cb func(*gocbcore.ObserveVbResult, error)) {
+		if vbID == 0 {
+			healthyHits.Add(1)
+			cb(&gocbcore.ObserveVbResult{VbUUID: vbUUID, PersistSeqNo: 2}, nil)
+			return
+		}
+		go func() {
+			<-blockB
+			cb(nil, context.Canceled)
+		}()
+	}
+	stopCh := make(chan struct{})
+	ctx, cancel := newStopContext(stopCh)
+	var asyncWG sync.WaitGroup
+	rmAsync.launchObserveSweepAsync(ctx, 0, stopCh, &asyncWG)
+	time.Sleep(25 * time.Millisecond)
+	rmAsync.launchObserveSweepAsync(ctx, 0, stopCh, &asyncWG)
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	close(stopCh)
+	if healthyHits.Load() < 2 {
+		close(blockB)
+		asyncWG.Wait()
+		t.Fatalf("expected healthy nodeA swept at least twice while nodeB hung, got %d", healthyHits.Load())
+	}
+	close(blockB)
+	asyncWG.Wait()
 }

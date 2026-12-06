@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1111,5 +1112,79 @@ func TestClient_ConnectDcpConnectAndDocOpHelpers(t *testing.T) {
 		if _, bErr := hc.GetBucketInfo(); bErr == nil {
 			t.Fatalf("expected GetBucketInfo(%q) to fail", bad)
 		}
+	}
+}
+
+func TestClient_TLSCommaSeedsNSServerNoPanicsHTTPTraversalAndSingleflight(t *testing.T) {
+	// 1. Comma/semicolon scheme-less TLS host strings enable TLS.
+	for _, entry := range []string{"cb1:18091,cb2:18091", "cb1:11207;cb2:11207"} {
+		if !hostsRequireTLS([]string{entry}) {
+			t.Fatalf("expected hostsRequireTLS(%q) == true", entry)
+		}
+		_, useTLS, _, err := resolveSeedConfigWithTLSErr([]string{entry}, false)
+		if err != nil || !useTLS {
+			t.Fatalf("resolveSeedConfigWithTLSErr(%q) = (useTLS=%v, err=%v)", entry, useTLS, err)
+		}
+	}
+
+	// 2. ns_server:// sets noTLSSeedNode=true alongside useTLS=true.
+	_, useTLS, noTLSSeed, err := resolveSeedConfigWithTLSErr([]string{"ns_server://127.0.0.1"}, false)
+	if err != nil || !useTLS || !noTLSSeed {
+		t.Fatalf("expected ns_server:// useTLS=true noTLSSeed=true, got (%v, %v, %v)", useTLS, noTLSSeed, err)
+	}
+
+	// 3. CreateAgent returns error instead of panicking on bad CA path or invalid scheme.
+	if _, err := CreateAgent([]string{"bad://host"}, "b", "u", "p", false, "", 0, 0, 0, time.Second); err == nil {
+		t.Fatal("expected error for invalid scheme")
+	}
+	if _, err := CreateAgent([]string{"couchbases://127.0.0.1"}, "b", "u", "p", true, filepath.Join(t.TempDir(), "missing.pem"), 0, 0, 0, time.Second); err == nil {
+		t.Fatal("expected error for missing root CA")
+	}
+
+	// 4. httpClient rejects traversal bucket names and malformed MgmtEndpoints; DisablePathNormalizing is enabled.
+	for _, bad := range []string{"x/../../settings", `a\b`, "bad#frag", "bad?q=1", "%2e%2e", "x%2f..%2fsettings"} {
+		hc := NewHTTPClient(&config.Dcp{BucketName: bad}, nil).(*httpClient)
+		if !hc.httpClient.DisablePathNormalizing {
+			t.Fatal("expected fasthttp.Client.DisablePathNormalizing=true")
+		}
+		hc.baseURL = "http://127.0.0.1:8091"
+		if _, err := hc.GetBucketInfo(); err == nil {
+			t.Fatalf("expected GetBucketInfo(%q) rejected", bad)
+		}
+	}
+	for _, badEp := range []string{"", "ftp://evil:8091", "http://user:pass@cb:8091", "http://cb:8091?x=1", "http://cb:8091/extra"} {
+		if _, err := validateMgmtEndpoint(badEp); err == nil {
+			t.Fatalf("expected validateMgmtEndpoint(%q) rejected", badEp)
+		}
+	}
+
+	// 5. getRollbackSeqNosCoalesced coalesces concurrent callers via singleflight.
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	seqMap := wrapper.CreateConcurrentSwissMap[uint16, uint64](2)
+	seqMap.Store(0, 42)
+	c := &client{
+		config: &config.Dcp{},
+		vbSeqNosAttemptFn: func(_ context.Context, _ bool) (*wrapper.ConcurrentSwissMap[uint16, uint64], error) {
+			calls.Add(1)
+			<-gate
+			return seqMap, nil
+		},
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if m, sErr := c.getRollbackSeqNosCoalesced(context.Background()); sErr != nil || m == nil {
+				t.Errorf("unexpected rollback seqno err=%v", sErr)
+			}
+		}()
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce 8 callers into 1 RPC, got %d", calls.Load())
 	}
 }

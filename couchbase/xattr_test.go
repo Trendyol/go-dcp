@@ -372,3 +372,40 @@ func FuzzDecodeDcpPayload(f *testing.F) {
 		}
 	})
 }
+
+func TestSnappyPoolBucketingMB74199AndCapClamp(t *testing.T) {
+	// 1. Prime 256 KiB bucket and ensure small acquisition stays in 512 B bucket.
+	big := make([]byte, 0, maxPooledSnappyBufCap)
+	ReleaseSnappyBuffer(&big)
+	small := AcquireSnappyBufferForSize(64)
+	if cap(*small) != 512 {
+		t.Fatalf("expected 512 B bucket for 64 B decodedSize, got cap=%d", cap(*small))
+	}
+	ReleaseSnappyBuffer(small)
+
+	// 2. MB-74199 uncompressed XATTR-only payload with Compressed|Xattrs flags recovers cleanly.
+	pair := append(append([]byte("_sync\x00"), []byte(`{"rev":1}`)...), 0)
+	xattrPayload := make([]byte, 0, 8+len(pair))
+	xattrPayload = append(xattrPayload, 0, 0, 0, byte(4+len(pair)))
+	xattrPayload = append(xattrPayload, 0, 0, 0, byte(len(pair)))
+	xattrPayload = append(xattrPayload, pair...)
+	dt := uint8(memd.DatatypeFlagCompressed | memd.DatatypeFlagXattrs)
+
+	body, xattrs, outDT, err := decodeDcpPayload(xattrPayload, dt)
+	if err != nil || body != nil || outDT != 0 || string(xattrs["_sync"]) != `{"rev":1}` {
+		t.Fatalf("decodeDcpPayload MB-74199 failed: body=%q xattrs=%v dt=%d err=%v", body, xattrs, outDT, err)
+	}
+	bodyZC, xsec, outDTZC, _, usedComp, errZC := decodeDcpPayloadZeroCopy(xattrPayload, dt, nil)
+	if errZC != nil || bodyZC != nil || outDTZC != 0 || usedComp || len(xsec) == 0 {
+		t.Fatalf("decodeDcpPayloadZeroCopy MB-74199 failed: body=%q len(xsec)=%d dt=%d usedComp=%v err=%v",
+			bodyZC, len(xsec), outDTZC, usedComp, errZC)
+	}
+
+	// 3. decodeDcpPayloadZeroCopy clamps spare capacity on !hasXattrs return slice.
+	compressed := snappy.Encode(nil, []byte("hello"))
+	dst := make([]byte, 0, 4096)
+	bodyC, _, _, _, usedC, errC := decodeDcpPayloadZeroCopy(compressed, uint8(memd.DatatypeFlagCompressed), dst)
+	if errC != nil || !usedC || string(bodyC) != "hello" || cap(bodyC) != len(bodyC) {
+		t.Fatalf("expected cap clamped to len(5), got len=%d cap=%d err=%v", len(bodyC), cap(bodyC), errC)
+	}
+}

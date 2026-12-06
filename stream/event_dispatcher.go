@@ -410,12 +410,20 @@ func (d *eventDispatcher) enqueueEvent(args models.ListenerArgs) bool {
 	return true
 }
 
+func typedEventPrefetchBytes(keyLen, valLen, xattrLen int, snappyBuf *[]byte) int64 {
+	payloadBytes := int64(valLen) + int64(xattrLen)
+	if snappyBuf != nil {
+		payloadBytes = max(payloadBytes, int64(cap(*snappyBuf)))
+	}
+	return minPrefetchEventBytes + int64(keyLen) + payloadBytes
+}
+
 func (d *eventDispatcher) enqueueTypedMutation(ev *models.MutationEvent, inOSOSnapshot bool, snappyBuf *[]byte) {
 	if d == nil || ev == nil {
 		couchbase.ReleaseSnappyBuffer(snappyBuf)
 		return
 	}
-	itemBytes := minPrefetchEventBytes + int64(len(ev.Key)) + int64(len(ev.Value)) + int64(ev.RawXattrsLen())
+	itemBytes := typedEventPrefetchBytes(len(ev.Key), len(ev.Value), ev.RawXattrsLen(), snappyBuf)
 	if !d.acquireBytes(ev.VbID, itemBytes) {
 		couchbase.ReleaseSnappyBuffer(snappyBuf)
 		return
@@ -440,7 +448,7 @@ func (d *eventDispatcher) enqueueTypedDeletion(ev *models.DeletionEvent, inOSOSn
 		couchbase.ReleaseSnappyBuffer(snappyBuf)
 		return
 	}
-	itemBytes := minPrefetchEventBytes + int64(len(ev.Key)) + int64(len(ev.Value)) + int64(ev.RawXattrsLen())
+	itemBytes := typedEventPrefetchBytes(len(ev.Key), len(ev.Value), ev.RawXattrsLen(), snappyBuf)
 	if !d.acquireBytes(ev.VbID, itemBytes) {
 		couchbase.ReleaseSnappyBuffer(snappyBuf)
 		return

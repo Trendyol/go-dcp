@@ -261,10 +261,15 @@ type rollbackMitigation struct {
 	vbUUIDMap                   atomic.Pointer[wrapper.ConcurrentSwissMap[uint16, gocbcore.VbUUID]]
 	observeStopCh               chan struct{}
 	observeDoneCh               chan struct{}
+	lifecycleStopCh             chan struct{}
+	lifecycleStopOnce           sync.Once
+	startOnce                   sync.Once
 	configWatchStopCh           chan struct{}
 	configWatchDoneCh           chan struct{}
 	configWatchNotifyCh         chan struct{}
 	observeSem                  chan struct{}
+	serverBusyMu                sync.Mutex
+	serverBusy                  map[string]bool
 	persistSeqNoDispatcher      models.PersistSeqNoDispatcher
 	persistSeqNoValueDispatcher PersistSeqNoValueDispatcher
 	observeVbFn                 func(vbID uint16, replica int, vbUUID gocbcore.VbUUID, callback func(*gocbcore.ObserveVbResult, error))
@@ -325,7 +330,7 @@ func (r *rollbackMitigation) isObserving() bool {
 
 func (r *rollbackMitigation) configWatch() {
 	snapshot, err := r.client.GetAgentConfigSnapshot()
-	if err != nil || snapshot == nil {
+	if (err != nil || snapshot == nil) && r.configSnapshot == nil {
 		snapshot, err = r.client.GetDcpAgentConfigSnapshot()
 	}
 
@@ -349,6 +354,13 @@ func isRevisionNewer(oldEpoch, oldRevID, newEpoch, newRevID int64) bool {
 }
 
 func (r *rollbackMitigation) isConfigSnapshotNewerThan(newConfigSnapshot *gocbcore.ConfigSnapshot) bool {
+	if r.configSnapshot != nil && newConfigSnapshot != nil {
+		oldUUID := r.configSnapshot.BucketUUID()
+		newUUID := newConfigSnapshot.BucketUUID()
+		if oldUUID != "" && newUUID != "" && oldUUID != newUUID {
+			return true
+		}
+	}
 	oldEpoch, oldRevID := r.getRevEpochAndID(r.configSnapshot)
 	newEpoch, newRevID := r.getRevEpochAndID(newConfigSnapshot)
 
@@ -653,13 +665,148 @@ func (r *rollbackMitigation) startObserve(groupID int, stopCh <-chan struct{}, d
 	r.startObserveWithRefresh(groupID, stopCh, doneCh, r.vbIds)
 }
 
+func (r *rollbackMitigation) launchObserveSweepAsync(
+	ctx context.Context,
+	groupID int,
+	stopCh <-chan struct{},
+	inFlightWG *sync.WaitGroup,
+) {
+	persisted := r.persistedSeqNos.Load()
+	vbUUIDMap := r.vbUUIDMap.Load()
+	if persisted == nil || vbUUIDMap == nil {
+		return
+	}
+	var chains map[uint16][]string
+	if ptr := r.topologyChainsAtomic.Load(); ptr != nil {
+		chains = *ptr
+	}
+	byServer := r.groupObserveTasksByServer(persisted, vbUUIDMap, chains)
+	if len(byServer) == 0 {
+		return
+	}
+
+	perServerConc := r.perServerObserveConc(len(byServer))
+	cursor := r.sweepCursor.Add(1) - 1
+	for serverKey, tasks := range byServer {
+		if !r.tryMarkServerBusy(serverKey) {
+			continue
+		}
+		inFlightWG.Add(1)
+		go func(key string, serverTasks []observeTask) {
+			defer inFlightWG.Done()
+			defer r.unmarkServerBusy(key)
+			sweepCtx, sweepCancel := context.WithTimeout(ctx, rollbackMitigationObserveTimeout+250*time.Millisecond)
+			defer sweepCancel()
+			r.runServerObserveTasks(sweepCtx, stopCh, groupID, perServerConc, cursor, serverTasks)
+			if errors.Is(sweepCtx.Err(), context.DeadlineExceeded) && !r.closed.Load() {
+				r.triggerConfigWatch()
+			}
+		}(serverKey, tasks)
+	}
+}
+
+func (r *rollbackMitigation) tryMarkServerBusy(key string) bool {
+	r.serverBusyMu.Lock()
+	if r.serverBusy == nil {
+		r.serverBusy = make(map[string]bool)
+	}
+	if r.serverBusy[key] {
+		r.serverBusyMu.Unlock()
+		return false
+	}
+	r.serverBusy[key] = true
+	r.serverBusyMu.Unlock()
+	return true
+}
+
+func (r *rollbackMitigation) unmarkServerBusy(key string) {
+	r.serverBusyMu.Lock()
+	delete(r.serverBusy, key)
+	r.serverBusyMu.Unlock()
+}
+
+func (r *rollbackMitigation) perServerObserveConc(numServers int) int {
+	maxTotalConc := rollbackMitigationMaxObserveConc
+	if r.observeSem != nil && cap(r.observeSem) > 0 {
+		maxTotalConc = cap(r.observeSem)
+	}
+	perServerConc := max(maxTotalConc/numServers, 1)
+	if numServers > 1 && perServerConc > 32 {
+		perServerConc = 32
+	}
+	return perServerConc
+}
+
+func (r *rollbackMitigation) groupObserveTasksByServer(
+	persisted *wrapper.ConcurrentSwissMap[uint16, []*vbUUIDAndSeqNo],
+	vbUUIDMap *wrapper.ConcurrentSwissMap[uint16, gocbcore.VbUUID],
+	chains map[uint16][]string,
+) map[string][]observeTask {
+	byServer := make(map[string][]observeTask)
+	collectVB := func(vbID uint16, replicas []*vbUUIDAndSeqNo) {
+		vbUUID, loaded := vbUUIDMap.Load(vbID)
+		if !loaded {
+			return
+		}
+		for idx, replica := range replicas {
+			if replica.IsAbsent() {
+				continue
+			}
+			key := r.serverKeyFor(chains, vbID, idx)
+			byServer[key] = append(byServer[key], observeTask{
+				vbID:    vbID,
+				replica: idx,
+				vbUUID:  vbUUID,
+			})
+		}
+	}
+	if len(r.vbIds) > 0 {
+		for _, vbID := range r.vbIds {
+			if replicas, ok := persisted.Load(vbID); ok {
+				collectVB(vbID, replicas)
+			}
+		}
+	} else {
+		persisted.Range(func(vbID uint16, replicas []*vbUUIDAndSeqNo) bool {
+			collectVB(vbID, replicas)
+			return true
+		})
+	}
+	return byServer
+}
+
+func (r *rollbackMitigation) runServerObserveTasks(
+	sweepCtx context.Context,
+	stopCh <-chan struct{},
+	groupID int,
+	perServerConc int,
+	cursor uint64,
+	serverTasks []observeTask,
+) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, perServerConc)
+	n := len(serverTasks)
+	start := int(cursor % uint64(n))
+	for i := range n {
+		task := serverTasks[(start+i)%n]
+		if !r.dispatchObserveTask(sweepCtx, stopCh, sem, &wg, groupID, task) {
+			break
+		}
+	}
+	wg.Wait()
+}
+
 func (r *rollbackMitigation) startObserveWithRefresh(
 	groupID int,
 	stopCh <-chan struct{},
 	doneCh chan<- struct{},
 	refreshVBs []uint16,
 ) {
-	defer close(doneCh)
+	var inFlightWG sync.WaitGroup
+	defer func() {
+		inFlightWG.Wait()
+		close(doneCh)
+	}()
 
 	ctx, cancel := newStopContext(stopCh)
 	defer cancel()
@@ -680,7 +827,9 @@ func (r *rollbackMitigation) startObserveWithRefresh(
 	default:
 	}
 
-	r.runObserveSweep(ctx, groupID, stopCh)
+	// Dispatch per-server sweeps asynchronously so one blackholed KV node does
+	// not stall healthy KV nodes behind a full observe timeout.
+	r.launchObserveSweepAsync(ctx, groupID, stopCh, &inFlightWG)
 
 	interval := r.config.RollbackMitigation.Interval
 	if interval <= 0 {
@@ -695,12 +844,12 @@ func (r *rollbackMitigation) startObserveWithRefresh(
 		case <-ticker.C:
 			if !vbUUIDLoaded && time.Since(lastVbUUIDRetry) >= rollbackMitigationFailoverLogTimeout {
 				lastVbUUIDRetry = time.Now()
-				if err := r.loadVbUUIDsFor(ctx, nil, true); err == nil {
+				if err := r.loadVbUUIDsFor(ctx, refreshVBs, false); err == nil {
 					vbUUIDLoaded = true
 				}
 			}
 
-			r.runObserveSweep(ctx, groupID, stopCh)
+			r.launchObserveSweepAsync(ctx, groupID, stopCh, &inFlightWG)
 		case <-stopCh:
 			logger.Log.Debug("observe close trigger received")
 			return
@@ -1131,14 +1280,22 @@ func (r *rollbackMitigation) handleObserveResult(
 	// not change, so an observer that reset persistSeqNo on stream reopen heals on the next tick.
 	updated := replicas[replica].updateIfOutdated(result)
 	minSeqNo, minVbUUID := r.getMinSeqNoAndVbUUID(vbID)
-	if updated || minVbUUID != 0 {
+	dispatchUUID, dispatchSeq := minVbUUID, minSeqNo
+	// On active vBucket failover, invalidate a stale observer branch immediately even
+	// while lagging/absent replicas have not converged to the new vbUUID (seqNo=0 so
+	// no unpersisted mutations leak on the new branch).
+	if replica == 0 && (vbUUID != result.VbUUID || result.DidFailover) && result.VbUUID != 0 && minVbUUID == 0 {
+		dispatchUUID = result.VbUUID
+		dispatchSeq = 0
+	}
+	if updated || dispatchUUID != 0 {
 		if r.persistSeqNoValueDispatcher != nil {
-			r.persistSeqNoValueDispatcher(vbID, minVbUUID, minSeqNo)
+			r.persistSeqNoValueDispatcher(vbID, dispatchUUID, dispatchSeq)
 		} else if r.persistSeqNoDispatcher != nil {
 			r.persistSeqNoDispatcher(&models.PersistSeqNo{
 				VbID:   vbID,
-				VbUUID: minVbUUID,
-				SeqNo:  minSeqNo,
+				VbUUID: dispatchUUID,
+				SeqNo:  dispatchSeq,
 			})
 		}
 	}
@@ -1181,12 +1338,27 @@ func (r *rollbackMitigation) observeWithContext(
 }
 
 func (r *rollbackMitigation) waitFirstConfig() error {
+	if r.closed.Load() {
+		return context.Canceled
+	}
 	agent := r.client.GetAgent()
 	if agent == nil {
 		return errNilAgent
 	}
 
-	opm := NewAsyncOp(context.Background())
+	waitCtx := context.Background()
+	var waitCancel context.CancelFunc
+	if r.lifecycleStopCh != nil {
+		waitCtx, waitCancel = newStopContext(r.lifecycleStopCh)
+		defer waitCancel()
+	}
+
+	timeout := r.config.ConnectionTimeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+
+	opm := NewAsyncOp(waitCtx)
 
 	type snapOutcome struct {
 		snapshot *gocbcore.ConfigSnapshot
@@ -1195,14 +1367,17 @@ func (r *rollbackMitigation) waitFirstConfig() error {
 	ch := make(chan snapOutcome, 1)
 
 	op, err := agent.WaitForConfigSnapshot(
-		time.Now().Add(r.config.ConnectionTimeout),
+		time.Now().Add(timeout),
 		gocbcore.WaitForConfigSnapshotOptions{},
 		func(result *gocbcore.WaitForConfigSnapshotResult, err error) {
 			var snap *gocbcore.ConfigSnapshot
 			if result != nil {
 				snap = result.Snapshot
 			}
-			ch <- snapOutcome{snapshot: snap, err: err}
+			select {
+			case ch <- snapOutcome{snapshot: snap, err: err}:
+			default:
+			}
 			opm.Resolve()
 		},
 	)
@@ -1220,55 +1395,100 @@ func (r *rollbackMitigation) waitFirstConfig() error {
 	return nil
 }
 
+const configWatchNotifyCooldown = 250 * time.Millisecond
+
 func (r *rollbackMitigation) Start() {
-	logger.Log.Info("rollback mitigation will start", "interval", r.config.RollbackMitigation.Interval)
+	r.startOnce.Do(func() {
+		if r.closed.Load() {
+			return
+		}
+		logger.Log.Info("rollback mitigation will start", "interval", r.config.RollbackMitigation.Interval)
 
-	err := r.waitFirstConfig()
-	if err != nil {
-		logger.Log.Error("error while get first config", "error", err)
-		panic(err)
-	}
-
-	if !r.reconfigureWithSnapshot(r.configSnapshot) {
-		r.configSnapshot = nil
-	}
-
-	r.lifecycleMu.Lock()
-	if r.closed.Load() {
-		r.lifecycleMu.Unlock()
-		return
-	}
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
-	r.configWatchStopCh = stopCh
-	r.configWatchDoneCh = doneCh
-	r.lifecycleMu.Unlock()
-
-	watchInterval := r.config.RollbackMitigation.ConfigWatchInterval
-	if watchInterval <= 0 {
-		watchInterval = 10 * time.Second
-	}
-
-	go func() {
-		defer close(doneCh)
-		ticker := time.NewTicker(watchInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-stopCh:
+		err := r.waitFirstConfig()
+		if err != nil {
+			if r.closed.Load() || errors.Is(err, context.Canceled) {
 				return
-			case <-ticker.C:
-				r.configWatch()
-			case <-r.configWatchNotifyCh:
-				r.configWatch()
 			}
+			if errors.Is(err, errNilAgent) {
+				logger.Log.Error("error while get first config", "error", err)
+				panic(err)
+			}
+			logger.Log.Warn("failed to get initial config snapshot, deferring to configWatch loop", "error", err)
+		} else if !r.reconfigureWithSnapshot(r.configSnapshot) {
+			r.configSnapshot = nil
+		}
+
+		r.lifecycleMu.Lock()
+		if r.closed.Load() {
+			r.lifecycleMu.Unlock()
+			return
+		}
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		r.configWatchStopCh = stopCh
+		r.configWatchDoneCh = doneCh
+		r.lifecycleMu.Unlock()
+
+		watchInterval := r.config.RollbackMitigation.ConfigWatchInterval
+		if watchInterval <= 0 {
+			watchInterval = 10 * time.Second
+		}
+
+		go r.runConfigWatchLoop(stopCh, doneCh, watchInterval)
+	})
+}
+
+func (r *rollbackMitigation) runConfigWatchLoop(stopCh <-chan struct{}, doneCh chan<- struct{}, watchInterval time.Duration) {
+	defer close(doneCh)
+	ticker := time.NewTicker(watchInterval)
+	defer ticker.Stop()
+
+	var (
+		lastNotifyRun time.Time
+		cooldownTimer *time.Timer
+		cooldownCh    <-chan time.Time
+	)
+	defer func() {
+		if cooldownTimer != nil {
+			cooldownTimer.Stop()
 		}
 	}()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			r.configWatch()
+		case <-cooldownCh:
+			cooldownCh = nil
+			lastNotifyRun = time.Now()
+			r.configWatch()
+		case <-r.configWatchNotifyCh:
+			elapsed := time.Since(lastNotifyRun)
+			if lastNotifyRun.IsZero() || elapsed >= configWatchNotifyCooldown {
+				lastNotifyRun = time.Now()
+				r.configWatch()
+			} else if cooldownCh == nil {
+				wait := configWatchNotifyCooldown - elapsed
+				if cooldownTimer == nil {
+					cooldownTimer = time.NewTimer(wait)
+				} else {
+					cooldownTimer.Reset(wait)
+				}
+				cooldownCh = cooldownTimer.C
+			}
+		}
+	}
 }
 
 func (r *rollbackMitigation) Stop() {
 	r.closed.Store(true)
+	r.lifecycleStopOnce.Do(func() {
+		if r.lifecycleStopCh != nil {
+			close(r.lifecycleStopCh)
+		}
+	})
 
 	r.lifecycleMu.Lock()
 	cwStop := r.configWatchStopCh
@@ -1298,6 +1518,7 @@ func NewRollbackMitigation(client Client,
 		vbIds:                  vbIds,
 		observeCount:           &atomic.Uint32{},
 		observeSem:             make(chan struct{}, rollbackMitigationMaxObserveConc),
+		lifecycleStopCh:        make(chan struct{}),
 		configWatchNotifyCh:    make(chan struct{}, 1),
 		persistSeqNoDispatcher: persistSeqNoDispatcher,
 		topologyReplicas:       -1,

@@ -162,16 +162,43 @@ func TestObserver_SkipUntilAndCatchup(t *testing.T) {
 	}
 }
 
-func TestObserver_OutOfSnapshotPanics(t *testing.T) {
+func TestObserver_OutOfSnapshotInvalidatesInsteadOfPanicking(t *testing.T) {
 	cfg := &config.Dcp{RollbackMitigation: config.RollbackMitigation{Disabled: true}}
 	obs := newTestObserver(cfg, func(models.ListenerArgs) {}, func(models.DcpStreamEndContext) {})
+	var invalidated atomic.Int32
+	obs.SetBranchInvalidatedHandler(func(_ uint16, _ uint64) {
+		invalidated.Add(1)
+	})
+	if obs.IsInSnapshotMarker(5) {
+		t.Fatal("expected IsInSnapshotMarker(5) to return false outside snapshot")
+	}
+	if invalidated.Load() != 1 {
+		t.Fatalf("expected branchInvalidatedHandler called once, got %d", invalidated.Load())
+	}
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic when seqNo is outside snapshot")
+	// Mid-snapshot SeqNoAdvanced preserves EndSeqNo so subsequent mutations stay inside snapshot.
+	var gotMut atomic.Int32
+	obs2 := newTestObserver(cfg, func(args models.ListenerArgs) {
+		if _, ok := args.Event.(models.DcpMutation); ok {
+			gotMut.Add(1)
 		}
-	}()
-	obs.IsInSnapshotMarker(5)
+	}, func(models.DcpStreamEndContext) {})
+	obs2.SnapshotMarker(gocbcore.DcpSnapshotMarker{VbID: 0, StartSeqNo: 100, EndSeqNo: 200})
+	obs2.SeqNoAdvanced(gocbcore.DcpSeqNoAdvanced{VbID: 0, SeqNo: 150})
+	obs2.Mutation(gocbcore.DcpMutation{VbID: 0, SeqNo: 160, Key: []byte("k")})
+	if gotMut.Load() != 1 {
+		t.Fatalf("expected mutation at seqNo 160 accepted after mid-snapshot SeqNoAdvanced(150), got %d", gotMut.Load())
+	}
+
+	// invalidateStreamAttempt returns false when attemptGen was already superseded.
+	_, gen1 := obs2.bindStreamAttempt()
+	_, gen2 := obs2.bindStreamAttempt()
+	if obs2.invalidateStreamAttempt(gen1) {
+		t.Fatal("expected superseded gen1 invalidateStreamAttempt to return false")
+	}
+	if !obs2.invalidateStreamAttempt(gen2) {
+		t.Fatal("expected active gen2 invalidateStreamAttempt to return true")
+	}
 }
 
 func TestObserver_RollbackMitigationAndConcurrentClose(t *testing.T) {

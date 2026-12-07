@@ -28,6 +28,8 @@ import (
 	"github.com/Trendyol/go-dcp/wrapper"
 	"github.com/asaskevich/EventBus"
 	"github.com/prometheus/client_golang/prometheus"
+	promcollectors "github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	dto "github.com/prometheus/client_model/go"
 )
 
@@ -961,7 +963,7 @@ func TestAPI_EdgeAndSharedServerFallbackBranches(t *testing.T) {
 	}
 
 	// Listen error when port is already bound.
-	blocker, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	blocker, err := net.Listen("tcp", a1.server.listenAddress())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1626,6 +1628,154 @@ func TestAPI_Iteration4Hardening(t *testing.T) {
 		defer aFresh.Shutdown()
 		if aFresh.server == aLoop.server || aFresh.server.stopped {
 			t.Fatal("acquireServerForInstance attached to a stopped sharedServer")
+		}
+	})
+}
+
+func TestSharedServer_DefaultGathererWithMultiDCPAndDeduplication(t *testing.T) {
+	origReg := prometheus.DefaultRegisterer
+	origGath := prometheus.DefaultGatherer
+	t.Cleanup(func() {
+		prometheus.DefaultRegisterer = origReg
+		prometheus.DefaultGatherer = origGath
+	})
+
+	t.Run("exposes promauto metrics once across multi-dcp without go/process duplicates", func(t *testing.T) {
+		defReg := prometheus.NewRegistry()
+		defReg.MustRegister(promcollectors.NewGoCollector())
+		defReg.MustRegister(promcollectors.NewProcessCollector(promcollectors.ProcessCollectorOpts{}))
+		prometheus.DefaultRegisterer = defReg
+		prometheus.DefaultGatherer = defReg
+
+		freshness := promauto.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "external_end_to_end_freshness_histogram_seconds",
+			Help:    "External end to end freshness at indexer processing in seconds",
+			Buckets: []float64{0.1, 1},
+		}, []string{"live", "consumer_type", "app_type"})
+		freshness.WithLabelValues("true", "es", "api").Observe(0.25)
+
+		c1 := prometheus.NewGauge(prometheus.GaugeOpts{Name: "custom_instance_gauge", Help: "inst"})
+		c1.Set(11)
+		c2 := prometheus.NewGauge(prometheus.GaugeOpts{Name: "custom_instance_gauge", Help: "inst"})
+		c2.Set(22)
+
+		port := allocateFreePort(t)
+		a1 := NewAPI(&config.Dcp{
+			BucketName: "orders",
+			API:        config.API{BindAddress: "127.0.0.1", Port: port},
+			Metric:     config.Metric{Path: "/metrics"},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "orders-group"}},
+		}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, []prometheus.Collector{c1}, EventBus.New()).(*api)
+		a2 := NewAPI(&config.Dcp{
+			BucketName: "users",
+			API:        config.API{BindAddress: "127.0.0.1", Port: port},
+			Metric:     config.Metric{Path: "/metrics"},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "users-group"}},
+		}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, []prometheus.Collector{c2}, EventBus.New()).(*api)
+		defer a2.Shutdown()
+
+		// Direct composite Gather must return zero duplicate-metric errors even with Go/Process collectors in DefaultGatherer.
+		compReg := &compositeRegistry{Registerer: a1.server.baseRegistry, server: a1.server}
+		if _, err := compReg.Gather(); err != nil {
+			t.Fatalf("compositeRegistry.Gather() returned unexpected error: %v", err)
+		}
+
+		code, body := doRequest(t, a1, http.MethodGet, "/metrics", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET /metrics = %d, want 200", code)
+		}
+		wantFreshness := `external_end_to_end_freshness_histogram_seconds_count{app_type="api",consumer_type="es",live="true"} 1`
+		if cnt := strings.Count(body, "external_end_to_end_freshness_histogram_seconds_count{"); cnt != 1 || !strings.Contains(body, wantFreshness) {
+			t.Fatalf("expected single unlabeled promauto histogram series (%d found):\n%s", cnt, body)
+		}
+		if cnt := strings.Count(body, "# TYPE go_goroutines gauge"); cnt != 1 {
+			t.Fatalf("expected single go_goroutines family, got %d", cnt)
+		}
+		for _, want := range []string{
+			`custom_instance_gauge{bucket="orders",group="orders-group"} 11`,
+			`custom_instance_gauge{bucket="users",group="users-group"} 22`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("missing multi-dcp metric %q in:\n%s", want, body)
+			}
+		}
+
+		// Closing one instance removes its metrics while preserving sibling and DefaultGatherer metrics.
+		a1.Shutdown()
+		code, body = doRequest(t, a2, http.MethodGet, "/metrics", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET /metrics after a1 shutdown = %d, want 200", code)
+		}
+		if strings.Contains(body, `group="orders-group"`) {
+			t.Fatalf("expected orders-group removed after shutdown:\n%s", body)
+		}
+		if !strings.Contains(body, `custom_instance_gauge{bucket="users",group="users-group"} 22`) || !strings.Contains(body, wantFreshness) {
+			t.Fatalf("expected users-group and promauto metric preserved:\n%s", body)
+		}
+	})
+
+	t.Run("skips DefaultGatherer duplicate when promauto collector is also passed to SetMetricCollectors", func(t *testing.T) {
+		defReg := prometheus.NewRegistry()
+		prometheus.DefaultRegisterer = defReg
+		prometheus.DefaultGatherer = defReg
+
+		sharedHist := promauto.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "shared_promauto_and_explicit_seconds",
+			Help:    "Registered via both promauto and SetMetricCollectors",
+			Buckets: []float64{1},
+		}, []string{"live"})
+		sharedHist.WithLabelValues("true").Observe(0.5)
+
+		inst := NewAPI(&config.Dcp{
+			BucketName: "orders",
+			Metric:     config.Metric{Path: "/metrics"},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "orders-group"}},
+		}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, []prometheus.Collector{sharedHist}, EventBus.New()).(*api)
+		defer inst.Shutdown()
+
+		compReg := &compositeRegistry{Registerer: inst.server.baseRegistry, server: inst.server}
+		if _, err := compReg.Gather(); err != nil {
+			t.Fatalf("compositeRegistry.Gather() returned unexpected error: %v", err)
+		}
+		code, body := doRequest(t, inst, http.MethodGet, "/metrics", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET /metrics = %d, want 200", code)
+		}
+		if cnt := strings.Count(body, "shared_promauto_and_explicit_seconds_count{"); cnt != 1 {
+			t.Fatalf("expected exactly 1 labeled series (no unlabeled duplicate), got %d:\n%s", cnt, body)
+		}
+		want := `shared_promauto_and_explicit_seconds_count{bucket="orders",group="orders-group",live="true"} 1`
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected labeled instance metric %q in:\n%s", want, body)
+		}
+		// Base registry still exposes go_goroutines even when DefaultGatherer lacks GoCollector.
+		if !strings.Contains(body, "go_goroutines ") {
+			t.Fatalf("expected baseRegistry go_goroutines even with empty DefaultGatherer")
+		}
+	})
+
+	t.Run("handles nil and panicking DefaultGatherer gracefully", func(t *testing.T) {
+		c := prometheus.NewGauge(prometheus.GaugeOpts{Name: "surviving_instance_metric", Help: "ok"})
+		c.Set(7)
+		inst := NewAPI(&config.Dcp{
+			BucketName: "b",
+			Metric:     config.Metric{Path: "/metrics"},
+			Dcp:        config.ExternalDcp{Group: config.DCPGroup{Name: "g"}},
+		}, &fakeAPIClient{}, &stallAndResetMockStream{}, nil, []prometheus.Collector{c}, EventBus.New()).(*api)
+		defer inst.Shutdown()
+
+		prometheus.DefaultGatherer = nil
+		code, body := doRequest(t, inst, http.MethodGet, "/metrics", nil)
+		if code != http.StatusOK || !strings.Contains(body, `surviving_instance_metric{bucket="b",group="g"} 7`) {
+			t.Fatalf("nil DefaultGatherer: code=%d body=%s", code, body)
+		}
+
+		prometheus.DefaultGatherer = prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+			panic("boom default gatherer")
+		})
+		code, body = doRequest(t, inst, http.MethodGet, "/metrics", nil)
+		if code != http.StatusOK || !strings.Contains(body, `surviving_instance_metric{bucket="b",group="g"} 7`) {
+			t.Fatalf("panicking DefaultGatherer: code=%d body=%s", code, body)
 		}
 	})
 }

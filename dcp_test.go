@@ -317,6 +317,58 @@ func TestDcp_StartCommitRebalanceAndClose(t *testing.T) {
 	}
 }
 
+func TestDcpExportsMetricsWithoutAPI(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "application_metric"}))
+	cfg := &config.Dcp{
+		API:                config.API{Disabled: true},
+		Metric:             config.Metric{Registerer: registry},
+		Metadata:           config.Metadata{Type: config.MetadataTypeNoop, ReadOnly: true},
+		RollbackMitigation: config.RollbackMitigation{Disabled: true},
+		HealthCheck:        config.HealthCheck{Disabled: true},
+		Checkpoint:         config.Checkpoint{Type: "auto", Interval: time.Hour, AutoReset: "earliest"},
+	}
+	cfg.Dcp.Group.Name = "embedded-metrics"
+	cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+	cfg.Dcp.Group.Membership.MemberNumber = 1
+	cfg.Dcp.Group.Membership.TotalMembers = 1
+	d := newUnitDcp(cfg, &fakeDcpClient{numVBuckets: 2})
+	d.SetMetricCollectors(prometheus.NewCounter(prometheus.CounterOpts{Name: "connector_metric"}))
+	go d.Start()
+	t.Cleanup(d.Close)
+	select {
+	case <-d.WaitUntilReady():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DCP to start")
+	}
+	if d.api != nil {
+		t.Fatal("unexpected HTTP API in embedded metrics mode")
+	}
+
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make(map[string]bool, len(families))
+	for _, family := range families {
+		names[family.GetName()] = true
+	}
+	for _, name := range []string{"application_metric", "connector_metric", "cbgo_active_stream_current"} {
+		if !names[name] {
+			t.Errorf("missing metric %q", name)
+		}
+	}
+
+	d.Close()
+	families, err = registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(families) != 1 || families[0].GetName() != "application_metric" {
+		t.Fatalf("expected only the application's metrics after close, got %v", families)
+	}
+}
+
 type fakeHTTPClient struct {
 	connectErr    error
 	version       *couchbase.Version

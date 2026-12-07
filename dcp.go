@@ -98,6 +98,7 @@ type dcp struct {
 	stopCh               chan struct{}
 	closedCh             chan struct{}
 	metricCollectors     []prometheus.Collector
+	metricRegisterer     *metric.Registerer
 	mu                   sync.RWMutex
 	readyOnce            sync.Once
 	closeOnce            sync.Once
@@ -295,8 +296,16 @@ func (s *dcp) startOptionalServices(st stream.Stream, vbd stream.VBucketDiscover
 		s.leaderElection.Start()
 	}
 
-	if !s.config.API.Disabled {
+	if !s.config.API.Disabled || s.config.Metric.Registerer != nil {
 		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, st, vbd))
+	}
+	if s.config.Metric.Registerer != nil {
+		s.metricRegisterer = metric.WrapWithRegisterer(s.config.Metric.Registerer)
+		if err := s.metricRegisterer.RegisterAll(s.metricCollectors); err != nil {
+			logger.Log.Error("some metric collectors cannot be registered", "error", err)
+		}
+	}
+	if !s.config.API.Disabled {
 		s.api = api.NewAPI(s.config, s.client, st, s.serviceDiscovery, s.metricCollectors, s.bus)
 		apiInstance := s.api
 		apiDone := make(chan struct{})
@@ -646,6 +655,9 @@ func (s *dcp) close() {
 		s.mu.Unlock()
 
 		s.closeReadyCh()
+		if s.metricRegisterer != nil {
+			s.metricRegisterer.UnregisterAll()
+		}
 		for _, col := range collectors {
 			if closer, ok := col.(interface{ Close() }); ok {
 				closer.Close()

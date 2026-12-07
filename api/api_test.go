@@ -961,7 +961,7 @@ func TestAPI_EdgeAndSharedServerFallbackBranches(t *testing.T) {
 	}
 
 	// Listen error when port is already bound.
-	blocker, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	blocker, err := net.Listen("tcp", a1.server.listenAddress())
 	if err != nil {
 		t.Fatal(err)
 	}

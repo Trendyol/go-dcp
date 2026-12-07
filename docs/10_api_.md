@@ -98,6 +98,25 @@ The `metric/collector.go` collector exposes per-vBucket and instance-level metri
 
 See the complete metric reference in the [README](../README.md#exposed-metrics), a multi-instance shared `/metrics` example in [`examples/multi`](../examples/multi), and a ready-to-run Prometheus + Grafana stack in [`examples/grafana`](../examples/grafana).
 
+## Exposing metrics through an existing server
+
+In embedded applications, set `cfg.API.Disabled = true` and assign your
+application's Prometheus registerer to `cfg.Metric.Registerer` before creating
+the DCP instance:
+
+```go
+cfg.API.Disabled = true
+cfg.Metric.Registerer = prometheus.DefaultRegisterer
+```
+
+The application's handler, for example `promhttp.Handler()` for the default
+registry, then serves both application and DCP metrics. Collectors passed through
+`SetMetricCollectors` are registered there too. go-dcp unregisters its own
+collectors when it closes. The registerer is a Go-only option and is ignored in
+YAML. Use `prometheus.WrapRegistererWith` to attach labels in this mode;
+the built-in server's automatic instance labels do not apply. If multiple
+instances share the same registry, use distinct label values for each instance.
+
 ## How the API Works Internally
 
 The API is built on [Fiber v2](https://gofiber.io/) with production defaults (`ReadTimeout: 10s`, `WriteTimeout: 10s`, `IdleTimeout: 30s`, `BodyLimit: 1MB`, `recover` panic-recovery middleware, and graceful shutdown with a 5s timeout).

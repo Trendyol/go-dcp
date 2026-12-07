@@ -20,6 +20,7 @@ import (
 	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/couchbase/gocbcore/v10"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
@@ -128,8 +129,9 @@ type API struct {
 }
 
 type Metric struct {
-	Path   string            `yaml:"path"`
-	Labels map[string]string `yaml:"labels"`
+	Path       string                `yaml:"path"`
+	Labels     map[string]string     `yaml:"labels"`
+	Registerer prometheus.Registerer `yaml:"-" json:"-" mapstructure:"-"`
 }
 
 type LeaderElection struct {
@@ -1185,6 +1187,9 @@ const (
 )
 
 func (c *Dcp) Validate() error {
+	if c.Metric.Registerer != nil && !c.API.Disabled {
+		return errors.New("metric registerer requires api.disabled")
+	}
 	if c.Dcp.Group.Membership.TotalMembers < 1 || c.Dcp.Group.Membership.TotalMembers > MaxTotalMembers {
 		return fmt.Errorf("totalMembers must be between 1 and %d, got %d", MaxTotalMembers, c.Dcp.Group.Membership.TotalMembers)
 	}

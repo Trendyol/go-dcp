@@ -45,35 +45,88 @@ type compositeRegistry struct {
 	server *sharedServer
 }
 
+type gatherOutcome struct {
+	mfs []*dto.MetricFamily
+	err error
+}
+
+func gatherSafe(g prometheus.Gatherer) (out gatherOutcome) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			logger.Log.Error("panic while gathering prometheus metrics", "panic", rec)
+			out = gatherOutcome{err: fmt.Errorf("metric gather panic: %v", rec)}
+		}
+	}()
+	mfs, err := g.Gather()
+	return gatherOutcome{mfs: mfs, err: err}
+}
+
+func filterMetricFamiliesExcluding(candidate []*dto.MetricFamily, existing []gatherOutcome) []*dto.MetricFamily {
+	if len(candidate) == 0 {
+		return candidate
+	}
+	seen := make(map[string]struct{})
+	for i := range existing {
+		for _, mf := range existing[i].mfs {
+			if mf != nil && mf.GetName() != "" {
+				seen[mf.GetName()] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return candidate
+	}
+	filtered := make([]*dto.MetricFamily, 0, len(candidate))
+	for _, mf := range candidate {
+		if mf == nil {
+			continue
+		}
+		if _, dup := seen[mf.GetName()]; dup {
+			continue
+		}
+		filtered = append(filtered, mf)
+	}
+	return filtered
+}
+
 func (r *compositeRegistry) Gather() ([]*dto.MetricFamily, error) {
-	gatherers, release := r.server.snapshotGatherers()
+	gatherers, defaultGatherer, release := r.server.snapshotGatherers()
 	defer release()
 
-	if len(gatherers) <= 1 {
+	total := len(gatherers)
+	if defaultGatherer != nil {
+		total++
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	if total == 1 && defaultGatherer == nil {
 		return prometheus.Gatherers(gatherers).Gather()
 	}
 
-	type gatherOutcome struct {
-		mfs []*dto.MetricFamily
-		err error
-	}
-	outcomes := make([]gatherOutcome, len(gatherers))
+	outcomes := make([]gatherOutcome, total)
 	var wg sync.WaitGroup
 	for i, g := range gatherers {
 		wg.Add(1)
 		go func(idx int, gatherer prometheus.Gatherer) {
 			defer wg.Done()
-			defer func() {
-				if rec := recover(); rec != nil {
-					logger.Log.Error("panic while gathering prometheus metrics", "panic", rec)
-					outcomes[idx] = gatherOutcome{err: fmt.Errorf("metric gather panic: %v", rec)}
-				}
-			}()
-			mfs, err := gatherer.Gather()
-			outcomes[idx] = gatherOutcome{mfs: mfs, err: err}
+			outcomes[idx] = gatherSafe(gatherer)
 		}(i, g)
 	}
+	if defaultGatherer != nil {
+		defaultIdx := len(gatherers)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			outcomes[defaultIdx] = gatherSafe(defaultGatherer)
+		}()
+	}
 	wg.Wait()
+
+	if defaultGatherer != nil {
+		defaultIdx := len(gatherers)
+		outcomes[defaultIdx].mfs = filterMetricFamiliesExcluding(outcomes[defaultIdx].mfs, outcomes[:defaultIdx])
+	}
 
 	preGathered := make(prometheus.Gatherers, len(outcomes))
 	for i := range outcomes {
@@ -675,7 +728,7 @@ func (s *sharedServer) detach(inst *api) {
 	inst.inFlight.Wait()
 }
 
-func (s *sharedServer) snapshotGatherers() ([]prometheus.Gatherer, func()) {
+func (s *sharedServer) snapshotGatherers() ([]prometheus.Gatherer, prometheus.Gatherer, func()) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -689,7 +742,7 @@ func (s *sharedServer) snapshotGatherers() ([]prometheus.Gatherer, func()) {
 			gatherers = append(gatherers, inst.gatherer)
 		}
 	}
-	return gatherers, func() {
+	return gatherers, prometheus.DefaultGatherer, func() {
 		for _, inst := range held {
 			inst.inFlight.Done()
 		}

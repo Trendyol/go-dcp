@@ -308,7 +308,7 @@ Prometheus metrics are exposed at `metric.path` (default `/metrics`, unauthentic
 
 ### Exposed Metrics
 
-In addition to Go runtime, process, and `fiberprometheus` HTTP metrics, every `cbgo_*` metric below (and custom collectors passed via `SetMetricCollectors`) automatically carries `bucket` and `group` labels when configured, plus any custom `metric.labels` (never overwriting existing variable labels). Lag gauges are omitted on a scrape if the cached high-seqNo fetch (`3s` timeout, `2s` TTL, `singleflight`) fails; under `consistent` assignment, `cbgo_vbucket_range_start_current` / `cbgo_vbucket_range_end_current` report the min/max assigned vBucket ID (`0` when empty).
+In addition to Go runtime, process, `fiberprometheus` HTTP metrics, and process-global `prometheus.DefaultGatherer` metrics (e.g., `promauto.New*`, gathered once per scrape with duplicate family names from the base registry or active instances skipped), every `cbgo_*` metric below (and custom collectors passed via `SetMetricCollectors`) automatically carries `bucket` and `group` labels when configured, plus any custom `metric.labels` (never overwriting existing variable labels). Lag gauges are omitted on a scrape if the cached high-seqNo fetch (`3s` timeout, `2s` TTL, `singleflight`) fails; under `consistent` assignment, `cbgo_vbucket_range_start_current` / `cbgo_vbucket_range_end_current` report the min/max assigned vBucket ID (`0` when empty).
 
 | Metric Name                            | Description                                             | Labels                                        | Value Type |
 |----------------------------------------|---------------------------------------------------------|-----------------------------------------------|------------|

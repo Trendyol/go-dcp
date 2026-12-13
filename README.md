@@ -11,6 +11,7 @@ This repository contains a Go implementation of a Couchbase Database Change Prot
   * [Bucket, Scope, and Collection Filtering](#bucket-scope-and-collection-filtering)
 * [Environment Variables](#environment-variables)
 * [Monitoring](#monitoring)
+* [Internal Connector Storage](#internal-connector-storage)
 * [Compatibility](#compatibility)
 * [Breaking Changes](#breaking-changes)
 * [Examples](#examples)
@@ -96,7 +97,7 @@ You can construct a client with:
 - `dcp.NewBatchDcp(cfg, batchCfg, batchHandler)` / `dcp.NewBatchDcpWithLogger(...)` — opt-in micro-batch wrapper backed by `models.BatchConsumer` (arena-copied owned payloads, FIFO flush by `MaxEvents`, `MaxBytes`, `FlushInterval`, rebalance, checkpoint, and stream stop, plus `batch.Ack()` / `batch.Commit()` or `AutoAck`).
 - `dcp.ResetCheckpoints(ctx, cfg, req)` — programmatic offline checkpoint reset helper supporting `clear`, `earliest`, `latest`, and `offsets`. On `file`/`noop` metadata it skips dialing Couchbase for `clear`, `earliest` (unless `checkpoint.autoReset` is `latest`/`offsets`), and explicit-vBucket `offsets` with resolved `vbUUID`s (`vbUUID > 0` or `seqNo == 0`); on `couchbase` metadata it also reserves and publishes dual reset epochs so live pods converge automatically. Returns `stream.ErrReadOnlyMetadata` when `metadata.readOnly` is `true`.
 
-> Configuration setters (`SetMetadata`, `SetMetricCollectors`, `SetEventHandler`, `SetSystemEventHandler`) must be called before `Start()`; calls after `Start()` or `Close()` are ignored with a warning. `SetMetricCollectors` appends across calls.
+> Configuration setters (`SetMetadata`, `SetMetricCollectors`, `SetEventHandler`, `SetSystemEventHandler`, `dcp.SetStorage`) must be called before `Start()`; calls after `Start()` or `Close()` are ignored with a warning. `SetMetricCollectors` appends across calls.
 
 #### Zero-Allocation `TypedConsumer` Example
 
@@ -184,6 +185,14 @@ See [examples/typed/main.go](examples/typed/main.go) for a complete runnable exa
 | `metadata.type`                          |      string       |    no    | couchbase  | Metadata storage backend: `couchbase`, `file`, or `noop`. Couchbase metadata bounds concurrent KV ops and materializes only dirty vBuckets during saves.                                                                                      |
 | `metadata.readOnly`                      |       bool        |    no    |   false    | Wraps metadata in a read-only adapter so checkpoints are loaded but never written (useful for debugging).                                                                                                                                     |
 | `metadata.config`                        | map[string]string |    no    |  *not set  | For `couchbase`: `hosts`, `username`, `password`, `bucket`, `scope`, `collection`, `maxQueueSize` (`2048`), `maxConcurrency` (`64`), `connectionBufferSize` (`512kb` x Node Count), `connectionTimeout` (`1m`), `secureConnection`, `rootCAPath`. For `file`: `fileName`. |
+| `storage.disabled`                       |       bool        |    no    |   false    | Disable internal connector state storage (`dcp.GetStorage` returns `storage.ErrDisabled` on operations and skips storage metrics).                                                                                                                                            |
+| `storage.readOnly`                       |       bool        |    no    |   false    | Put internal connector state storage in read-only mode (`ErrReadOnly` on writes; reads/watches still allowed). When `storage.target` resolves to Couchbase metadata and `metadata.type` is `couchbase`, `metadata.readOnly: true` also makes storage read-only.             |
+| `storage.target`                         |      string       |    no    |    auto    | Target bucket for connector state storage (`auto`: reuses `metadata` KV agent if configured, otherwise `source` KV agent; `metadata`: requires Couchbase metadata/membership; `source`: forces the existing source bucket connection). Always reuses an existing connection. |
+| `storage.scope`                          |      string       |    no    |  *not set  | Optional scope override for connector state storage (no whitespace, control chars, or `"*"`; defaults to metadata scope for `metadata` target, or `_default` for `source` target).                                                                                           |
+| `storage.collection`                     |      string       |    no    |  *not set  | Optional collection override for connector state storage (required and must be non-default whenever the resolved `storage.scope` is non-default; no whitespace, control chars, or `"*"`).                                                                                      |
+| `storage.defaultWatchInterval`           |   time.Duration   |    no    |     1s     | Default KV CAS polling interval for `storage.Storage.Watch` (jittered `±20%` via `crypto/rand`; floored at `50ms`).                                                                                                                                                         |
+| `storage.maxValueSizeBytes`              |        int        |    no    |   65536    | Maximum value byte size per connector state document (`0` defaults to `64 KiB`; max `1048576` / `1 MiB`).                                                                                                                                                                   |
+| `storage.maxWatchers`                    |        int        |    no    |     32     | Maximum concurrent KV key watchers per `go-dcp` instance (`0` defaults to `32`; max `256`).                                                                                                                                                                                 |
 | `api.disabled`                           |       bool        |    no    |   false    | Disable the HTTP API server (metrics, health, rebalance, membership, and debug endpoints).                                                                                                                                                    |
 | `api.bindAddress`                        |      string       |    no    |  `""`      | Optional IP/hostname bind address for the HTTP API listener (default `""` listens on `:<port>`). Rejects whitespace and control characters.                                                                                                   |
 | `api.port`                               |        int        |    no    |    8080    | HTTP API listen port (`0..65535`; `0` defaults to `8080` via `ApplyDefaults*`). Multiple `go-dcp` instances in the same process sharing the same `(api.bindAddress, api.port)` share a single HTTP server. Must differ from `leaderElection.rpc.port` when both are enabled. |
@@ -358,6 +367,34 @@ In addition to Go runtime, process, `fiberprometheus` HTTP metrics, and process-
 | `cbgo_collection_event_total`          | Cluster-deduplicated scope & collection lifecycle event counts | `type`: `collection_created`/`deleted`/`flushed`/`modified`, `scope_created`/`deleted` | Counter    |
 | `cbgo_collection_manifest_uid_current` | Latest observed Couchbase collection manifest UID              | N/A                                             | Gauge      |
 | `cbgo_active_collection_count_current` | Current number of active tracked collections                   | N/A                                             | Gauge      |
+| `cbgo_storage_operations_total`        | Total internal connector storage operations by op and status   | `op` (`get`/`create`/`set`/`update`/`delete`/`watch_poll`), `status` (`success`/`error`) | Counter |
+| `cbgo_storage_operation_duration_seconds_total` | Cumulative duration of internal connector storage operations (s) | `op` (`get`/`create`/`set`/`update`/`delete`/`watch_poll`) | Counter |
+| `cbgo_storage_active_watchers`         | Current number of active connector storage KV key watchers     | N/A                                             | Gauge      |
+
+### Internal Connector Storage
+
+Connectors can persist and watch shared coordination state across pods (e.g., last merge timestamps or distributed leases) using `dcp.GetStorage(client)` and `github.com/Trendyol/go-dcp/storage` with **zero extra bucket connections**. Documents are stored under `_connector:cbgo:_state:<encodedGroup>:<n.namespace-or-_>:<key>` (max 250 bytes, non-empty `[A-Za-z0-9._-]` namespace/key segments, and no whitespace/control characters in `dcp.group.name`), which DCP ignores in `observer` before time filtering, decoding, and metric counting.
+
+```go
+store, _ := dcp.GetStorage(client).Namespace("bigquery")
+watcher, _ := store.Watch(ctx, "merge_state", storage.WithEmitInitial(true))
+defer watcher.Close()
+
+// Atomic CAS read-modify-write with native Couchbase TTL:
+_, _, _ = storage.UpdateJSON(ctx, store, "merge_state", func(cur mergeState, _ bool) (mergeState, bool, error) {
+    cur.LastMergeAt = time.Now().UTC()
+    return cur, true, nil
+}, storage.WithTTL(24*time.Hour))
+
+// Or acquire a TTL-bounded distributed lease with monotonic FencingToken across pods:
+leases := storage.NewLeaseManager(store)
+handle, acquired, _ := leases.TryAcquire(ctx, "merge_lock", podID, time.Minute)
+if acquired {
+    defer leases.Release(ctx, handle)
+}
+```
+
+Use `storage.NewMemoryStorage()` and `dcp.SetStorage(client, mem)` (call before `Start()`) in connector unit tests without Couchbase.
 
 ### Compatibility
 

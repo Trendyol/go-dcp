@@ -65,6 +65,14 @@ const (
 	DcpPriorityHigh                                 = "high"
 	VBucketAssignmentRange                          = "range"
 	VBucketAssignmentConsistent                     = "consistent"
+	StorageTargetAuto                               = "auto"
+	StorageTargetMetadata                           = "metadata"
+	StorageTargetSource                             = "source"
+	DefaultStorageWatchInterval                     = time.Second
+	DefaultStorageMaxValueSizeBytes                 = 64 * 1024
+	DefaultStorageMaxWatchers                       = 32
+	MaxStorageValueSizeBytes                        = 1024 * 1024
+	MaxStorageWatchersLimit                         = 256
 )
 
 type DcpMode string
@@ -198,6 +206,19 @@ type Metadata struct {
 	ReadOnly bool              `yaml:"readOnly"`
 }
 
+// Storage configures the internal KV state store exposed to connectors via dcp.GetStorage.
+// It always reuses an existing Couchbase KV connection (metaAgent or source agent).
+type Storage struct {
+	Target               string        `yaml:"target"`
+	Scope                string        `yaml:"scope"`
+	Collection           string        `yaml:"collection"`
+	DefaultWatchInterval time.Duration `yaml:"defaultWatchInterval"`
+	MaxValueSizeBytes    int           `yaml:"maxValueSizeBytes"`
+	MaxWatchers          int           `yaml:"maxWatchers"`
+	Disabled             bool          `yaml:"disabled"`
+	ReadOnly             bool          `yaml:"readOnly"`
+}
+
 type Logging struct {
 	Level string `yaml:"level"`
 }
@@ -212,6 +233,7 @@ type Dcp struct {
 	ScopeName                 string             `yaml:"scopeName"`
 	Password                  string             `yaml:"password"`
 	Metadata                  Metadata           `yaml:"metadata"`
+	Storage                   Storage            `yaml:"storage"`
 	Hosts                     []string           `yaml:"hosts"`
 	CollectionNames           []string           `yaml:"collectionNames"`
 	Scopes                    []ScopeFilter      `yaml:"scopes"`
@@ -1110,6 +1132,8 @@ func (c Dcp) LogValue() slog.Value {
 		slog.String("group", c.Dcp.Group.Name),
 		slog.String("metadataType", c.Metadata.Type),
 		slog.String("membershipType", c.Dcp.Group.Membership.Type),
+		slog.String("storageTarget", c.Storage.Target),
+		slog.Bool("storageDisabled", c.Storage.Disabled),
 		slog.Bool("secureConnection", c.SecureConnection),
 		slog.Bool("apiAuthEnabled", c.API.AuthToken != ""),
 	)
@@ -1221,6 +1245,9 @@ func (c *Dcp) Validate() error {
 		return err
 	}
 	if err := c.validateMetadataMembershipAndLeader(); err != nil {
+		return err
+	}
+	if err := c.validateStorage(); err != nil {
 		return err
 	}
 	if strings.IndexFunc(c.API.BindAddress, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
@@ -1363,6 +1390,118 @@ func (c *Dcp) validateLoggingScopesAndLabels() error {
 		}
 	}
 	return nil
+}
+
+func validateStorageTargetName(field, val string) error {
+	if val == "" {
+		return nil
+	}
+	if !utf8.ValidString(val) {
+		return fmt.Errorf("%s must be valid UTF-8", field)
+	}
+	if val == WildcardScopeName || val == WildcardCollectionName {
+		return fmt.Errorf("%s cannot be wildcard %q", field, val)
+	}
+	if strings.IndexFunc(val, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
+		return fmt.Errorf("%s %q contains whitespace or control characters", field, val)
+	}
+	return nil
+}
+
+func (c *Dcp) hasCouchbaseMetadataOrMembership() bool {
+	metaType := strings.TrimSpace(c.Metadata.Type)
+	memType := strings.TrimSpace(c.Dcp.Group.Membership.Type)
+	return metaType == "" || metaType == MetadataTypeCouchbase ||
+		memType == "" || memType == MembershipTypeCouchbase
+}
+
+func (c *Dcp) validateStorage() error {
+	target := strings.ToLower(strings.TrimSpace(c.Storage.Target))
+	hasCBBackend := c.hasCouchbaseMetadataOrMembership()
+
+	switch target {
+	case "", StorageTargetAuto, StorageTargetSource:
+	case StorageTargetMetadata:
+		if !c.Storage.Disabled && !hasCBBackend {
+			return errors.New("storage.target \"metadata\" requires couchbase metadata or couchbase membership")
+		}
+	default:
+		return fmt.Errorf(
+			"invalid storage.target %q: must be %q, %q, or %q",
+			c.Storage.Target,
+			StorageTargetAuto,
+			StorageTargetMetadata,
+			StorageTargetSource,
+		)
+	}
+	if c.Storage.DefaultWatchInterval < 0 {
+		return fmt.Errorf("storage.defaultWatchInterval must be non-negative, got %s", c.Storage.DefaultWatchInterval)
+	}
+	if c.Storage.MaxValueSizeBytes < 0 || c.Storage.MaxValueSizeBytes > MaxStorageValueSizeBytes {
+		return fmt.Errorf(
+			"storage.maxValueSizeBytes must be between 0 and %d, got %d",
+			MaxStorageValueSizeBytes,
+			c.Storage.MaxValueSizeBytes,
+		)
+	}
+	if c.Storage.MaxWatchers < 0 || c.Storage.MaxWatchers > MaxStorageWatchersLimit {
+		return fmt.Errorf(
+			"storage.maxWatchers must be between 0 and %d, got %d",
+			MaxStorageWatchersLimit,
+			c.Storage.MaxWatchers,
+		)
+	}
+	return c.validateStorageScopeAndCollection(target, hasCBBackend)
+}
+
+func (c *Dcp) validateStorageScopeAndCollection(target string, hasCBBackend bool) error {
+	if err := validateStorageTargetName("storage.scope", c.Storage.Scope); err != nil {
+		return err
+	}
+	if err := validateStorageTargetName("storage.collection", c.Storage.Collection); err != nil {
+		return err
+	}
+	if c.Storage.Disabled {
+		return nil
+	}
+	if c.Storage.Scope != "" && c.Storage.Scope != DefaultScopeName && c.Storage.Collection == "" {
+		return errors.New("storage.collection is required when storage.scope is non-default")
+	}
+	effScope, effColl := c.resolveStorageScopeCollection(target, hasCBBackend)
+	if effScope != DefaultScopeName && effColl == DefaultCollectionName {
+		return fmt.Errorf("storage.collection must be non-default when resolved storage scope is %q", effScope)
+	}
+	return nil
+}
+
+func (c *Dcp) resolveStorageScopeCollection(target string, hasCBBackend bool) (string, string) {
+	scope := DefaultScopeName
+	collection := DefaultCollectionName
+	usesMeta := target == StorageTargetMetadata || ((target == "" || target == StorageTargetAuto) && hasCBBackend)
+	if usesMeta {
+		if metaCfg, err := c.ParseCouchbaseMetadata(); err == nil && metaCfg != nil {
+			if metaCfg.Scope != "" {
+				scope = metaCfg.Scope
+			}
+			if metaCfg.Collection != "" {
+				collection = metaCfg.Collection
+			}
+		} else if c.Metadata.Config != nil {
+			if s := strings.TrimSpace(c.Metadata.Config[CouchbaseMetadataScopeConfig]); s != "" {
+				scope = s
+			}
+			if col := strings.TrimSpace(c.Metadata.Config[CouchbaseMetadataCollectionConfig]); col != "" {
+				collection = col
+			}
+		}
+	}
+	if c.Storage.Scope != "" {
+		scope = c.Storage.Scope
+	}
+	if c.Storage.Collection != "" {
+		collection = c.Storage.Collection
+	}
+	return scope, collection
 }
 
 func (c *Dcp) validateRPCTLS() error {
@@ -1902,6 +2041,14 @@ func (m CouchbaseMetadata) String() string {
 	)
 }
 
+// ParseCouchbaseMetadata parses metadata.config without panicking.
+func (c *Dcp) ParseCouchbaseMetadata() (*CouchbaseMetadata, error) {
+	if c == nil {
+		return nil, errors.New("dcp config is nil")
+	}
+	return c.parseCouchbaseMetadata()
+}
+
 func (c *Dcp) GetCouchbaseMetadata() *CouchbaseMetadata {
 	m, err := c.parseCouchbaseMetadata()
 	if err != nil {
@@ -1930,6 +2077,7 @@ func (c *Dcp) ApplyDefaultsWithoutLoggingErr() error {
 	c.applyDefaultLeaderElection()
 	c.applyDefaultDcp()
 	c.applyDefaultMetadata()
+	c.applyDefaultStorage()
 	return nil
 }
 
@@ -2215,6 +2363,22 @@ func (c *Dcp) applyDefaultMetadata() {
 	c.Metadata.Type = strings.TrimSpace(c.Metadata.Type)
 	if c.Metadata.Type == "" {
 		c.Metadata.Type = MetadataTypeCouchbase
+	}
+}
+
+func (c *Dcp) applyDefaultStorage() {
+	c.Storage.Target = strings.ToLower(strings.TrimSpace(c.Storage.Target))
+	if c.Storage.Target == "" {
+		c.Storage.Target = StorageTargetAuto
+	}
+	if c.Storage.DefaultWatchInterval == 0 {
+		c.Storage.DefaultWatchInterval = DefaultStorageWatchInterval
+	}
+	if c.Storage.MaxValueSizeBytes == 0 {
+		c.Storage.MaxValueSizeBytes = DefaultStorageMaxValueSizeBytes
+	}
+	if c.Storage.MaxWatchers == 0 {
+		c.Storage.MaxWatchers = DefaultStorageMaxWatchers
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/Trendyol/go-dcp/metric"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/servicediscovery"
+	"github.com/Trendyol/go-dcp/storage"
 	"github.com/Trendyol/go-dcp/stream"
 	"github.com/Trendyol/go-dcp/tracing"
 	"github.com/asaskevich/EventBus"
@@ -53,6 +54,33 @@ type Dcp interface {
 	SetMetricCollectors(collectors ...prometheus.Collector)
 	SetEventHandler(handler models.EventHandler)
 	SetSystemEventHandler(handler models.SystemEventHandler)
+}
+
+// StorageProvider is implemented by Dcp instances exposing internal connector state Storage.
+type StorageProvider interface {
+	GetStorage() storage.Storage
+}
+
+// StorageSetter is implemented by Dcp instances allowing custom Storage injection before Start.
+// It returns true if the replacement was applied, or false if ignored after Start/Close.
+type StorageSetter interface {
+	SetStorage(s storage.Storage) bool
+}
+
+// GetStorage returns the internal connector state Storage attached to d, or nil if unavailable.
+func GetStorage(d Dcp) storage.Storage {
+	st, _ := storage.From(d)
+	return st
+}
+
+// SetStorage overrides the Storage attached to d before Start (useful for unit tests).
+// Returns true only when d supports storage injection and accepted the replacement.
+func SetStorage(d Dcp, s storage.Storage) bool {
+	setter, ok := d.(StorageSetter)
+	if !ok {
+		return false
+	}
+	return setter.SetStorage(s)
 }
 
 type permanentStreamStopper interface {
@@ -83,6 +111,7 @@ type dcp struct {
 	vBucketDiscovery     stream.VBucketDiscovery
 	serviceDiscovery     servicediscovery.ServiceDiscovery
 	metadata             metadata.Metadata
+	storage              storage.Storage
 	eventHandler         models.EventHandler
 	systemEventHandler   models.SystemEventHandler
 	client               couchbase.Client
@@ -119,6 +148,51 @@ func (s *dcp) SetMetadata(metadata metadata.Metadata) {
 		return
 	}
 	s.metadata = metadata
+}
+
+// GetStorage returns the internal connector state Storage backed by this Dcp instance's
+// existing Couchbase KV connection (reusing metaAgent or source agent with no extra connection).
+func (s *dcp) GetStorage() storage.Storage {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	st := s.storage
+	s.mu.RUnlock()
+	return st
+}
+
+func sameStorageValue(a, b storage.Storage) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+// SetStorage replaces the Storage backend before Start/Close (for custom backends or tests).
+// Returns true if applied, or false if ignored after Start/Close.
+func (s *dcp) SetStorage(st storage.Storage) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.started || s.closing {
+		s.mu.Unlock()
+		logger.Log.Warn("ignoring SetStorage call after Start/Close")
+		return false
+	}
+	prev := s.storage
+	s.storage = st
+	s.mu.Unlock()
+
+	if closer, ok := prev.(storage.Closer); ok && !sameStorageValue(prev, st) {
+		closer.Close()
+	}
+	return true
 }
 
 func (s *dcp) SetMetricCollectors(metricCollectors ...prometheus.Collector) {
@@ -297,6 +371,11 @@ func (s *dcp) startOptionalServices(st stream.Stream, vbd stream.VBucketDiscover
 
 	if !s.config.API.Disabled {
 		s.metricCollectors = append(s.metricCollectors, metric.NewMetricCollector(s.client, st, vbd))
+		if !s.config.Storage.Disabled {
+			if mp, ok := s.GetStorage().(storage.MetricProvider); ok {
+				s.metricCollectors = append(s.metricCollectors, metric.NewStorageCollector(mp))
+			}
+		}
 		s.api = api.NewAPI(s.config, s.client, st, s.serviceDiscovery, s.metricCollectors, s.bus)
 		apiInstance := s.api
 		apiDone := make(chan struct{})
@@ -689,6 +768,10 @@ func (s *dcp) close() {
 			s.bus.WaitAsync()
 		}
 
+		if closer, ok := s.GetStorage().(storage.Closer); ok {
+			closer.Close()
+		}
+
 		if s.client != nil {
 			s.client.DcpClose()
 			s.client.Close()
@@ -810,6 +893,7 @@ func newDcp(cfg *config.Dcp, consumer models.Consumer) (Dcp, error) {
 	succeeded = true
 	return &dcp{
 		client:             client,
+		storage:            couchbase.NewCBStorage(client, cfg),
 		consumer:           consumer,
 		config:             cfg,
 		version:            version,

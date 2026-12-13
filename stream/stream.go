@@ -1686,7 +1686,7 @@ func (s *stream) listen(args models.ListenerArgs) {
 		}
 		s.waitAndForward(args.Event, args.TraceContext, v.Offset, v.VbID, v.EventTime, key, args.InOSOSnapshot)
 	case models.DcpSeqNoAdvanced:
-		s.setControlOrMetaOffset(v.VbID, v.Offset, true, args.InOSOSnapshot)
+		s.setControlOrMetaOffset(v.VbID, v.Offset, !v.NonDirty, args.InOSOSnapshot)
 	case models.InternalDcpOSOSnapshot:
 		s.handleOSOSnapshot(v)
 	case models.DcpCollectionCreation:

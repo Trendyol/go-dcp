@@ -14,6 +14,7 @@ const defaultDocOpTimeout = 30 * time.Second
 var (
 	errNilAgent              = errors.New("couchbase agent is nil")
 	createDocumentFn         = CreateDocument
+	setDocumentWithCasFn     = SetDocumentWithCas
 	addDocumentWithCasFn     = AddDocumentWithCas
 	replaceDocumentWithCasFn = ReplaceDocumentWithCas
 	updateDocumentFn         = UpdateDocument
@@ -84,16 +85,10 @@ func AddDocument(ctx context.Context,
 	return err
 }
 
-// AddDocumentWithCas atomically creates a new document only if the key does not
-// exist (CmdAdd) and returns the created document's CAS.
-func AddDocumentWithCas(ctx context.Context,
+func runStoreOpWithCas(
+	ctx context.Context,
 	agent *gocbcore.Agent,
-	scopeName string,
-	collectionName string,
-	id []byte,
-	value []byte,
-	flags uint32,
-	expiry uint32,
+	invoke func(deadline time.Time, cb gocbcore.StoreCallback) (gocbcore.PendingOp, error),
 ) (gocbcore.Cas, error) {
 	if err := checkDocOpPreconditions(ctx, agent); err != nil {
 		return 0, err
@@ -103,16 +98,7 @@ func AddDocumentWithCas(ctx context.Context,
 	deadline := resolveDocOpDeadline(ctx)
 	ch := make(chan casOpOutcome, 1)
 
-	op, err := agent.Add(gocbcore.AddOptions{
-		Key:            id,
-		Value:          value,
-		Flags:          flags,
-		Deadline:       deadline,
-		Expiry:         expiry,
-		ScopeName:      scopeName,
-		CollectionName: collectionName,
-		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(result *gocbcore.StoreResult, err error) {
+	op, err := invoke(deadline, func(result *gocbcore.StoreResult, err error) {
 		var nextCas gocbcore.Cas
 		if result != nil {
 			nextCas = result.Cas
@@ -128,6 +114,31 @@ func AddDocumentWithCas(ctx context.Context,
 
 	out := <-ch
 	return out.cas, out.err
+}
+
+// AddDocumentWithCas atomically creates a new document only if the key does not
+// exist (CmdAdd) and returns the created document's CAS.
+func AddDocumentWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	value []byte,
+	flags uint32,
+	expiry uint32,
+) (gocbcore.Cas, error) {
+	return runStoreOpWithCas(ctx, agent, func(deadline time.Time, cb gocbcore.StoreCallback) (gocbcore.PendingOp, error) {
+		return agent.Add(gocbcore.AddOptions{
+			Key:            id,
+			Value:          value,
+			Flags:          flags,
+			Deadline:       deadline,
+			Expiry:         expiry,
+			ScopeName:      scopeName,
+			CollectionName: collectionName,
+			RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+		}, cb)
+	})
 }
 
 // ReplaceDocumentWithCas atomically replaces an existing document when its CAS
@@ -142,40 +153,19 @@ func ReplaceDocumentWithCas(ctx context.Context,
 	expiry uint32,
 	cas gocbcore.Cas,
 ) (gocbcore.Cas, error) {
-	if err := checkDocOpPreconditions(ctx, agent); err != nil {
-		return 0, err
-	}
-
-	opm := NewAsyncOp(ctx)
-	deadline := resolveDocOpDeadline(ctx)
-	ch := make(chan casOpOutcome, 1)
-
-	op, err := agent.Replace(gocbcore.ReplaceOptions{
-		Key:            id,
-		Value:          value,
-		Flags:          flags,
-		Cas:            cas,
-		Deadline:       deadline,
-		Expiry:         expiry,
-		ScopeName:      scopeName,
-		CollectionName: collectionName,
-		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(result *gocbcore.StoreResult, err error) {
-		var nextCas gocbcore.Cas
-		if result != nil {
-			nextCas = result.Cas
-		}
-		ch <- casOpOutcome{cas: nextCas, err: err}
-		opm.Resolve()
+	return runStoreOpWithCas(ctx, agent, func(deadline time.Time, cb gocbcore.StoreCallback) (gocbcore.PendingOp, error) {
+		return agent.Replace(gocbcore.ReplaceOptions{
+			Key:            id,
+			Value:          value,
+			Flags:          flags,
+			Cas:            cas,
+			Deadline:       deadline,
+			Expiry:         expiry,
+			ScopeName:      scopeName,
+			CollectionName: collectionName,
+			RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+		}, cb)
 	})
-
-	err = opm.Wait(op, err)
-	if err != nil {
-		return 0, err
-	}
-
-	out := <-ch
-	return out.cas, out.err
 }
 
 func CreateDocument(ctx context.Context,
@@ -187,34 +177,32 @@ func CreateDocument(ctx context.Context,
 	flags uint32,
 	expiry uint32,
 ) error {
-	if err := checkDocOpPreconditions(ctx, agent); err != nil {
-		return err
-	}
+	_, err := SetDocumentWithCas(ctx, agent, scopeName, collectionName, id, value, flags, expiry)
+	return err
+}
 
-	opm := NewAsyncOp(ctx)
-	deadline := resolveDocOpDeadline(ctx)
-	ch := make(chan error, 1)
-
-	op, err := agent.Set(gocbcore.SetOptions{
-		Key:            id,
-		Value:          value,
-		Flags:          flags,
-		Deadline:       deadline,
-		Expiry:         expiry,
-		ScopeName:      scopeName,
-		CollectionName: collectionName,
-		RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
-	}, func(_ *gocbcore.StoreResult, err error) {
-		ch <- err
-		opm.Resolve()
+// SetDocumentWithCas upserts a document unconditionally (CmdSet) and returns its new CAS.
+func SetDocumentWithCas(ctx context.Context,
+	agent *gocbcore.Agent,
+	scopeName string,
+	collectionName string,
+	id []byte,
+	value []byte,
+	flags uint32,
+	expiry uint32,
+) (gocbcore.Cas, error) {
+	return runStoreOpWithCas(ctx, agent, func(deadline time.Time, cb gocbcore.StoreCallback) (gocbcore.PendingOp, error) {
+		return agent.Set(gocbcore.SetOptions{
+			Key:            id,
+			Value:          value,
+			Flags:          flags,
+			Deadline:       deadline,
+			Expiry:         expiry,
+			ScopeName:      scopeName,
+			CollectionName: collectionName,
+			RetryStrategy:  gocbcore.NewBestEffortRetryStrategy(nil),
+		}, cb)
 	})
-
-	err = opm.Wait(op, err)
-	if err != nil {
-		return err
-	}
-
-	return <-ch
 }
 
 func UpdateDocument(ctx context.Context,

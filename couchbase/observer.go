@@ -7,6 +7,7 @@ import (
 	"time"
 
 	dcp "github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/helpers"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/Trendyol/go-dcp/tracing"
@@ -956,11 +957,36 @@ func (so *observer) Mutation(event gocbcore.DcpMutation) {
 	so.mutationAt(event, so.streamGenAtomic.Load())
 }
 
+func (so *observer) skipMetadataEvent(seqNo uint64) {
+	if so.inOSOSnapshot {
+		so.recordOSOSeqNo(seqNo)
+		return
+	}
+	if so.IsInSnapshotMarker(seqNo) {
+		so.sendOrSkip(models.ListenerArgs{
+			Event: models.DcpSeqNoAdvanced{
+				DcpSeqNoAdvanced: &gocbcore.DcpSeqNoAdvanced{
+					VbID:  so.vbID,
+					SeqNo: seqNo,
+				},
+				Offset:   so.buildOffset(seqNo),
+				NonDirty: true,
+			},
+			InOSOSnapshot: false,
+		}, eventNameSeqNoAdvance)
+	}
+}
+
 func (so *observer) mutationAt(event gocbcore.DcpMutation, expectedGen uint64) {
 	if !so.enterEventAt(event.SeqNo, false, expectedGen) {
 		return
 	}
 	defer so.leaveEvent()
+
+	if helpers.HasMetadataPrefix(event.Key) {
+		so.skipMetadataEvent(event.SeqNo)
+		return
+	}
 
 	eventTime := casToEventTime(event.Cas)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
@@ -987,6 +1013,11 @@ func (so *observer) deletionAt(event gocbcore.DcpDeletion, expectedGen uint64) {
 	}
 	defer so.leaveEvent()
 
+	if helpers.HasMetadataPrefix(event.Key) {
+		so.skipMetadataEvent(event.SeqNo)
+		return
+	}
+
 	eventTime := casToEventTime(event.Cas)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {
 		return
@@ -1011,6 +1042,11 @@ func (so *observer) expirationAt(event gocbcore.DcpExpiration, expectedGen uint6
 		return
 	}
 	defer so.leaveEvent()
+
+	if helpers.HasMetadataPrefix(event.Key) {
+		so.skipMetadataEvent(event.SeqNo)
+		return
+	}
 
 	eventTime := casToEventTime(event.Cas)
 	if so.shouldFilterEventByTime(event.SeqNo, eventTime) {

@@ -73,7 +73,8 @@ type InternalDcpExpiration struct {
 
 type InternalDcpSeqNoAdvance struct {
 	*gocbcore.DcpSeqNoAdvanced
-	Offset *Offset
+	Offset   *Offset
+	NonDirty bool
 }
 
 type InternalDcpCollectionCreation struct {

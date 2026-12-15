@@ -568,8 +568,8 @@ func checkHAConverged(
 		return "", fmt.Sprintf("leader %s reported zero topology epoch", leaders[0])
 	}
 	for name, st := range states {
-		if st.AssignmentStrategy != "consistent" {
-			return "", fmt.Sprintf("pod %s assignmentStrategy=%q want=consistent", name, st.AssignmentStrategy)
+		if st.AssignmentStrategy != "range" {
+			return "", fmt.Sprintf("pod %s assignmentStrategy=%q want=range", name, st.AssignmentStrategy)
 		}
 		if st.MemberID != name {
 			return "", fmt.Sprintf("pod %s memberID=%q want=%q", name, st.MemberID, name)

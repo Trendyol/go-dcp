@@ -12,11 +12,11 @@ In the [previous chapter](08_observer_.md), we explored how each vBucket stream 
 
 `stream/vbucket_discovery.go` supports two partitioning strategies via `dcp.group.membership.assignmentStrategy`:
 
-1.  **`consistent` (Default):**
+1.  **`range` (Default):**
+    Divides `[0, 1, ..., vBucketNumber-1]` into `TotalMembers` contiguous chunks via `helpers.ChunkSlice` and assigns chunk `MemberNumber - 1` (e.g. for 4 members: `0..255`, `256..511`, `512..767`, `768..1023`).
+2.  **`consistent`:**
     *   **Identity-based Rendezvous Hashing (HRW) on `couchbase` & `kubernetesHa`:** When the membership provider publishes stable `MemberIDs`, each vBucket is hashed against every active member ID via `xxhash64` (`assignVBucketsHRW`) and assigned to the highest-scoring member. Adding, removing, or crashing **any** member (including Member #1 / the elected leader) moves only that member's `~1/N` share — surviving members keep **100%** of their open vBuckets with zero churn.
     *   **Jump Consistent Hash on `static`, `kubernetesStatefulSet`, and `dynamic`:** When only `(MemberNumber, TotalMembers)` are available, vBuckets are assigned via Lamping & Veach's jump consistent hash (`assignVBucketsConsistent`), moving only `~1/(N+1)` vBuckets on scale-up/down.
-2.  **`range`:**
-    Divides `[0, 1, ..., vBucketNumber-1]` into `TotalMembers` contiguous chunks via `helpers.ChunkSlice` and assigns chunk `MemberNumber - 1` (e.g. for 4 members: `0..255`, `256..511`, `512..767`, `768..1023`).
 
 *(When `TotalMembers > vBucketNumber`, non-HRW modes assign `[memberNumber-1]` to members `1..vBucketNumber` and `[]` to excess members.)*
 
@@ -54,7 +54,7 @@ dcp:
     name: auto-scaling-group
     membership:
       type: couchbase
-      assignmentStrategy: consistent      # "consistent" (default: HRW) or "range"
+      assignmentStrategy: range           # "range" (default) or "consistent" (HRW)
       rebalanceDelay: 5s                  # Max barrier wait / safety ceiling on departure or legacy peers
       config:
         expirySeconds: "120"              # Retained for config compatibility (default: 120)

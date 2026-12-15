@@ -1002,7 +1002,7 @@ func (s *serviceDiscovery) snapshotSortedServices() []*Service {
 }
 
 func (s *serviceDiscovery) negotiateStrategy(svcs []*Service) (string, bool) {
-	strategy := config.VBucketAssignmentConsistent
+	strategy := config.VBucketAssignmentRange
 	if s.config != nil {
 		strategy = s.config.EffectiveAssignmentStrategy()
 	}

@@ -12,10 +12,9 @@ import (
 )
 
 func TestVBucketDiscovery_StaticAndMetric(t *testing.T) {
-	t.Run("explicit range strategy", func(t *testing.T) {
+	t.Run("default range strategy", func(t *testing.T) {
 		cfg := &config.Dcp{}
 		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
-		cfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentRange
 		cfg.Dcp.Group.Membership.MemberNumber = 2
 		cfg.Dcp.Group.Membership.TotalMembers = 4
 
@@ -35,9 +34,10 @@ func TestVBucketDiscovery_StaticAndMetric(t *testing.T) {
 		}
 	})
 
-	t.Run("default consistent strategy", func(t *testing.T) {
+	t.Run("explicit consistent strategy", func(t *testing.T) {
 		cfg := &config.Dcp{}
 		cfg.Dcp.Group.Membership.Type = membership.StaticMembershipType
+		cfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentConsistent
 		cfg.Dcp.Group.Membership.MemberNumber = 2
 		cfg.Dcp.Group.Membership.TotalMembers = 4
 
@@ -50,7 +50,7 @@ func TestVBucketDiscovery_StaticAndMetric(t *testing.T) {
 		}
 		m := vbd.GetMetric()
 		if m.AssignmentStrategy != config.VBucketAssignmentConsistent || m.AssignedVBucketCount != len(vbIDs) {
-			t.Fatalf("unexpected default consistent metric: %+v", m)
+			t.Fatalf("unexpected explicit consistent metric: %+v", m)
 		}
 	})
 }

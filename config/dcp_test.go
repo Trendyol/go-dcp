@@ -889,16 +889,16 @@ func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
 func TestConfig_AssignmentStrategyValidation(t *testing.T) {
 	defCfg := &Dcp{}
 	defCfg.ApplyDefaults()
-	if defCfg.Dcp.Group.Membership.AssignmentStrategy != VBucketAssignmentConsistent {
-		t.Fatalf("default assignmentStrategy = %q, want %q", defCfg.Dcp.Group.Membership.AssignmentStrategy, VBucketAssignmentConsistent)
+	if defCfg.Dcp.Group.Membership.AssignmentStrategy != VBucketAssignmentRange {
+		t.Fatalf("default assignmentStrategy = %q, want %q", defCfg.Dcp.Group.Membership.AssignmentStrategy, VBucketAssignmentRange)
 	}
-	if got := (&Dcp{}).EffectiveAssignmentStrategy(); got != VBucketAssignmentConsistent {
-		t.Fatalf("empty EffectiveAssignmentStrategy() = %q, want %q", got, VBucketAssignmentConsistent)
+	if got := (&Dcp{}).EffectiveAssignmentStrategy(); got != VBucketAssignmentRange {
+		t.Fatalf("empty EffectiveAssignmentStrategy() = %q, want %q", got, VBucketAssignmentRange)
 	}
-	rangeCfg := &Dcp{}
-	rangeCfg.Dcp.Group.Membership.AssignmentStrategy = VBucketAssignmentRange
-	if got := rangeCfg.EffectiveAssignmentStrategy(); got != VBucketAssignmentRange {
-		t.Fatalf("range EffectiveAssignmentStrategy() = %q, want %q", got, VBucketAssignmentRange)
+	consistentCfg := &Dcp{}
+	consistentCfg.Dcp.Group.Membership.AssignmentStrategy = VBucketAssignmentConsistent
+	if got := consistentCfg.EffectiveAssignmentStrategy(); got != VBucketAssignmentConsistent {
+		t.Fatalf("consistent EffectiveAssignmentStrategy() = %q, want %q", got, VBucketAssignmentConsistent)
 	}
 
 	for _, strategy := range []string{"", VBucketAssignmentRange, VBucketAssignmentConsistent} {

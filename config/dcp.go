@@ -1519,10 +1519,10 @@ func (c *Dcp) validateRPCTLS() error {
 }
 
 func (c *Dcp) EffectiveAssignmentStrategy() string {
-	if strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) == VBucketAssignmentRange {
-		return VBucketAssignmentRange
+	if strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) == VBucketAssignmentConsistent {
+		return VBucketAssignmentConsistent
 	}
-	return VBucketAssignmentConsistent
+	return VBucketAssignmentRange
 }
 
 func (c *Dcp) validateMembershipAssignment() error {
@@ -2165,7 +2165,7 @@ func (c *Dcp) applyDefaultGroupMembershipErr() error {
 	}
 
 	if strings.TrimSpace(c.Dcp.Group.Membership.AssignmentStrategy) == "" {
-		c.Dcp.Group.Membership.AssignmentStrategy = VBucketAssignmentConsistent
+		c.Dcp.Group.Membership.AssignmentStrategy = VBucketAssignmentRange
 	}
 
 	if totalMembersFromEnvVariable := os.Getenv("GO_DCP__DCP_GROUP_MEMBERSHIP_TOTALMEMBERS"); totalMembersFromEnvVariable != "" {

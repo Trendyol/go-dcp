@@ -568,6 +568,7 @@ func TestServiceDiscovery_KubernetesHARollingUpgradeAndBarrier(t *testing.T) {
 	})
 	leaderCfg := &config.Dcp{}
 	leaderCfg.ApplyDefaults()
+	leaderCfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentConsistent
 	leaderCfg.Dcp.Group.Membership.RebalanceDelay = 100 * time.Millisecond
 	leaderSD := NewServiceDiscovery(leaderCfg, leaderBus).(*serviceDiscovery)
 	leaderSD.SetSelfIdentity("pod-leader")

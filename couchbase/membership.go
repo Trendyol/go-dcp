@@ -491,7 +491,7 @@ func (h *cbMembership) deregisterSelf() {
 func (h *cbMembership) createIndex(ctx context.Context, clusterJoinTime int64) error {
 	id := string(h.id)
 
-	strategy := config.VBucketAssignmentConsistent
+	strategy := config.VBucketAssignmentRange
 	if h.config != nil {
 		strategy = h.config.EffectiveAssignmentStrategy()
 	}
@@ -1006,7 +1006,7 @@ func (h *cbMembership) monitor() {
 		h.lastIndexCas = data.Cas
 	}
 
-	fallbackStrategy := config.VBucketAssignmentConsistent
+	fallbackStrategy := config.VBucketAssignmentRange
 	if h.config != nil {
 		fallbackStrategy = h.config.EffectiveAssignmentStrategy()
 	}
@@ -1094,7 +1094,7 @@ func (h *cbMembership) rebalanceAtGen(instances []Instance, regGen uint64, prune
 	}
 
 	h.consecutiveSelfMissing = 0
-	fallbackStrategy := config.VBucketAssignmentConsistent
+	fallbackStrategy := config.VBucketAssignmentRange
 	if h.config != nil {
 		fallbackStrategy = h.config.EffectiveAssignmentStrategy()
 	}

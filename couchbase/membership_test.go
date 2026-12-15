@@ -559,6 +559,7 @@ func TestCBMembership_RollingUpgradeNegotiationAndBarrier(t *testing.T) {
 	store.mu.Unlock()
 
 	cfg := newFastMembershipConfig()
+	cfg.Dcp.Group.Membership.AssignmentStrategy = config.VBucketAssignmentConsistent
 	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipHeartbeatToleranceConfig] = "10s"
 	cfg.Dcp.Group.Membership.Config[config.CouchbaseMembershipWatchIntervalConfig] = "10ms"
 	bus := EventBus.New()

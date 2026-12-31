@@ -181,6 +181,13 @@ Key behaviors to note:
 *   **Safe logging & redaction helpers:** Startup logs, `(Dcp).LogValue()`/`String()` (exposing `apiAuthEnabled`), and `(CouchbaseMetadata).LogValue()`/`String()` automatically mask `password`, `api.authToken`, credentials/tokens in `hosts` URLs (`config.SanitizeURLCredentials` — handling unencoded `/`/`?`/`#` in passwords, sensitive query/fragment keys including percent-encoded keys/values, `ns_server://`, and raw/encoded embedded URLs up to depth `4`), comma-delimited `metadata.config.hosts` lists (`config.SanitizeHostListString`), and sensitive config map keys (`config.IsSensitiveKey`: `password`, `passwd`, `pwd`, `passphrase`, `secret`, `token`, `authtoken`, `apikey`, `api_key`, `api-key`, `credential`, `private_key`, `privatekey`, `private-key`, `auth`, plus any map value containing `://` with `@`, `?`, or `#`).
 *   **Custom logging:** `go-dcp` uses Go's standard library `log/slog`. If you install a custom `*slog.Logger` with `dcp.NewDcpWithLogger`, `dcp.NewTypedDcpWithLogger`, `dcp.NewBatchDcpWithLogger`, or `logger.Set`, `logging.level` will not overwrite your logger.
 
+## Batch mapping
+
+`dcp.batch.parallel.enabled` defaults to false. When enabled, `dcp.batch.parallel.workers`
+accepts 0 (automatic, based on GOMAXPROCS) through 1024. One selects sequential execution.
+`models.BatchConfig.Workers` overrides these settings when positive. Direct `NewBatchConsumer`
+users configure `Workers` explicitly. Prefetch and sink request concurrency are independent.
+
 ## Conclusion
 
 In this chapter, you learned how `go-dcp` loads configuration from YAML files (with `${ENV_VAR}` expansion) or Go structs across all `dcp.New*` constructors and `dcp.ResetCheckpoints`, clones struct configs, applies defaults and `GO_DCP__*` membership overrides, validates bounds and cross-field rules, and redacts secrets when logging.

@@ -794,6 +794,33 @@ func TestConfig_MetricLabelsValidation(t *testing.T) {
 	}
 }
 
+func TestBatchParallelDefaults(t *testing.T) {
+	for _, w := range []int{-1, 0, 1, MaxBatchWorkers, MaxBatchWorkers + 1} {
+		for _, enabled := range []bool{true, false} {
+			c := &Dcp{}
+			c.Dcp.Batch.Parallel = DCPBatchParallel{Enabled: enabled, Workers: w}
+			cfg := c.Clone()
+			cfg.ApplyDefaultsWithoutLogging()
+			invalid := w < 0 || w > MaxBatchWorkers
+			if (cfg.Validate() != nil) != invalid {
+				t.Fatalf("invalid validation result: %d", w)
+			}
+			if invalid {
+				continue
+			}
+			want := w
+			if !enabled {
+				want = 1
+			} else if w == 0 {
+				want = DefaultBatchWorkers()
+			}
+			if c.EffectiveBatchWorkers() != want || cfg.EffectiveBatchWorkers() != want || c.Dcp.Batch.Parallel.Workers != w {
+				t.Fatalf("workers=%d enabled=%t", w, enabled)
+			}
+		}
+	}
+}
+
 func TestConfig_PrefetchDefaultsAndValidation(t *testing.T) {
 	// Disabled by default: prefetch stays opt-in and untouched.
 	def := &Dcp{}

@@ -1114,6 +1114,17 @@ func NewBatchDcp(cfg any, batchCfg models.BatchConfig, handler models.BatchHandl
 	if handler == nil {
 		return nil, models.ErrNilBatchHandler
 	}
+	if batchCfg.Workers < 0 || batchCfg.Workers > config.MaxBatchWorkers {
+		return nil, fmt.Errorf("batch workers must be between 0 and %d", config.MaxBatchWorkers)
+	}
+	if batchCfg.Workers == 0 {
+		resolved, err := resolveDcpConfigInput(cfg)
+		if err != nil {
+			return nil, err
+		}
+		batchCfg.Workers = resolved.EffectiveBatchWorkers()
+		cfg = resolved
+	}
 	bc := models.NewBatchConsumer(batchCfg, handler)
 	client, err := NewTypedDcp(cfg, bc)
 	if err != nil {

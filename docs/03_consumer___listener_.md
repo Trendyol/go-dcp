@@ -222,6 +222,22 @@ When `dcp.prefetch.enabled: true`, `stream.eventDispatcher` enforces a pod-wide 
 | **Allocations**  | Standard (`ListenerContext` + boxed event)   | Standard (`ListenerContext` + boxed event)              | Zero-allocation hot path (reused value-embedded structs & `ForEachXattr`) | One contiguous arena slice per flushed batch (owned copies)               |
 | **Ack / Commit** | `ctx.Ack()` / `ctx.Commit()`                 | `ctx.Ack()` / `ctx.Commit()` + `TrackOffset(vbID, off)` | Return `true` (sync) or `ev.AckToken()` + `EventAcknowledger` (async)     | `batch.Ack()` / `batch.Commit()` or `AutoAck: true`                       |
 
+## Parallel mapping
+
+Inside a `BatchHandler`, use the configured limit with zero or pass an explicit worker count:
+
+```go
+keys := models.MapBatch(batch, 0, func(_ int, item *models.BatchItem) string {
+    return string(item.Key)
+})
+```
+
+Results follow input order. `batch.ForEachParallel(0, fn)` can fill your own indexed slices.
+Callbacks may overlap for the same key. Keep inputs read-only and shared state synchronized.
+Perform ordered writes, acknowledgment and lifecycle operations after workers return.
+Worker panics propagate to the caller after all workers exit. `batch.View()` preserves the
+limit and copies item headers with Ack and Commit detached; payload bytes remain shared.
+
 ## Conclusion
 
 In this chapter, you learned how `go-dcp` delivers events to your `Listener`, `Consumer`, zero-allocation `TypedConsumer`, or micro-batching `BatchConsumer`, how optional `dcp.prefetch.*` worker sharding fits in, how epoch-fenced FIFO acks drive checkpointing, and how `EventHandler` and `SystemEventHandler` hook into stream, rebalance, and schema lifecycles.

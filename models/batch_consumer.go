@@ -43,6 +43,8 @@ const (
 
 // BatchConfig configures micro-batch flushing and acknowledgment for BatchConsumer.
 type BatchConfig struct {
+	// Workers overrides dcp.batch.parallel when positive. Standalone consumers default to one.
+	Workers int
 	// MaxEvents flushes a batch once it reaches this many items.
 	// If MaxEvents, MaxBytes, and FlushInterval are all <= 0, defaults to 1000.
 	MaxEvents int
@@ -105,9 +107,10 @@ func (item *BatchItem) XattrsMap() map[string][]byte {
 
 // Batch represents a flushed micro-batch of owned DCP events.
 type Batch struct {
-	Items []BatchItem
-	Bytes int
-	ack   EventAcknowledger
+	Items   []BatchItem
+	Bytes   int
+	ack     EventAcknowledger
+	workers int
 }
 
 // Len returns the number of items in the batch.
@@ -441,9 +444,10 @@ func (bc *BatchConsumer) popBatchLocked() *Batch {
 		return nil
 	}
 	batch := &Batch{
-		Items: bc.items,
-		Bytes: bc.bytes,
-		ack:   bc.acknowledger(),
+		Items:   bc.items,
+		Bytes:   bc.bytes,
+		ack:     bc.acknowledger(),
+		workers: bc.cfg.Workers,
 	}
 	bc.items = nil
 	bc.arena = nil

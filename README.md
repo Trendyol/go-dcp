@@ -472,6 +472,21 @@ Use `storage.NewMemoryStorage()` and `dcp.SetStorage(client, mem)` (call before 
   ```
   *(Note: `test/k8s` Couchbase membership tests read `CB_USER` / `CB_PASS`, whereas `test/integration` reads `CB_USERNAME` / `CB_PASSWORD`.)*
 
+## Parallel mapping inside a batch
+
+```yaml
+dcp:
+  batch:
+    parallel:
+      enabled: true
+      workers: 0
+```
+
+Disabled by default. Zero selects `GOMAXPROCS` (1 to 1024); one runs sequentially.
+`NewBatchDcp` still delivers one whole batch at a time. Use `models.MapBatch(batch, 0, fn)`
+inside your handler for ordered results. Callbacks must be concurrency-safe and independent,
+even for events with the same key. See [batch mapping](docs/03_consumer___listener_.md#parallel-mapping).
+
 ## Grafana Metric Dashboard
 
 [Grafana & Prometheus Example](examples/grafana)

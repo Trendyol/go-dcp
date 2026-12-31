@@ -115,7 +115,17 @@ type DCPPrefetch struct {
 	Enabled    bool `yaml:"enabled"`
 }
 
+type DCPBatchParallel struct {
+	Enabled bool `yaml:"enabled"`
+	Workers int  `yaml:"workers"`
+}
+
+type DCPBatch struct {
+	Parallel DCPBatchParallel `yaml:"parallel"`
+}
+
 type ExternalDcp struct {
+	Batch                DCPBatch          `yaml:"batch"`
 	BufferSize           any               `yaml:"bufferSize"`
 	ConnectionBufferSize any               `yaml:"connectionBufferSize"`
 	Prefetch             DCPPrefetch       `yaml:"prefetch"`
@@ -1206,6 +1216,7 @@ func slicesContainsWildcard(names []string) bool {
 const (
 	MaxTotalMembers    = 4096
 	MaxPrefetchWorkers = 1024
+	MaxBatchWorkers    = 1024
 )
 
 func (c *Dcp) Validate() error {
@@ -1243,6 +1254,9 @@ func (c *Dcp) Validate() error {
 	}
 	if err := c.validatePrefetch(); err != nil {
 		return err
+	}
+	if w := c.Dcp.Batch.Parallel.Workers; w < 0 || w > MaxBatchWorkers {
+		return fmt.Errorf("dcp.batch.parallel.workers must be between 0 and %d, got %d", MaxBatchWorkers, w)
 	}
 	if err := c.validateMetadataMembershipAndLeader(); err != nil {
 		return err
@@ -2330,7 +2344,27 @@ func DefaultPrefetchWorkers() int {
 	return w
 }
 
+// DefaultBatchWorkers bounds automatic mapping parallelism by the current CPU budget.
+func DefaultBatchWorkers() int {
+	return min(MaxBatchWorkers, max(1, runtime.GOMAXPROCS(0)))
+}
+
+// EffectiveBatchWorkers returns the per-batch mapping limit for a validated configuration.
+func (c *Dcp) EffectiveBatchWorkers() int {
+	p := c.Dcp.Batch.Parallel
+	if !p.Enabled {
+		return 1
+	}
+	if p.Workers == 0 {
+		return DefaultBatchWorkers()
+	}
+	return p.Workers
+}
+
 func (c *Dcp) applyDefaultDcp() {
+	if p := &c.Dcp.Batch.Parallel; p.Enabled && p.Workers == 0 {
+		p.Workers = DefaultBatchWorkers()
+	}
 	c.Dcp.Mode = DcpMode(strings.TrimSpace(string(c.Dcp.Mode)))
 
 	if c.Dcp.BufferSize == nil {

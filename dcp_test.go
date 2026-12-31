@@ -347,6 +347,35 @@ func (f *fakeConnectClient) DcpConnect(useExpiryOpcode bool, useChangeStreams bo
 	return f.dcpConnectErr
 }
 
+func TestBatchWorkerConfig(t *testing.T) {
+	origClient, origHTTP := newCouchbaseClient, newCouchbaseHTTPClient
+	t.Cleanup(func() { newCouchbaseClient, newCouchbaseHTTPClient = origClient, origHTTP })
+	newCouchbaseClient = func(*config.Dcp) couchbase.Client { return &fakeConnectClient{} }
+	newCouchbaseHTTPClient = func(*config.Dcp, couchbase.Client) couchbase.HTTPClient {
+		return &fakeHTTPClient{version: couchbase.SrvVer720, bucketInfo: &couchbase.BucketInfo{StorageBackend: "magma"}}
+	}
+	path := filepath.Join(t.TempDir(), "batch.yml")
+	t.Setenv("BATCH_WORKERS", "3")
+	if err := os.WriteFile(path, []byte("dcp:\n  batch:\n    parallel:\n      enabled: true\n      workers: ${BATCH_WORKERS}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cfg            any
+		override, want int
+	}{{path, 0, 3}, {path, 2, 2}, {config.Dcp{}, 0, 1}} {
+		got := 0
+		client, err := NewBatchDcp(tc.cfg, models.BatchConfig{Workers: tc.override, MaxEvents: 1}, func(b *models.Batch) error { got = b.View().Workers(); return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.(*dcp).batchConsumer.OnMutation(&models.MutationEvent{})
+		client.Close()
+		if got != tc.want {
+			t.Fatalf("workers=%d want %d", got, tc.want)
+		}
+	}
+}
+
 func TestNewDcp_FeatureNegotiation(t *testing.T) {
 	origClient := newCouchbaseClient
 	origHTTP := newCouchbaseHTTPClient
